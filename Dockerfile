@@ -18,6 +18,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         git \
         libclang-rt-20-dev \
         libnewlib-arm-none-eabi \
+        libstdc++-arm-none-eabi-dev \
+        libstdc++-arm-none-eabi-newlib \
         llvm-20 \
         make \
         ninja-build \

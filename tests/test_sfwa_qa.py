@@ -77,6 +77,56 @@ class ManifestAndSyncTests(unittest.TestCase):
             ct.write_text(ct.read_text(encoding="utf-8") + "# manual drift\n", encoding="utf-8")
             self.assertEqual(cli_main(["--manifest", str(manifest), "check-sync"]), 1)
 
+    def test_init_scaffolds_cpp_prequal_and_c11_repos_without_clobbering(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cpp_root = Path(tmp) / "cpp-lib"
+            cpp_root.mkdir()
+            rc = cli_main(
+                [
+                    "init",
+                    "--dir",
+                    str(cpp_root),
+                    "--name",
+                    "sfwa/demo-cpp",
+                    "--lang",
+                    "c++17",
+                    "--embedded",
+                    "--prequal",
+                    "--dal",
+                    "B",
+                ]
+            )
+            self.assertEqual(rc, 0)
+            mpath = cpp_root / ".sfwa-qa.toml"
+            self.assertTrue(mpath.is_file())
+            self.assertTrue((cpp_root / ".clang-tidy").is_file())
+            self.assertTrue((cpp_root / "docs" / "safety_manual.md").is_file())
+            self.assertTrue((cpp_root / "docs" / "misra_deviations.toml").is_file())
+            self.assertTrue((cpp_root / "docs" / "misra_baseline.json").is_file())
+            self.assertTrue((cpp_root / "docs" / "deactivated_code.toml").is_file())
+            self.assertTrue((cpp_root / "spec" / "reqs" / "core.toml").is_file())
+            self.assertTrue((cpp_root / ".github" / "workflows" / "ci.yml").is_file())
+            self.assertEqual(cli_main(["--manifest", str(mpath), "validate"]), 0)
+            self.assertEqual(cli_main(["--manifest", str(mpath), "check-sync"]), 0)
+
+            # Re-running without --force must preserve existing files
+            (cpp_root / "docs" / "misra_deviations.toml").write_text("schema_version = 1\n# custom\n", encoding="utf-8")
+            self.assertEqual(
+                cli_main(["init", "--dir", str(cpp_root), "--name", "sfwa/demo-cpp", "--lang", "c++17", "--embedded", "--prequal"]),
+                0,
+            )
+            self.assertIn("# custom", (cpp_root / "docs" / "misra_deviations.toml").read_text(encoding="utf-8"))
+
+            # Pure C11 repo should not generate .clang-tidy and must pass validate
+            c_root = Path(tmp) / "c-lib"
+            c_root.mkdir()
+            self.assertEqual(
+                cli_main(["init", "--dir", str(c_root), "--name", "sfwa/demo-c", "--lang", "c11", "--misra-mode", "strict", "--embedded"]),
+                0,
+            )
+            self.assertFalse((c_root / ".clang-tidy").exists())
+            self.assertEqual(cli_main(["--manifest", str(c_root / ".sfwa-qa.toml"), "validate"]), 0)
+
 
 class CTestCoverageIntegrationTests(unittest.TestCase):
     def test_header_only_ctest_mcdc_and_offline_from_dir_and_unmapped_source_guard(self) -> None:
