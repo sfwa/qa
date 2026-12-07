@@ -13,7 +13,7 @@ Instead of duplicating coverage scripts, `.clang-tidy` configs, `cppcheck` rules
 Run from the root of any C/C++ repository:
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.0 \
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.1 \
   init --name sfwa/my-lib --lang c++17 --embedded --prequal
 ```
 
@@ -38,7 +38,7 @@ Common `sfwa-qa init` flags:
 | `--embedded` | off | Enables Cortex-M7 cross-compile, forbidden-symbol, and `-fstack-usage`/Flash/RAM gates |
 | `--prequal` | off | Scaffolds Phase 2–3 pre-qualification configs (`trace`, `target_test`, `coupling`, `do332`, `scorecard`) |
 | `--dal <A\|B\|C\|D>` | `A` | Target DO-178C Design Assurance Level for the Annex A scorecard |
-| `--ci-ref <ref>` | `v0.1.0` | `sfwa/qa` tag/branch pinned in the generated `.github/workflows/ci.yml` |
+| `--ci-ref <ref>` | `v0.1.1` | `sfwa/qa` tag/branch pinned in the generated `.github/workflows/ci.yml` |
 | `--force` | off | Overwrite existing files (by default `init` skips any file that already exists) |
 
 ### Generated Repository Structure
@@ -86,9 +86,9 @@ sfwa-qa host-tests                # Run GCC/Clang × Debug/Release CTest matrix
 To run the exact same checks inside the pinned toolchain container (no host `clang-20`, `cppcheck`, `arm-none-eabi-gcc`, or `qemu-system-arm` required):
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.0 coverage --no-html
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.0 misra
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.0 target-test
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.1 coverage --no-html
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.1 misra
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.1 target-test
 ```
 
 ### Burning down MISRA findings or adding a deviation
@@ -158,7 +158,7 @@ concurrency:
 
 jobs:
   qa:
-    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.1.0
+    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.1.1
     with:
       coverage_configs: '["default"]'
 ```
@@ -168,7 +168,7 @@ jobs:
 ```yaml
 jobs:
   qa:
-    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.1.0
+    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.1.1
     with:
       coverage_configs: '["default", "no-exceptions"]'
 ```
@@ -178,7 +178,7 @@ jobs:
 | Input | Default | Purpose |
 | :--- | :--- | :--- |
 | `manifest` | `.sfwa-qa.toml` | Path to repository QA manifest |
-| `toolchain_image` | `ghcr.io/sfwa/qa-toolchain:0.1.0@sha256:61fa4ad...` | Pinned multi-arch container image used across all CI jobs (also recorded in QDP `SCI.json`) |
+| `toolchain_image` | `ghcr.io/sfwa/qa-toolchain@sha256:795674b...` | Pinned multi-arch `0.1.1` container digest used across all CI jobs (also recorded in QDP `SCI.json`) |
 | `coverage_configs` | `'["default"]'` | JSON array of `[[coverage.configs]]` names to gate |
 | `coverage_runners` | `x86_64` + `arm64` Ubuntu 24.04 | JSON array of `{label, runner}` for coverage matrix |
 | `host_runners` | `x86_64` + `arm64` Ubuntu 24.04 | JSON array of `{label, runner}` for host compiler matrix |
@@ -190,10 +190,10 @@ jobs:
 | `run_embedded` | `true` | Run `embedded`, `resources`, `target-test`, and `do332` |
 | `run_release_pack` | `true` | Generate DO-178C `scorecard` and upload hashed QDP (`prequal-data-package`) |
 
-You can also invoke individual commands directly in a custom job via the root composite action `uses: sfwa/qa@v0.1.0`:
+You can also invoke individual commands directly in a custom job via the root composite action `uses: sfwa/qa@v0.1.1`:
 
 ```yaml
-- uses: sfwa/qa@v0.1.0
+- uses: sfwa/qa@v0.1.1
   with:
     command: misra
     toolchain: misra
@@ -232,7 +232,7 @@ You can also invoke individual commands directly in a custom job via the root co
 
 ```text
 sfwa/qa/
-├── action.yml                          # Root composite GitHub Action (`uses: sfwa/qa@v0.1.0`)
+├── action.yml                          # Root composite GitHub Action (`uses: sfwa/qa@v0.1.1`)
 ├── Dockerfile                          # Multi-arch QA toolchain (clang-20, clang-tidy-20, cppcheck, arm-none-eabi, qemu-system-arm)
 ├── configs/
 │   ├── clang-tidy-misra.yml            # Central C++17 MISRA-aligned clang-tidy baseline
