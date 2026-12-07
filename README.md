@@ -29,15 +29,6 @@ sfwa/qa/
     └── release-toolchain.yml           # Publishes multi-arch ghcr.io/sfwa/qa-toolchain
 ```
 
-## GitHub Access Prerequisite (While `sfwa/qa` Is Private)
-
-To allow private SFWA repositories (e.g. `sfwa/protocol`) to call `sfwa/qa/.github/workflows/embedded-qa.yml` and `uses: sfwa/qa@main`:
-
-1. Open **Settings → Actions → General → Access** on `sfwa/qa`.
-2. Select **Accessible from repositories in the 'sfwa' organization** and save.
-
-When ready to onboard public repositories (`sfwa/mcu-geo`, `sfwa/ukf`, `sfwa/nmpc`), switch `sfwa/qa` visibility to **public** (GitHub Actions only allows private-to-private org sharing).
-
 ## Consumer Repository Setup
 
 Each repository needs only:
@@ -132,5 +123,5 @@ sfwa-qa release-pack --tarball build-qdp.tar.gz
 Or run inside the pinned container image for byte-for-byte CI parity:
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:v0.1.0 coverage --no-html
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.0 coverage --no-html
 ```
