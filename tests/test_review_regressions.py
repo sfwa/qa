@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -5617,6 +5618,355 @@ class Round6ReReviewRegressionTests(unittest.TestCase):
             res_gok = json.loads((b_ok / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
             self.assertEqual(res_gok["configs"]["default"]["totals"]["mcdc"]["count"], 8)
             self.assertEqual(res_gok["configs"]["default"]["totals"]["mcdc"]["missed"], 0)
+
+
+class Round8ReReviewRegressionTests(unittest.TestCase):
+    """Regression tests for round-8 re-review findings N55-N57."""
+
+    def test_n55_iso_c_assert_shapes_never_filtered_and_match_llvm_cov(self) -> None:
+        # All five N55 shapes (tern.c, mix4.c, range.c, probe8c, okm.c) compiled under both
+        # ISO C (-std=c99) and GNU C (-std=gnu17), with MC/DC on and with --no-mcdc:
+        # 1) ISO C must NEVER drop any real item (exact match to llvm-cov summary.json).
+        # 2) GNU C must match ISO C 1-for-1 on regions, lines, branches, and MC/DC (N56).
+        # 3) Offline --from-dir must reproduce the exact same numbers from metadata.json!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+
+            (root / "include" / "shapes.h").write_text(
+                "#ifndef SHAPES_H\n#define SHAPES_H\n"
+                "#include <assert.h>\n"
+                "#define CHECK_RANGE(x) do { assert((x) >= 0); assert((x) < 10); } while (0)\n"
+                "#define CHECK_BOTH(a, b, c, d) do { assert((a) > 0 || (b) > 0); assert((c) > 0 || (d) > 0); } while (0)\n"
+                "#define OK2(a, b) ((a) > 0 || (b) > 0)\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "shapes.c").write_text(
+                '#include "shapes.h"\n'
+                "int tern_called(int p, int a, int b) { assert(p ? a : b); return a; }\n"
+                "int tern_uncalled(int p, int a, int b) { assert(p ? a : b); return b; }\n"
+                "int mix4_called(int p, int q, int r, int s) { assert((p > 0 || q > 0) && (r > 0 || s > 0)); return p; }\n"
+                "int range_called(int x) { CHECK_RANGE(x); return x; }\n"
+                "int range_uncalled(int x) { CHECK_RANGE(x); return x; }\n"
+                "int both_called(int a, int b, int c, int d) { CHECK_BOTH(a, b, c, d); return a; }\n"
+                "int both_uncalled(int a, int b, int c, int d) { CHECK_BOTH(a, b, c, d); return a; }\n"
+                "int okm_called(int a, int b) { assert(OK2(a, b)); return a; }\n"
+                "int okm_uncalled(int a, int b) { assert(OK2(a, b)); return a; }\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_shapes.c").write_text(
+                "int tern_called(int, int, int); int mix4_called(int, int, int, int);\n"
+                "int range_called(int); int both_called(int, int, int, int); int okm_called(int, int);\n"
+                "int main(void) {\n"
+                "    tern_called(0, 0, 1);\n"
+                "    mix4_called(1, 0, 1, 0);\n"
+                "    range_called(5);\n"
+                "    both_called(0, 1, 0, 1);\n"
+                "    okm_called(0, 1);\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n55_shapes LANGUAGES C)\n"
+                "enable_testing()\n"
+                "option(USE_ISO_C99 \"ISO C99\" OFF)\n"
+                "add_library(shapes STATIC src/shapes.c)\n"
+                "target_include_directories(shapes PUBLIC include)\n"
+                "if(USE_ISO_C99)\n"
+                "  target_compile_options(shapes PRIVATE -std=c99)\n"
+                "else()\n"
+                "  target_compile_options(shapes PRIVATE -std=gnu17)\n"
+                "endif()\n"
+                "add_executable(test_shapes tests/test_shapes.c)\n"
+                "target_link_libraries(test_shapes PRIVATE shapes)\n"
+                "add_test(NAME test_shapes COMMAND test_shapes)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n[project]\nname = "sfwa/demo-n55"\nlanguages = ["c99"]\n'
+                'sources = ["include/**/*.h", "src/**/*.c"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 0\nmin_line = 0\nmin_branch = 0\nmin_mcdc = 0\n'
+                '[[coverage.configs]]\nname = "gnu17"\ncmake_args = ["-DUSE_ISO_C99=OFF"]\n'
+                '[[coverage.configs]]\nname = "iso99"\ncmake_args = ["-DUSE_ISO_C99=ON"]\n',
+                encoding="utf-8",
+            )
+
+            for extra_flags, bname in (([], "b-mcdc"), (["--no-mcdc"], "b-nomcdc")):
+                bdir = root / bname
+                self.assertEqual(
+                    cli_main(
+                        [
+                            "--manifest", str(manifest),
+                            "coverage", "--toolchain", "clang", *extra_flags,
+                            "--config", "gnu17", "--config", "iso99",
+                            "--build-dir", str(bdir), "--no-html",
+                        ]
+                    ),
+                    0,
+                )
+                res = json.loads((bdir / "gnu17" / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                gnu_t = res["configs"]["gnu17"]["totals"]
+                iso_t = res["configs"]["iso99"]["totals"]
+
+                # Check ISO C matches llvm-cov's own summary.json on regions, lines, branches, and MC/DC!
+                iso_summary = json.loads((bdir / "iso99" / "coverage" / "summary.json").read_text(encoding="utf-8"))
+                llvm_tot = iso_summary["data"][0]["totals"]
+                for metric in ("regions", "lines", "branches"):
+                    self.assertEqual(iso_t[metric]["count"], llvm_tot[metric]["count"], f"{bname} iso {metric}: {iso_t} vs {llvm_tot}")
+                    self.assertEqual(iso_t[metric]["covered"], llvm_tot[metric]["covered"], f"{bname} iso {metric}: {iso_t} vs {llvm_tot}")
+                if not extra_flags:
+                    self.assertEqual(iso_t["mcdc"]["count"], llvm_tot["mcdc"]["count"], f"{bname} iso mcdc")
+                    self.assertEqual(iso_t["mcdc"]["covered"], llvm_tot["mcdc"]["covered"], f"{bname} iso mcdc")
+
+                # GNU C must match ISO C 1-for-1 across every metric!
+                self.assertEqual(gnu_t["regions"], iso_t["regions"], f"{bname} gnu={gnu_t} vs iso={iso_t}")
+                self.assertEqual(gnu_t["lines"], iso_t["lines"], f"{bname} gnu={gnu_t} vs iso={iso_t}")
+                self.assertEqual(gnu_t["branches"], iso_t["branches"], f"{bname} gnu={gnu_t} vs iso={iso_t}")
+                self.assertEqual(gnu_t["mcdc"], iso_t["mcdc"], f"{bname} gnu={gnu_t} vs iso={iso_t}")
+
+                # Verify offline --from-dir (copied without compile_commands.json!) reproduces exact same results!
+                offline_cov = root / f"offline-{bname}"
+                shutil.copytree(bdir / "gnu17" / "coverage", offline_cov)
+                self.assertEqual(
+                    cli_main(
+                        [
+                            "--manifest", str(manifest),
+                            "coverage", "--config", "gnu17",
+                            "--from-dir", str(offline_cov),
+                        ]
+                    ),
+                    0,
+                )
+                off_res = json.loads((offline_cov / "coverage_result.json").read_text(encoding="utf-8"))
+                self.assertEqual(off_res["configs"]["gnu17"]["totals"], gnu_t, f"offline {bname}")
+
+    def test_n56_gnu_c_external_wrapper_mixed_wrappers_and_dual_target_ccdb(self) -> None:
+        # Tests N56 edge cases:
+        # 1) Vendored wrapper macro OUTSIDE [project].sources (`vendor/ext.h`), called & uncalled.
+        # 2) Mixed multi-assert wrappers in BOTH orders (`CHECK_MIX` & `CHECK_MIX_REV`) + ternary in MC/DC.
+        # 3) Dual-target CMakeLists (like trical): static lib builds src/dual.c with -std=c99 while
+        #    the executed test binary compiles src/dual.c with default gnu17.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "vendor").mkdir()
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+
+            (root / "vendor" / "ext.h").write_text(
+                "#ifndef EXT_H\n#define EXT_H\n#include <assert.h>\n"
+                "#define EXT_CHECK(a, b) assert((a) > 0 || (b) > 0)\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "include" / "mixwrap.h").write_text(
+                "#ifndef MIXWRAP_H\n#define MIXWRAP_H\n#include <assert.h>\n"
+                "#define CHECK_MIX(x, a, b) do { assert((x) >= 0); assert((a) > 0 || (b) > 0); } while (0)\n"
+                "#define CHECK_MIX_REV(a, b, x) do { assert((a) > 0 || (b) > 0); assert((x) >= 0); } while (0)\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "ext_mix.c").write_text(
+                '#include "ext.h"\n#include "mixwrap.h"\n'
+                "int f_ext_called(int a, int b) { EXT_CHECK(a, b); return a; }\n"
+                "int f_ext_uncalled(int a, int b) { EXT_CHECK(a, b); return b; }\n"
+                "int f_mix(int x, int a, int b) { CHECK_MIX(x, a, b); return x; }\n"
+                "int f_mix_rev(int a, int b, int x) { CHECK_MIX_REV(a, b, x); return x; }\n"
+                "int f_tern_mcdc(int p, int a, int b, int c) { assert((p ? a : b) && c); return a; }\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_em.c").write_text(
+                "int f_ext_called(int, int); int f_mix(int, int, int);\n"
+                "int f_mix_rev(int, int, int); int f_tern_mcdc(int, int, int, int);\n"
+                "int main(void) {\n"
+                "    f_ext_called(0, 1);\n"
+                "    f_mix(5, 0, 1);\n"
+                "    f_mix_rev(0, 1, 5);\n"
+                "    f_tern_mcdc(1, 1, 0, 1);\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n56_ext_mix LANGUAGES C)\n"
+                "enable_testing()\n"
+                "option(USE_ISO_C99 \"ISO C99\" OFF)\n"
+                "add_library(em STATIC src/ext_mix.c)\n"
+                "target_include_directories(em PUBLIC include vendor)\n"
+                "if(USE_ISO_C99)\n"
+                "  target_compile_options(em PRIVATE -std=c99)\n"
+                "else()\n"
+                "  target_compile_options(em PRIVATE -std=gnu17)\n"
+                "endif()\n"
+                "add_executable(test_em tests/test_em.c)\n"
+                "target_link_libraries(test_em PRIVATE em)\n"
+                "add_test(NAME test_em COMMAND test_em)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n[project]\nname = "sfwa/demo-n56"\nlanguages = ["c99"]\n'
+                'sources = ["include/**/*.h", "src/**/*.c"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 0\nmin_line = 0\nmin_branch = 0\nmin_mcdc = 0\n'
+                '[[coverage.configs]]\nname = "gnu17"\ncmake_args = ["-DUSE_ISO_C99=OFF"]\n'
+                '[[coverage.configs]]\nname = "iso99"\ncmake_args = ["-DUSE_ISO_C99=ON"]\n',
+                encoding="utf-8",
+            )
+            for extra_flags, bname in (([], "b-mcdc"), (["--no-mcdc"], "b-nomcdc")):
+                bdir = root / bname
+                self.assertEqual(
+                    cli_main(
+                        [
+                            "--manifest", str(manifest),
+                            "coverage", "--toolchain", "clang", *extra_flags,
+                            "--config", "gnu17", "--config", "iso99",
+                            "--build-dir", str(bdir), "--no-html",
+                        ]
+                    ),
+                    0,
+                )
+                res = json.loads((bdir / "gnu17" / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                gnu_t = res["configs"]["gnu17"]["totals"]
+                iso_t = res["configs"]["iso99"]["totals"]
+                self.assertEqual(gnu_t["regions"], iso_t["regions"], f"{bname} gnu={gnu_t} vs iso={iso_t}")
+                self.assertEqual(gnu_t["branches"], iso_t["branches"], f"{bname} gnu={gnu_t} vs iso={iso_t}")
+                self.assertEqual(gnu_t["mcdc"], iso_t["mcdc"], f"{bname} gnu={gnu_t} vs iso={iso_t}")
+
+        # Dual-target CMakeLists (trical pattern): library uses -std=c99, unittest compiles same .c with default gnu17.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "src" / "dual.c").write_text(
+                "#include <assert.h>\n"
+                "int dual_fn(int a, int b) { assert(a > 0 && b > 0); return a + b; }\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_dual.c").write_text(
+                "int dual_fn(int, int); int main(void) { return dual_fn(1, 2) == 3 ? 0 : 1; }\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n56_dual LANGUAGES C)\n"
+                "enable_testing()\n"
+                "add_library(duallib STATIC src/dual.c)\n"
+                "target_compile_options(duallib PRIVATE -std=c99)\n"
+                "add_executable(unittest src/dual.c tests/test_dual.c)\n"
+                "add_test(NAME unittest COMMAND unittest)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n[project]\nname = "sfwa/demo-n56-dual"\nlanguages = ["c99"]\n'
+                'sources = ["src/**/*.c"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 0\nmin_line = 0\nmin_branch = 0\nmin_mcdc = 0\n',
+                encoding="utf-8",
+            )
+            b_dual = root / "b-dual"
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "clang", "--build-dir", str(b_dual), "--no-html"]),
+                0,
+            )
+            meta = json.loads((b_dual / "coverage" / "metadata.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["c_tu_mode"].get("src/dual.c"), "gnu", meta)
+            res = json.loads((b_dual / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            totals = res["configs"]["default"]["totals"]
+            # Filtered to exact single-evaluation ISO C counts: 2/4 branches, 0/2 MC/DC, 7/12 regions!
+            self.assertEqual(totals["branches"]["count"], 4, totals)
+            self.assertEqual(totals["branches"]["covered"], 2, totals)
+            self.assertEqual(totals["mcdc"]["count"], 2, totals)
+
+    def test_n57_shared_c_and_cpp_header_assert_merges_branches_by_kind(self) -> None:
+        # Reproduces probe8b (N57): static inline header function with `assert(a > 0 || b > 0)`
+        # called from C with (0, 1) and from C++ with (1, 0). C++'s extra `static_cast<bool>` kind-4
+        # branch must NOT misalign against C's kind-6 MC/DC condition branches when merged:
+        # both MC/DC on and --no-mcdc must report 4/6 branches (NOT 3/6!).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+
+            (root / "include" / "shared_assert.h").write_text(
+                "#ifndef SHARED_ASSERT_H\n#define SHARED_ASSERT_H\n"
+                "#include <assert.h>\n"
+                "static inline int chk_or(int a, int b) {\n"
+                "    assert(a > 0 || b > 0);\n"
+                "    return a + b;\n"
+                "}\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "use_c.c").write_text(
+                '#include "shared_assert.h"\n'
+                "int call_from_c(int a, int b) { return chk_or(a, b); }\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "use_cpp.cpp").write_text(
+                '#include "shared_assert.h"\n'
+                'extern "C" int call_from_c(int, int);\n'
+                "int main() {\n"
+                "    int r1 = call_from_c(0, 1);\n"
+                "    int r2 = chk_or(1, 0);\n"
+                "    return (r1 == 1 && r2 == 1) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n57_probe8b LANGUAGES C CXX)\n"
+                "enable_testing()\n"
+                "option(USE_ISO_C99 \"ISO C99\" OFF)\n"
+                "add_library(clib STATIC src/use_c.c)\n"
+                "target_include_directories(clib PUBLIC include)\n"
+                "if(USE_ISO_C99)\n"
+                "  target_compile_options(clib PRIVATE -std=c99)\n"
+                "else()\n"
+                "  target_compile_options(clib PRIVATE -std=gnu17)\n"
+                "endif()\n"
+                "add_executable(test_p8b tests/use_cpp.cpp)\n"
+                "target_compile_features(test_p8b PRIVATE cxx_std_17)\n"
+                "target_link_libraries(test_p8b PRIVATE clib)\n"
+                "add_test(NAME test_p8b COMMAND test_p8b)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n[project]\nname = "sfwa/demo-n57"\nlanguages = ["c99", "c++17"]\n'
+                'sources = ["include/**/*.h", "src/**/*.c"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 0\nmin_line = 0\nmin_branch = 0\nmin_mcdc = 0\n'
+                '[[coverage.configs]]\nname = "gnu17"\ncmake_args = ["-DUSE_ISO_C99=OFF"]\n'
+                '[[coverage.configs]]\nname = "iso99"\ncmake_args = ["-DUSE_ISO_C99=ON"]\n',
+                encoding="utf-8",
+            )
+            for extra_flags, bname in (([], "b-mcdc"), (["--no-mcdc"], "b-nomcdc")):
+                bdir = root / bname
+                self.assertEqual(
+                    cli_main(
+                        [
+                            "--manifest", str(manifest),
+                            "coverage", "--toolchain", "clang", *extra_flags,
+                            "--config", "gnu17", "--config", "iso99",
+                            "--build-dir", str(bdir), "--no-html",
+                        ]
+                    ),
+                    0,
+                )
+                res = json.loads((bdir / "gnu17" / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                for cfg in ("gnu17", "iso99"):
+                    br = res["configs"][cfg]["totals"]["branches"]
+                    self.assertEqual(br["count"], 6, f"{bname}/{cfg}: {br}")
+                    self.assertEqual(br["covered"], 4, f"{bname}/{cfg}: {br}")
 
 
 if __name__ == "__main__":
