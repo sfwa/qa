@@ -30,6 +30,13 @@ from .manifest import CoverageMatrixEntry, Manifest, resolve_project_files
 COMPILED_SOURCE_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})
 HEADER_SOURCE_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx"})
 
+# Monotonic version for structural coverage counting semantics recorded in baselines (N45).
+# v1 (unversioned): pre-N38/N40 file-level Clang statements / unmerged static-inline copies.
+# v2: per-instantiation statements (LLVM 20 exact line rules, N41), branches, and MC/DC with
+#     canonical function identity merging C/C++ static-inline copies and dropping placeholders (N40).
+COVERAGE_COUNTING_RULES_VERSION = 2
+COVERAGE_COUNTING_RULES_ID = "per-instantiation-v2"
+
 
 def _run(
     cmd: list[str],
@@ -760,79 +767,377 @@ def _template_span_matches(tmpl: dict[str, Any], span: tuple[int, int, int, int]
     return dline <= r_ls <= b2 and b1 <= r_le <= b2
 
 
+_LLVM_CODE, _LLVM_EXPANSION, _LLVM_SKIPPED, _LLVM_GAP = 0, 1, 2, 3
+
+
+class _LlvmRegion:
+    """Port of LLVM 20 CountedRegion (llvm/lib/ProfileData/Coverage/CoverageMapping.cpp, Apache-2.0 WITH LLVM-exception)."""
+
+    __slots__ = ("ls", "cs", "le", "ce", "count", "kind")
+
+    def __init__(self, r: list[Any]) -> None:
+        self.ls, self.cs, self.le, self.ce = int(r[0]), int(r[1]), int(r[2]), int(r[3])
+        self.count, self.kind = int(r[4]), int(r[7])
+
+    def start(self) -> tuple[int, int]:
+        return (self.ls, self.cs)
+
+    def end(self) -> tuple[int, int]:
+        return (self.le, self.ce)
+
+
+class _LlvmSegment:
+    """Port of LLVM 20 CoverageSegment (Apache-2.0 WITH LLVM-exception)."""
+
+    __slots__ = ("line", "col", "count", "has_count", "entry", "gap")
+
+    def __init__(self, line: int, col: int, count: int, has_count: bool, entry: bool, gap: bool) -> None:
+        self.line, self.col, self.count = line, col, count
+        self.has_count, self.entry, self.gap = has_count, entry, gap
+
+
+def _build_llvm_segments(regions: list[_LlvmRegion]) -> list[_LlvmSegment]:
+    """Exact port of LLVM 20 SegmentBuilder (combineRegions + buildSegments, N41)."""
+    # sortNestedRegions: start ascending, enclosing region first, then by kind (Code < Expansion < Skipped).
+    regs = sorted(regions, key=lambda r: (r.start(), (-r.le, -r.ce), r.kind))
+    # combineRegions: one region per span; counts of same-kind duplicates are summed (pack expansions).
+    comb: list[_LlvmRegion] = []
+    for r in regs:
+        if comb and comb[-1].start() == r.start() and comb[-1].end() == r.end():
+            if r.kind == comb[-1].kind:
+                comb[-1].count += r.count
+            continue
+        comb.append(r)
+
+    segs: list[_LlvmSegment] = []
+    active: list[_LlvmRegion] = []
+
+    def start_segment(reg: _LlvmRegion, loc: tuple[int, int], entry: bool, emit_skipped: bool = False) -> None:
+        has_count = (not emit_skipped) and reg.kind != _LLVM_SKIPPED
+        if segs and not entry and not emit_skipped:
+            last = segs[-1]
+            if last.has_count == has_count and last.count == reg.count and not last.entry:
+                return  # would not change rendering
+        if has_count:
+            segs.append(_LlvmSegment(loc[0], loc[1], reg.count, True, entry, reg.kind == _LLVM_GAP))
+        else:
+            segs.append(_LlvmSegment(loc[0], loc[1], 0, False, entry, False))
+
+    def complete_until(loc: tuple[int, int] | None, first: int) -> None:
+        active[first:] = sorted(active[first:], key=lambda r: r.end())  # stable, by end location
+        n = len(active)
+        for i in range(first + 1, n):
+            done = active[i]
+            seg_loc = active[i - 1].end()
+            if loc is not None and seg_loc == loc:
+                break
+            if seg_loc == done.end():
+                continue
+            for j in range(i + 1, n):
+                if done.end() == active[j].end():
+                    done = active[j]
+            start_segment(done, seg_loc, False)
+        last = active[-1]
+        if first and last.end() != loc:
+            start_segment(active[first - 1], last.end(), False)
+        elif not first and (loc is None or loc != last.end()):
+            start_segment(last, last.end(), False, True)
+        del active[first:]
+
+    for idx, cr in enumerate(comb):
+        cur = cr.start()
+        still = [r for r in active if not (r.end() <= cur)]
+        ended = [r for r in active if r.end() <= cur]
+        if ended:
+            active[:] = still + ended  # std::stable_partition
+            complete_until(cur, len(still))
+        is_gap = cr.kind == _LLVM_GAP
+        if cur == cr.end():  # zero-length region
+            skipped = (idx + 1) == len(comb) or cr.kind == _LLVM_SKIPPED
+            start_segment(active[-1] if active else cr, cur, not is_gap, skipped)
+            if skipped and active:
+                start_segment(active[-1], cur, False)
+            continue
+        if idx + 1 == len(comb) or cur != comb[idx + 1].start():
+            start_segment(cr, cur, not is_gap)
+        active.append(cr)
+    if active:
+        complete_until(None, 0)
+    return segs
+
+
 def _count_fn_lines_from_regions(regions: list[Any], target_fid: int) -> dict[int, int]:
-    """Compute per-line execution counts for one Clang function instantiation via LLVM segment sweep (N38)."""
-    recs: list[tuple[int, int, int, int, int, int]] = []
+    """Compute `{line: execution_count}` matching LLVM 20 `llvm-cov` LineCoverageIterator/LineCoverageStats (N41)."""
+    regs = [
+        _LlvmRegion(r)
+        for r in regions
+        if isinstance(r, list)
+        and len(r) >= 8
+        and int(r[5]) == target_fid
+        and int(r[7]) in (_LLVM_CODE, _LLVM_EXPANSION, _LLVM_SKIPPED, _LLVM_GAP)
+    ]
+    if not regs:
+        return {}
+    segs = _build_llvm_segments(regs)
+    if not segs:
+        return {}
+    out: dict[int, int] = {}
+    i, line = 0, segs[0].line
+    on_line: list[_LlvmSegment] = []
+    wrapped: _LlvmSegment | None = None
+    while i < len(segs):
+        if on_line:
+            wrapped = on_line[-1]
+        on_line = []
+        while i < len(segs) and segs[i].line == line:
+            on_line.append(segs[i])
+            i += 1
+        starts = [s for s in on_line if (not s.gap) and s.has_count and s.entry]
+        skipped_start = bool(on_line) and (not on_line[0].has_count) and on_line[0].entry
+        mapped = (not skipped_start) and ((wrapped is not None and wrapped.has_count) or bool(starts))
+        mapped = mapped or any(s.entry and s.has_count for s in on_line)
+        if mapped:
+            count = wrapped.count if wrapped is not None else 0
+            for s in starts:
+                count = max(count, s.count)
+            out[line] = count
+        line += 1
+    return out
+
+
+_TU_PREFIX_RE = re.compile(r"^([^:]+):(?!:)(.+)$")
+_OP_ANGLE_RE = re.compile(r"\boperator\s*(?:<<=?|>>=?|<=>|<=|>=|->\*?|[<>])")
+_OP_CALL_RE = re.compile(r"^(.*?\boperator\s*\(\s*\))\s*\(")
+_MCDC_REGION_RE = re.compile(r"MC/DC Decision Region \((\d+):(\d+)\) to \((\d+):(\d+)\)")
+_MCDC_VECTOR_RE = re.compile(r"^\s*\|(?:\s*\|)+\s+\d+\s+\{\s*([TF,\-\s]+?)\s*=\s*([TF])\s*\}\s*$")
+_SUBVIEW_SOURCE_LINE_RE = re.compile(r"^  \|\s*\d+\|")
+
+
+_ITANIUM_STATIC_RE = re.compile(r"^_ZL(\d+)(.+)$")
+
+
+def _itanium_static_nontpl_name(sym: str) -> str | None:
+    """Extract base name from un-demangled Itanium `_ZL<len><name><params>` when no demangler is available."""
+    m = _ITANIUM_STATIC_RE.match(sym)
+    if not m:
+        return None
+    name_len = int(m.group(1))
+    rest = m.group(2)
+    if name_len <= 0 or len(rest) < name_len:
+        return None
+    after = rest[name_len:]
+    if after.startswith("I"):  # Itanium template argument list `I...E`
+        return None
+    return rest[:name_len]
+
+
+def _split_clang_tu_prefix(raw_name: str) -> tuple[str, str]:
+    """Split Clang's `<tu_file>:<symbol>` prefix on internal-linkage records without breaking C++ `::`."""
+    m = _TU_PREFIX_RE.match(raw_name)
+    if not m:
+        return "", raw_name
+    return m.group(1), m.group(2)
+
+
+def _is_template_demangled(demangled: str, sym: str = "") -> bool:
+    """Return True if a symbol belongs to a template instantiation or specialization."""
+    if sym and sym == demangled and sym.startswith("_Z"):
+        # Offline fallback when no C++ demangler is on PATH: treat non-`_ZL` or templated `_ZL...I...E`
+        # mangled symbols conservatively as templates so distinct instantiations never collapse.
+        return _itanium_static_nontpl_name(sym) is None
+    cleaned = _OP_ANGLE_RE.sub("operator_op", demangled)
+    return "<" in cleaned
+
+
+def _extract_nontpl_base_name(sym: str, demangled: str) -> str:
+    """Extract canonical function name so C `foo` and C++ `foo(int)` map to the same non-template identity (N40)."""
+    if sym == demangled and sym.startswith("_Z"):
+        static_base = _itanium_static_nontpl_name(sym)
+        if static_base:
+            return static_base
+    if sym == demangled and "(" not in demangled:
+        return sym
+    m_call = _OP_CALL_RE.match(demangled)
+    if m_call:
+        return m_call.group(1).strip()
+    return demangled.split("(", 1)[0].strip() or sym
+
+
+def _is_tu_local_template(tu_prefix: str, sym: str, demangled: str) -> bool:
+    """Return True when a TU-prefixed Clang template record has TU-local identity (e.g. lambda/anon-ns, N40)."""
+    if not tu_prefix:
+        return False
+    # Non-`static` templates (`_Z...` without `_ZL`) only receive a Clang TU prefix because a template
+    # argument or enclosing scope has internal linkage (TU-local lambda, anonymous-namespace type, or
+    # function-local class). Each TU's instantiation is distinct and must not be merged.
+    if not sym.startswith("_ZL"):
+        return True
+    if "$_" in sym or "_GLOBAL__N_1" in sym:
+        return True
+    if "(anonymous namespace)" in demangled or "'lambda" in demangled or "::$_" in demangled:
+        return True
+    return False
+
+
+def _clang_fn_main_loc(
+    fn_entry: dict[str, Any],
+    root: Path,
+    source_roots: tuple[Path, ...],
+) -> tuple[str, int, int] | None:
+    """Return `(def_file, def_start_line, def_start_col)` in the function's primary (non-expanded) file."""
+    fnames = fn_entry.get("filenames") or []
+    regions = fn_entry.get("regions") or []
+    if not fnames or not regions:
+        return None
+    expanded_fids = {
+        int(r[6]) for r in regions if isinstance(r, list) and len(r) >= 8 and int(r[7]) == _LLVM_EXPANSION
+    }
+    main_fid = next((k for k in range(len(fnames)) if k not in expanded_fids), 0)
+    best: tuple[str, int, int] | None = None
     for r in regions:
-        if not isinstance(r, list) or len(r) < 8 or int(r[5]) != target_fid:
+        if not isinstance(r, list) or len(r) < 8:
             continue
-        kind = int(r[7])
-        if kind not in (0, 1, 2, 3):  # Code, Expansion, Skipped, Gap
+        fid = int(r[5])
+        if fid != main_fid or not (0 <= fid < len(fnames)):
             continue
-        recs.append((int(r[0]), int(r[1]), int(r[2]), int(r[3]), int(r[4]), kind))
-    if not recs:
+        cand = (normalize_rel_path(fnames[fid], root, source_roots), int(r[0]), int(r[1]))
+        if best is None or (cand[1], cand[2]) < (best[1], best[2]):
+            best = cand
+    if best is not None:
+        return best
+    r0 = regions[0]
+    if isinstance(r0, list) and len(r0) >= 6:
+        fid0 = int(r0[5])
+        if 0 <= fid0 < len(fnames):
+            return (normalize_rel_path(fnames[fid0], root, source_roots), int(r0[0]), int(r0[1]))
+    return None
+
+
+def _is_clang_placeholder(fn_entry: dict[str, Any]) -> bool:
+    """Return True if a Clang function record is an uncalled TU placeholder (count 0, 1 region, no branches, N40)."""
+    if int(fn_entry.get("count", 0)) != 0:
+        return False
+    regions = fn_entry.get("regions") or []
+    if len(regions) != 1:
+        return False
+    if fn_entry.get("branches") or fn_entry.get("mcdc_records"):
+        return False
+    return True
+
+
+def _parse_mcdc_subview_vectors(
+    mcdc_txt_path: Path,
+    *,
+    root: Path,
+    source_roots: tuple[Path, ...],
+    included_files: set[str],
+) -> dict[tuple[str, str, int, int, int, int], set[tuple[tuple[str, ...], str]]]:
+    """Parse per-instantiation executed MC/DC test vectors from `llvm-cov show --show-mcdc` (`mcdc.txt`, N40)."""
+    if not mcdc_txt_path.is_file():
         return {}
-    # Sort by start ascending, end descending so enclosing regions precede nested regions.
-    recs.sort(key=lambda x: (x[0], x[1], -x[2], -x[3]))
-    active: list[tuple[int, int, int, int, int, int]] = []
-    segments: list[tuple[int, int, int, bool, bool, bool]] = []  # (line, col, count, has_count, is_entry, is_gap)
-
-    def _emit(line: int, col: int, reg: tuple[int, int, int, int, int, int] | None, is_entry: bool) -> None:
-        if reg is None or reg[5] == 2:  # SkippedRegion
-            segments.append((line, col, 0, False, False, False))
-        else:
-            segments.append((line, col, reg[4], True, is_entry, reg[5] == 3))
-
-    def _pop_until(pos: tuple[int, int]) -> None:
-        while active and (active[-1][2], active[-1][3]) <= pos:
-            popped = active.pop()
-            end_pos = (popped[2], popped[3])
-            while active and (active[-1][2], active[-1][3]) == end_pos:
-                active.pop()
-            _emit(end_pos[0], end_pos[1], active[-1] if active else None, False)
-
-    for reg in recs:
-        _pop_until((reg[0], reg[1]))
-        active.append(reg)
-        _emit(reg[0], reg[1], reg, True)
-    while active:
-        popped = active.pop()
-        end_pos = (popped[2], popped[3])
-        while active and (active[-1][2], active[-1][3]) == end_pos:
-            active.pop()
-        _emit(end_pos[0], end_pos[1], active[-1] if active else None, False)
-
-    dedup: list[tuple[int, int, int, bool, bool, bool]] = []
-    for seg in segments:
-        if dedup and dedup[-1][0] == seg[0] and dedup[-1][1] == seg[1]:
-            dedup[-1] = seg
-        else:
-            dedup.append(seg)
-    if not dedup:
+    try:
+        text = mcdc_txt_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return {}
 
-    by_line: dict[int, list[tuple[int, int, int, bool, bool, bool]]] = {}
-    for seg in dedup:
-        by_line.setdefault(seg[0], []).append(seg)
+    vectors: dict[tuple[str, str, int, int, int, int], set[tuple[tuple[str, ...], str]]] = {}
+    cur_file: str | None = next(iter(included_files)) if len(included_files) == 1 else None
+    cur_subview: str | None = None
+    cur_span: tuple[int, int, int, int] | None = None
+    expect_subview_name = False
 
-    line_counts: dict[int, int] = {}
-    wrapped: tuple[int, int, int, bool, bool, bool] | None = None
-    for lno in range(dedup[0][0], dedup[-1][0] + 1):
-        segs = by_line.get(lno, [])
-        starts_at_col1 = bool(segs and segs[0][1] == 1)
-        eff_wrapped = None if starts_at_col1 else wrapped
-        non_gap_entries = [s for s in segs if s[3] and s[4] and not s[5]]
-        has_mapped_wrapped = eff_wrapped is not None and eff_wrapped[3] and not eff_wrapped[5]
-        if non_gap_entries:
-            cnt = max(s[2] for s in non_gap_entries)
-            if has_mapped_wrapped:
-                cnt = max(cnt, eff_wrapped[2])
-            line_counts[lno] = cnt
-        elif has_mapped_wrapped:
-            line_counts[lno] = eff_wrapped[2]
-        if segs:
-            wrapped = segs[-1]
-    return line_counts
+    for line in text.splitlines():
+        if line and not line[0].isspace() and line.endswith(":"):
+            cand = normalize_rel_path(line[:-1], root, source_roots)
+            if cand in included_files:
+                cur_file = cand
+                cur_subview = None
+                cur_span = None
+                expect_subview_name = False
+                continue
+
+        if line == "  ------------------":
+            expect_subview_name = True
+            if cur_subview is not None:
+                cur_span = None
+            continue
+
+        if expect_subview_name:
+            expect_subview_name = False
+            if (
+                line.startswith("  | ")
+                and not line.startswith("  |  ")
+                and line.endswith(":")
+                and not _SUBVIEW_SOURCE_LINE_RE.match(line)
+            ):
+                cur_subview = line[4:-1]
+                cur_span = None
+                continue
+
+        if cur_subview is not None:
+            if not line.startswith("  |") and not line.startswith("  --"):
+                cur_subview = None
+                cur_span = None
+                continue
+            m_reg = _MCDC_REGION_RE.search(line)
+            if m_reg:
+                cur_span = (int(m_reg.group(1)), int(m_reg.group(2)), int(m_reg.group(3)), int(m_reg.group(4)))
+                continue
+            if cur_file is not None and cur_span is not None:
+                m_vec = _MCDC_VECTOR_RE.match(line)
+                if m_vec:
+                    cond_vals = tuple(tok.strip() for tok in m_vec.group(1).split(",") if tok.strip())
+                    res_val = m_vec.group(2)
+                    key = (cur_file, cur_subview, cur_span[0], cur_span[1], cur_span[2], cur_span[3])
+                    vectors.setdefault(key, set()).add((cond_vals, res_val))
+
+    return vectors
+
+
+def _eval_mcdc_independence_pairs(
+    n_conds: int,
+    vectors: set[tuple[tuple[str, ...], str]],
+) -> list[bool]:
+    """Compute per-condition MC/DC independence coverage from merged executed test vectors (N40).
+
+    Implements LLVM CoverageMapping's `MCDCRecord::findIndependencePairs` rule: two executed vectors
+    `(c1, r1)` and `(c2, r2)` prove independence of condition `i` iff `r1 != r2`, condition `i`
+    evaluated to opposite outcomes (`T`/`F`), and every other condition `j != i` either matches or is
+    short-circuited (`-` in either vector).
+    """
+    covered = [False] * n_conds
+    valid = [(c, r) for c, r in vectors if len(c) == n_conds]
+    if len(valid) < 2:
+        return covered
+    t_vecs = [c for c, r in valid if r == "T"]
+    f_vecs = [c for c, r in valid if r == "F"]
+    if not t_vecs or not f_vecs:
+        return covered
+    for i in range(n_conds):
+        found = False
+        for ct in t_vecs:
+            vi = ct[i]
+            if vi == "-":
+                continue
+            for cf in f_vecs:
+                wi = cf[i]
+                if wi == "-" or wi == vi:
+                    continue
+                ok = True
+                for j in range(n_conds):
+                    if j == i:
+                        continue
+                    cj, wj = ct[j], cf[j]
+                    if cj != "-" and wj != "-" and cj != wj:
+                        ok = False
+                        break
+                if ok:
+                    found = True
+                    break
+            if found:
+                break
+        covered[i] = found
+    return covered
 
 
 def load_coverage_dir(
@@ -863,114 +1168,236 @@ def load_coverage_dir(
         for fentry in d0["files"]
     }
 
-    # Per-instantiation MC/DC aggregation (N11): aggregate strictly per (file, mangled_instantiation, decision_span)
-    # so identical instantiations across multiple binaries merge, while distinct template instantiations
-    # (e.g. band<int> vs band<float>) must EACH satisfy MC/DC in both the gate and the report.
-    per_inst_raw: dict[tuple[str, str, int, int, int, int], list[bool]] = {}
+    # Canonical function-identity keys (`fn_id`):
+    #   - Clang non-template functions (including C `static inline` headers compiled in C and C++ TUs):
+    #     `("nontpl", def_file, def_ls, def_cs, base_name)` so TU copies merge and placeholders drop (N40).
+    #   - Clang template instantiations:
+    #     `("tpl", def_file, def_ls, def_cs, sym)` (or `f"{tu_prefix}:{sym}"` for TU-local lambdas/types)
+    #     so distinct instantiations stay separate across statements, branches, and MC/DC (N11, N30, N38, N40).
+    #   - GCC gcov export records: `("gcov", "", 0, 0, name)` (already canonicalized by `_export_gcc_gcov_dir`).
+    FnId = tuple[str, str, int, int, str]
+
+    per_inst_raw: dict[tuple[str, FnId, int, int, int, int], list[bool]] = {}
+    per_inst_mcdc_vecs: dict[tuple[str, FnId, int, int, int, int], set[tuple[tuple[str, ...], str]]] = {}
     has_func_mcdc = False
 
-    # Per-instantiation branch aggregation (N30): aggregate strictly per
-    # (file, mangled_instantiation, branch_span, occurrence) from `functions[].branches` so
-    # Clang does not collapse template branches onto the best-tested instantiation.
-    per_inst_branches: dict[tuple[str, str, int, int, int, int, int], list[int]] = {}
+    per_inst_branches: dict[tuple[str, FnId, int, int, int, int, int], list[int]] = {}
     has_func_branches = False
 
-    # Per-instantiation statement (region + line) aggregation for Clang (N38):
-    # aggregate CodeRegions (kind == 0) and per-function lines strictly per `mangled` instantiation
-    # so Clang and GCC apply the exact same per-instantiation rule across statements, branches, and MC/DC.
-    per_inst_regions: dict[tuple[str, str, int, int, int, int, int], int] = {}
-    per_inst_lines: dict[tuple[str, str, int], int] = {}
+    per_inst_regions: dict[tuple[str, FnId, int, int, int, int, int], int] = {}
+    per_inst_lines: dict[tuple[str, FnId, int], int] = {}
     has_func_regions = False
     has_func_lines = False
 
-    for fn_entry in d0.get("functions") or []:
-        fnames = fn_entry.get("filenames") or []
-        mangled = str(fn_entry.get("name") or "<unknown>")
+    per_inst_fn_counts: dict[tuple[str, FnId], int] = {}
+    per_def_fn_counts: dict[tuple[str, int, int], int] = {}
+    has_func_insts = False
 
+    fn_display_names: dict[FnId, str] = {}
+    fn_canonical_syms: dict[FnId, str] = {}
+
+    raw_fn_entries = d0.get("functions") or []
+    subview_mcdc_vecs = (
+        _parse_mcdc_subview_vectors(
+            cov_dir / "mcdc.txt",
+            root=manifest.root,
+            source_roots=source_roots,
+            included_files=included_files,
+        )
+        if (mcdc_enabled and not is_gcov_export)
+        else {}
+    )
+
+    if is_gcov_export:
+        gcov_to_demangle = [
+            str(fe.get("name") or "")
+            for fe in raw_fn_entries
+            if not fe.get("display_name") and fe.get("name")
+        ]
+        gcov_demangled = _demangle_names(gcov_to_demangle) if gcov_to_demangle else {}
+        canonical_groups: list[tuple[FnId, list[tuple[dict[str, Any], str, str, str, tuple[str, int, int] | None]]]] = []
+        gcov_by_id: dict[FnId, list[tuple[dict[str, Any], str, str, str, tuple[str, int, int] | None]]] = {}
+        for fn_entry in raw_fn_entries:
+            mangled = str(fn_entry.get("name") or "<unknown>")
+            fn_id: FnId = ("gcov", "", 0, 0, mangled)
+            disp = str(fn_entry.get("display_name") or gcov_demangled.get(mangled, mangled))
+            gcov_by_id.setdefault(fn_id, []).append((fn_entry, "", mangled, disp, None))
+            fn_display_names.setdefault(fn_id, disp)
+            fn_canonical_syms.setdefault(fn_id, mangled)
+        canonical_groups = list(gcov_by_id.items())
+    else:
+        split_entries: list[tuple[dict[str, Any], str, str, str]] = []
+        syms_to_demangle: list[str] = []
+        for fn_entry in raw_fn_entries:
+            raw_name = str(fn_entry.get("name") or "<unknown>")
+            tu_prefix, sym = _split_clang_tu_prefix(raw_name)
+            split_entries.append((fn_entry, raw_name, tu_prefix, sym))
+            syms_to_demangle.append(sym)
+        demangled_syms = _demangle_names(syms_to_demangle) if syms_to_demangle else {}
+
+        grouped_clang: dict[FnId, list[tuple[dict[str, Any], str, str, str, tuple[str, int, int] | None]]] = {}
+        for fn_entry, raw_name, tu_prefix, sym in split_entries:
+            dem = demangled_syms.get(sym, sym)
+            main_loc = _clang_fn_main_loc(fn_entry, manifest.root, source_roots)
+            if main_loc is None:
+                fn_id = ("raw", "", 0, 0, raw_name)
+                disp = f"{tu_prefix}:{dem}" if tu_prefix else dem
+                canon_sym = raw_name
+            else:
+                def_file, def_ls, def_cs = main_loc
+                if not _is_template_demangled(dem, sym):
+                    base = _extract_nontpl_base_name(sym, dem)
+                    fn_id = ("nontpl", def_file, def_ls, def_cs, base)
+                    disp = sym if sym == dem else dem
+                    canon_sym = f"{def_file}:{def_ls}:{def_cs}:{base}"
+                elif _is_tu_local_template(tu_prefix, sym, dem):
+                    prefixed = f"{tu_prefix}:{sym}"
+                    fn_id = ("tpl", def_file, def_ls, def_cs, prefixed)
+                    disp = f"{tu_prefix}:{dem}"
+                    canon_sym = prefixed
+                else:
+                    fn_id = ("tpl", def_file, def_ls, def_cs, sym)
+                    disp = dem
+                    canon_sym = sym
+            grouped_clang.setdefault(fn_id, []).append((fn_entry, tu_prefix, sym, disp, main_loc))
+            # Prefer unmangled C display name when merging C and C++ compilations of the same header function.
+            if fn_id not in fn_display_names or (fn_id[0] == "nontpl" and sym == dem):
+                fn_display_names[fn_id] = disp
+            fn_canonical_syms.setdefault(fn_id, canon_sym)
+
+        canonical_groups = []
+        for fn_id, items in grouped_clang.items():
+            # Suppress uncalled TU placeholder records when the same canonical function has >= 1 real record (N40).
+            # If every record is a placeholder (function never called anywhere), keep one zero-count record so
+            # strict coverage still reports the uncalled function as uncovered.
+            real_items = [it for it in items if not _is_clang_placeholder(it[0])]
+            kept_items = real_items if real_items else items[:1]
+            canonical_groups.append((fn_id, kept_items))
+
+    for fn_id, kept_items in canonical_groups:
         if not is_gcov_export:
-            fn_regions = fn_entry.get("regions")
-            if isinstance(fn_regions, list) and fn_regions:
-                reg_occ: dict[tuple[str, int, int, int, int], int] = {}
-                owned_fids: dict[int, str] = {}
-                for fid_i, raw_fn in enumerate(fnames):
-                    frel_i = normalize_rel_path(raw_fn, manifest.root, source_roots)
-                    if frel_i in included_files:
-                        owned_fids[fid_i] = frel_i
-                for reg in fn_regions:
-                    if not isinstance(reg, list) or len(reg) < 8:
-                        continue
-                    if int(reg[7]) != 0:  # CodeRegion only
-                        continue
-                    fid = int(reg[5])
-                    frel = owned_fids.get(fid)
-                    if frel is None:
-                        continue
-                    has_func_regions = True
-                    rspan = (frel, int(reg[0]), int(reg[1]), int(reg[2]), int(reg[3]))
-                    occ = reg_occ.get(rspan, 0)
-                    reg_occ[rspan] = occ + 1
-                    rkey = (frel, mangled, rspan[1], rspan[2], rspan[3], rspan[4], occ)
-                    per_inst_regions[rkey] = per_inst_regions.get(rkey, 0) + int(reg[4])
-                if owned_fids:
-                    fn_line_max: dict[tuple[str, int], int] = {}
-                    for fid_i, frel_i in owned_fids.items():
-                        for lno, lcnt in _count_fn_lines_from_regions(fn_regions, fid_i).items():
-                            lk = (frel_i, lno)
-                            if lk not in fn_line_max or lcnt > fn_line_max[lk]:
-                                fn_line_max[lk] = lcnt
-                    for (frel_i, lno), lcnt in fn_line_max.items():
-                        has_func_lines = True
-                        lkey = (frel_i, mangled, lno)
-                        per_inst_lines[lkey] = per_inst_lines.get(lkey, 0) + lcnt
+            main_loc_first = next((it[4] for it in kept_items if it[4] is not None), None)
+            if main_loc_first is not None:
+                def_file, def_ls, def_cs = main_loc_first
+                if def_file in included_files:
+                    has_func_insts = True
+                    inst_exec = sum(int(it[0].get("count", 0)) for it in kept_items)
+                    per_inst_fn_counts[(def_file, fn_id)] = inst_exec
+                    def_k = (def_file, def_ls, def_cs)
+                    per_def_fn_counts[def_k] = per_def_fn_counts.get(def_k, 0) + inst_exec
 
-        fn_branches = fn_entry.get("branches")
-        if isinstance(fn_branches, list) and fn_branches:
-            span_occ: dict[tuple[str, int, int, int, int], int] = {}
-            for br in fn_branches:
-                if not isinstance(br, list) or len(br) < 9:
+        for fn_entry, tu_prefix, sym, disp, _main_loc in kept_items:
+            fnames = fn_entry.get("filenames") or []
+            raw_name = str(fn_entry.get("name") or "<unknown>")
+
+            if not is_gcov_export:
+                fn_regions = fn_entry.get("regions")
+                if isinstance(fn_regions, list) and fn_regions:
+                    reg_occ: dict[tuple[str, int, int, int, int], int] = {}
+                    owned_fids: dict[int, str] = {}
+                    for fid_i, raw_fn in enumerate(fnames):
+                        frel_i = normalize_rel_path(raw_fn, manifest.root, source_roots)
+                        if frel_i in included_files:
+                            owned_fids[fid_i] = frel_i
+                    for reg in fn_regions:
+                        if not isinstance(reg, list) or len(reg) < 8:
+                            continue
+                        if int(reg[7]) != _LLVM_CODE:  # CodeRegion only
+                            continue
+                        fid = int(reg[5])
+                        frel = owned_fids.get(fid)
+                        if frel is None:
+                            continue
+                        has_func_regions = True
+                        rspan = (frel, int(reg[0]), int(reg[1]), int(reg[2]), int(reg[3]))
+                        occ = reg_occ.get(rspan, 0)
+                        reg_occ[rspan] = occ + 1
+                        rkey = (frel, fn_id, rspan[1], rspan[2], rspan[3], rspan[4], occ)
+                        per_inst_regions[rkey] = per_inst_regions.get(rkey, 0) + int(reg[4])
+                    if owned_fids:
+                        fn_line_max: dict[tuple[str, int], int] = {}
+                        for fid_i, frel_i in owned_fids.items():
+                            for lno, lcnt in _count_fn_lines_from_regions(fn_regions, fid_i).items():
+                                lk = (frel_i, lno)
+                                if lk not in fn_line_max or lcnt > fn_line_max[lk]:
+                                    fn_line_max[lk] = lcnt
+                        for (frel_i, lno), lcnt in fn_line_max.items():
+                            has_func_lines = True
+                            lkey = (frel_i, fn_id, lno)
+                            per_inst_lines[lkey] = per_inst_lines.get(lkey, 0) + lcnt
+
+            fn_branches = fn_entry.get("branches")
+            if isinstance(fn_branches, list) and fn_branches:
+                span_occ: dict[tuple[str, int, int, int, int], int] = {}
+                for br in fn_branches:
+                    if not isinstance(br, list) or len(br) < 9:
+                        continue
+                    kind = int(br[8])
+                    if kind not in (4, 6):  # BranchRegion (4) or MCDCBranchRegion (6)
+                        continue
+                    fid = int(br[6])
+                    if not (0 <= fid < len(fnames)):
+                        continue
+                    frel = normalize_rel_path(fnames[fid], manifest.root, source_roots)
+                    if frel not in included_files:
+                        continue
+                    has_func_branches = True
+                    span_k = (frel, int(br[0]), int(br[1]), int(br[2]), int(br[3]))
+                    occ = span_occ.get(span_k, 0)
+                    span_occ[span_k] = occ + 1
+                    bkey = (frel, fn_id, span_k[1], span_k[2], span_k[3], span_k[4], occ)
+                    tc, fc = int(br[4]), int(br[5])
+                    if bkey not in per_inst_branches:
+                        per_inst_branches[bkey] = [tc, fc]
+                    else:
+                        per_inst_branches[bkey][0] += tc
+                        per_inst_branches[bkey][1] += fc
+
+            if not mcdc_enabled:
+                continue
+            fn_recs = fn_entry.get("mcdc_records")
+            if not isinstance(fn_recs, list) or not fn_recs:
+                continue
+            # Match `llvm-cov show` subview labels (demangled or raw) when merging multi-TU MC/DC vectors.
+            subview_candidates = [raw_name]
+            if tu_prefix:
+                prefixed_disp = disp if disp.startswith(f"{tu_prefix}:") else f"{tu_prefix}:{disp}"
+                subview_candidates.insert(0, prefixed_disp)
+                if disp != sym:
+                    subview_candidates.append(f"{tu_prefix}:{sym}")
+            elif disp != raw_name:
+                subview_candidates.insert(0, disp)
+            for rec in fn_recs:
+                if not isinstance(rec, list) or len(rec) < 7 or not isinstance(rec[-1], list):
                     continue
-                kind = int(br[8])
-                if kind not in (4, 6):  # BranchRegion (4) or MCDCBranchRegion (6)
-                    continue
-                fid = int(br[6])
+                fid = int(rec[4]) if isinstance(rec[4], int) else 0
                 if not (0 <= fid < len(fnames)):
                     continue
                 frel = normalize_rel_path(fnames[fid], manifest.root, source_roots)
                 if frel not in included_files:
                     continue
-                has_func_branches = True
-                span_k = (frel, int(br[0]), int(br[1]), int(br[2]), int(br[3]))
-                occ = span_occ.get(span_k, 0)
-                span_occ[span_k] = occ + 1
-                bkey = (frel, mangled, span_k[1], span_k[2], span_k[3], span_k[4], occ)
-                tc, fc = int(br[4]), int(br[5])
-                if bkey not in per_inst_branches:
-                    per_inst_branches[bkey] = [tc, fc]
-                else:
-                    per_inst_branches[bkey][0] += tc
-                    per_inst_branches[bkey][1] += fc
+                has_func_mcdc = True
+                ls, cs, le, ce = int(rec[0]), int(rec[1]), int(rec[2]), int(rec[3])
+                key = (frel, fn_id, ls, cs, le, ce)
+                conds = [bool(c) for c in rec[-1]]
+                if key not in per_inst_raw:
+                    per_inst_raw[key] = conds
+                elif len(per_inst_raw[key]) == len(conds):
+                    per_inst_raw[key] = [a or b for a, b in zip(per_inst_raw[key], conds)]
+                if subview_mcdc_vecs and len(kept_items) > 1:
+                    for sv_name in subview_candidates:
+                        vecs = subview_mcdc_vecs.get((frel, sv_name, ls, cs, le, ce))
+                        if vecs:
+                            per_inst_mcdc_vecs.setdefault(key, set()).update(vecs)
+                            break
 
-        if not mcdc_enabled:
-            continue
-        fn_recs = fn_entry.get("mcdc_records")
-        if not isinstance(fn_recs, list) or not fn_recs:
-            continue
-        for rec in fn_recs:
-            if not isinstance(rec, list) or len(rec) < 7 or not isinstance(rec[-1], list):
-                continue
-            fid = int(rec[4]) if isinstance(rec[4], int) else 0
-            if not (0 <= fid < len(fnames)):
-                continue
-            frel = normalize_rel_path(fnames[fid], manifest.root, source_roots)
-            if frel not in included_files:
-                continue
-            has_func_mcdc = True
-            key = (frel, mangled, int(rec[0]), int(rec[1]), int(rec[2]), int(rec[3]))
-            conds = [bool(c) for c in rec[-1]]
-            if key not in per_inst_raw:
-                per_inst_raw[key] = conds
-            elif len(per_inst_raw[key]) == len(conds):
-                per_inst_raw[key] = [a or b for a, b in zip(per_inst_raw[key], conds)]
+    # When multiple TU copies of the same canonical function (e.g. C `static inline` in a.c & b.c)
+    # contributed complementary executed MC/DC test vectors, re-evaluate independence pairs on the union (N40).
+    for key, vecs in per_inst_mcdc_vecs.items():
+        if key in per_inst_raw and vecs:
+            cur_conds = per_inst_raw[key]
+            merged_conds = _eval_mcdc_independence_pairs(len(cur_conds), vecs)
+            per_inst_raw[key] = [a or b for a, b in zip(cur_conds, merged_conds)]
 
     per_inst_reg_by_file: dict[str, list[int]] = {}
     for (frel, *_), cnt in per_inst_regions.items():
@@ -984,15 +1411,22 @@ def load_coverage_dir(
     for (frel, *_), counts in per_inst_branches.items():
         per_inst_br_by_file.setdefault(frel, []).append(counts)
 
-    demangled_map = _demangle_names([k[1] for k in per_inst_raw]) if per_inst_raw else {}
+    per_inst_fn_by_file: dict[str, list[int]] = {}
+    for (frel, _fid), cnt in per_inst_fn_counts.items():
+        per_inst_fn_by_file.setdefault(frel, []).append(cnt)
+
+    per_def_fn_by_file: dict[str, list[int]] = {}
+    for (frel, _dls, _dcs), cnt in per_def_fn_counts.items():
+        per_def_fn_by_file.setdefault(frel, []).append(cnt)
+
     per_inst_by_file: dict[str, list[dict[str, Any]]] = {}
-    for (frel, mangled, ls, cs, le, ce), conds in sorted(per_inst_raw.items()):
+    for (frel, fn_id, ls, cs, le, ce), conds in sorted(per_inst_raw.items()):
         cov_n = sum(1 for b in conds if b)
         per_inst_by_file.setdefault(frel, []).append(
             {
                 "file": frel,
-                "function": demangled_map.get(mangled, mangled),
-                "mangled_function": mangled,
+                "function": fn_display_names.get(fn_id, fn_id[4]),
+                "mangled_function": fn_canonical_syms.get(fn_id, fn_id[4]),
                 "start_line": ls,
                 "start_col": cs,
                 "end_line": le,
@@ -1013,6 +1447,10 @@ def load_coverage_dir(
     total_reg_covered = 0
     total_line_count = 0
     total_line_covered = 0
+    total_fn_count = 0
+    total_fn_covered = 0
+    total_inst_count = 0
+    total_inst_covered = 0
     used_file_records_mcdc = False
 
     for fentry in sorted(d0["files"], key=lambda x: normalize_rel_path(x["filename"], manifest.root, source_roots)):
@@ -1097,14 +1535,32 @@ def load_coverage_dir(
         else:
             file_branches = clean_metric(fs.get("branches"))
 
+        if has_func_insts:
+            f_defs = per_def_fn_by_file.get(rel, [])
+            f_def_cnt = len(f_defs)
+            f_def_cov = sum(1 for c in f_defs if c > 0)
+            file_functions = clean_metric({"count": f_def_cnt, "covered": f_def_cov})
+            total_fn_count += f_def_cnt
+            total_fn_covered += f_def_cov
+
+            f_insts = per_inst_fn_by_file.get(rel, [])
+            f_inst_cnt = len(f_insts)
+            f_inst_cov = sum(1 for c in f_insts if c > 0)
+            file_instantiations = clean_metric({"count": f_inst_cnt, "covered": f_inst_cov})
+            total_inst_count += f_inst_cnt
+            total_inst_covered += f_inst_cov
+        else:
+            file_functions = clean_metric(fs.get("functions"))
+            file_instantiations = clean_metric(fs.get("instantiations"))
+
         mcdc_decisions.extend(file_decisions)
 
         files_summary.append(
             {
                 "file": rel,
                 "regions": file_regions,
-                "functions": clean_metric(fs.get("functions")),
-                "instantiations": clean_metric(fs.get("instantiations")),
+                "functions": file_functions,
+                "instantiations": file_instantiations,
                 "lines": file_lines_metric,
                 "branches": file_branches,
                 "mcdc": file_mcdc,
@@ -1120,7 +1576,7 @@ def load_coverage_dir(
     )
 
     instantiated_spans: dict[str, list[tuple[int, int, int, int]]] = {}
-    for fn_entry in d0.get("functions") or []:
+    for fn_entry in raw_fn_entries:
         fnames = fn_entry.get("filenames") or []
         regions = fn_entry.get("regions") or []
         if not fnames or not regions:
@@ -1169,11 +1625,21 @@ def load_coverage_dir(
         if has_func_branches
         else clean_metric(totals_raw.get("branches"))
     )
+    totals_functions = (
+        clean_metric({"count": total_fn_count, "covered": total_fn_covered})
+        if has_func_insts
+        else clean_metric(totals_raw.get("functions"))
+    )
+    totals_instantiations = (
+        clean_metric({"count": total_inst_count, "covered": total_inst_covered})
+        if has_func_insts
+        else clean_metric(totals_raw.get("instantiations"))
+    )
 
     totals = {
         "regions": totals_regions,
-        "functions": clean_metric(totals_raw.get("functions")),
-        "instantiations": clean_metric(totals_raw.get("instantiations")),
+        "functions": totals_functions,
+        "instantiations": totals_instantiations,
         "lines": totals_lines,
         "branches": totals_branches,
         "mcdc": totals_mcdc,
@@ -1223,10 +1689,14 @@ def _loc(d: dict[str, Any]) -> str:
 def build_baseline_payload(summary: dict[str, Any]) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "schema_version": 1,
+        "counting_rules_version": int(summary.get("counting_rules_version", COVERAGE_COUNTING_RULES_VERSION)),
+        "counting_rules": str(summary.get("counting_rules", COVERAGE_COUNTING_RULES_ID)),
         "project": summary["project"],
         "suite": summary["suite"],
         "toolchain": summary.get("toolchain", "clang"),
         "mcdc_enabled": summary["mcdc_enabled"],
+        "statement_policy": "per-instantiation",
+        "branch_policy": "per-instantiation",
         "mcdc_policy": "per-instantiation",
         "git_commit": summary["git_commit"],
         "compiler": summary["compiler"],
@@ -1271,6 +1741,10 @@ def render_markdown(summary: dict[str, Any]) -> str:
     lines.append(f"- **Test suite:** `{summary['suite']}`")
     lines.append(f"- **Compiler & tools:** `{summary['compiler']}` / `{summary['llvm_cov']}`")
     lines.append(f"- **Instrumentation flags:** `{inst_flags}`")
+    lines.append(
+        f"- **Counting rules:** `{summary.get('counting_rules', COVERAGE_COUNTING_RULES_ID)}` "
+        f"(version `{summary.get('counting_rules_version', COVERAGE_COUNTING_RULES_VERSION)}`)"
+    )
     lines.append(
         "- **Template coverage policy:** `per-instantiation` (every template instantiation must independently "
         "satisfy statement (region/line), decision/branch, and MC/DC coverage; compile-time-only `constexpr` "
@@ -1357,6 +1831,30 @@ def check_against_baseline(
     single_config_mode: bool = False,
 ) -> bool:
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    cur_toolchain = str(current.get("toolchain") or "clang")
+    base_toolchain = baseline.get("toolchain")
+    if base_toolchain is not None and str(base_toolchain) != cur_toolchain:
+        print(
+            f"ERROR: Coverage baseline '{baseline_path}' was captured with toolchain {base_toolchain!r}, "
+            f"but current coverage uses toolchain {cur_toolchain!r}. Refusing cross-toolchain baseline comparison — "
+            "rewrite the baseline with `sfwa-qa coverage --write-baseline` or pass `--no-check-baseline`.",
+            file=sys.stderr,
+        )
+        return False
+
+    cur_rules = current.get("counting_rules_version", COVERAGE_COUNTING_RULES_VERSION)
+    base_rules = baseline.get("counting_rules_version")
+    if base_rules != cur_rules:
+        base_desc = repr(base_rules) if base_rules is not None else "1 (legacy unversioned)"
+        print(
+            f"ERROR: Coverage baseline '{baseline_path}' was captured under counting_rules_version={base_desc}, "
+            f"which does not match current counting_rules_version={cur_rules!r} ({COVERAGE_COUNTING_RULES_ID}). "
+            "Refusing to compare across incompatible coverage counting rules — rewrite the baseline with "
+            "`sfwa-qa coverage --write-baseline`.",
+            file=sys.stderr,
+        )
+        return False
+
     base_configs = baseline.get("configs", {})
     primary_base = baseline.get("primary_config")
     ok = True
@@ -1630,23 +2128,35 @@ def _export_gcc_gcov_dir(
             fb = file_branches.setdefault(rel, {})
             fc = file_conds.setdefault(rel, {})
 
+            tu_fn_map: dict[str, str] = {}
             for fn in fentry.get("functions") or []:
                 mangled = str(fn.get("name") or "")
                 if not mangled:
                     continue
+                dem = str(fn.get("demangled_name") or mangled)
+                sl = int(fn.get("start_line", 0))
+                sc = int(fn.get("start_column", 0))
+                if not _is_template_demangled(dem, mangled) and sl > 0:
+                    base = _extract_nontpl_base_name(mangled, dem)
+                    canon_key = f"nontpl:{sl}:{sc}:{base}"
+                else:
+                    canon_key = mangled
+                tu_fn_map[mangled] = canon_key
                 cnt = int(fn.get("execution_count", 0))
-                if mangled not in ff:
-                    ff[mangled] = {
-                        "name": mangled,
-                        "demangled": str(fn.get("demangled_name") or mangled),
-                        "start_line": int(fn.get("start_line", 0)),
-                        "start_col": int(fn.get("start_column", 0)),
+                if canon_key not in ff:
+                    ff[canon_key] = {
+                        "name": canon_key,
+                        "demangled": dem,
+                        "start_line": sl,
+                        "start_col": sc,
                         "end_line": int(fn.get("end_line", 0)),
                         "end_col": int(fn.get("end_column", 0)),
                         "count": cnt,
                     }
                 else:
-                    ff[mangled]["count"] += cnt
+                    ff[canon_key]["count"] += cnt
+                    if mangled == dem:
+                        ff[canon_key]["demangled"] = dem
 
             for ln in fentry.get("lines") or []:
                 lno = int(ln.get("line_number", 0))
@@ -1654,7 +2164,8 @@ def _export_gcc_gcov_dir(
                     continue
                 lcnt = int(ln.get("count", 0))
                 unexec_blk = bool(ln.get("unexecuted_block", False))
-                fn_name = str(ln.get("function_name") or "<global>")
+                raw_fn_name = str(ln.get("function_name") or "<global>")
+                fn_name = tu_fn_map.get(raw_fn_name, raw_fn_name)
                 lkey = (fn_name, lno)
                 l_info = fl.setdefault(
                     lkey,
@@ -1766,6 +2277,7 @@ def _export_gcc_gcov_dir(
             functions_json.append(
                 {
                     "name": mangled,
+                    "display_name": fobj["demangled"],
                     "count": fobj["count"],
                     "filenames": [abs_file],
                     "regions": [[sl, max(1, sc), max(sl, el), max(1, ec), fobj["count"], 0, 0, 0]],
@@ -2353,10 +2865,14 @@ def run_coverage(
     eff_git_dirty = recorded_git_dirty if recorded_git_dirty is not None else is_git_dirty(manifest.root)
     summary = {
         "schema_version": 1,
+        "counting_rules_version": COVERAGE_COUNTING_RULES_VERSION,
+        "counting_rules": COVERAGE_COUNTING_RULES_ID,
         "project": manifest.project.name,
         "suite": "unit",
         "toolchain": eff_toolchain,
         "mcdc_enabled": mcdc_effective,
+        "statement_policy": "per-instantiation",
+        "branch_policy": "per-instantiation",
         "mcdc_policy": "per-instantiation",
         "git_commit": eff_git_commit,
         "git_dirty": eff_git_dirty,
@@ -2428,7 +2944,7 @@ def run_coverage(
             single_config_mode=single_config_mode,
         )
         if not baseline_ok:
-            print("\nERROR: Coverage regressed below baseline.", file=sys.stderr)
+            print("\nERROR: Coverage baseline check failed (regression or incompatible baseline).", file=sys.stderr)
             exit_code = 1
 
     for cfg_name, cfg in configs_summary.items():
@@ -2462,6 +2978,8 @@ def run_coverage(
     # Emit live coverage_result.json into every coverage output directory for scorecard & release-pack (S3).
     result_payload = {
         "schema_version": 2,
+        "counting_rules_version": COVERAGE_COUNTING_RULES_VERSION,
+        "counting_rules": COVERAGE_COUNTING_RULES_ID,
         "project": manifest.project.name,
         "mode": cov_cfg.mode,
         "toolchain": eff_toolchain,
@@ -2472,6 +2990,8 @@ def run_coverage(
         "compiler": compiler_ver,
         "llvm_cov": llvm_cov_ver,
         "mcdc_enabled": mcdc_effective,
+        "statement_policy": "per-instantiation",
+        "branch_policy": "per-instantiation",
         "mcdc_policy": "per-instantiation",
         "primary_config": primary_cfg,
         "thresholds": {

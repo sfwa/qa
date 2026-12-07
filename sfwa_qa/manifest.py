@@ -558,7 +558,7 @@ def load_manifest(manifest_path: Path) -> Manifest:
         mode=misra_mode,
         c_standard=c_std,
         cpp_standard=cpp_std,
-        deviations=_as_opt_str(misra_raw.get("deviations"), "misra.deviations"),
+        deviations=_as_opt_str(misra_raw.get("deviations", "docs/misra_deviations.toml"), "misra.deviations"),
         baseline=_as_opt_str(misra_raw.get("baseline"), "misra.baseline"),
         sync_clang_tidy=_as_opt_str(misra_raw.get("sync_clang_tidy"), "misra.sync_clang_tidy"),
         cmake_args=_as_str_tuple(misra_raw.get("cmake_args"), "misra.cmake_args"),
