@@ -27,7 +27,7 @@ jobs:
           - label: arm64
             runner: ubuntu-24.04-arm
     container:
-      image: ghcr.io/sfwa/qa-toolchain:0.1.0@sha256:61fa4ad66a2309ba53f2ede8a1a4aabae5a672d3a3f079f75627cefc7360c4ca
+      image: ghcr.io/sfwa/qa-toolchain@sha256:795674b4f8840ee33b678b54f9aaad021076b9505477d720489366c83c4384bb
     steps:
       - uses: actions/checkout@v4
 

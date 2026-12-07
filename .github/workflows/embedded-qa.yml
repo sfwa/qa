@@ -12,7 +12,7 @@ on:
         description: "Pinned multi-arch SFWA QA toolchain container image (with @sha256 digest)"
         type: string
         required: false
-        default: "ghcr.io/sfwa/qa-toolchain:0.1.0@sha256:61fa4ad66a2309ba53f2ede8a1a4aabae5a672d3a3f079f75627cefc7360c4ca"
+        default: "ghcr.io/sfwa/qa-toolchain@sha256:795674b4f8840ee33b678b54f9aaad021076b9505477d720489366c83c4384bb"
       run_sync_check:
         description: "Validate manifest, safety manual, and synced IDE configs"
         type: boolean
@@ -84,19 +84,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Validate manifest, deviation schemas, and AC 20-148 safety manual
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: validate
           manifest: ${{ inputs.manifest }}
           install-tools: never
       - name: Verify synced IDE configs have not drifted
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: check-sync
           manifest: ${{ inputs.manifest }}
           install-tools: never
       - name: Verify bidirectional requirements traceability (RTM)
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: trace
           manifest: ${{ inputs.manifest }}
@@ -127,7 +127,7 @@ jobs:
 
       - name: Run Clang coverage & MC/DC gate
         id: cov
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: coverage
           manifest: ${{ inputs.manifest }}
@@ -146,7 +146,7 @@ jobs:
 
       - name: Analyze cross-module Data & Control Coupling against dynamic coverage
         if: ${{ matrix.platform.label == 'x86_64' && matrix.config == 'default' }}
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: coupling
           manifest: ${{ inputs.manifest }}
@@ -174,7 +174,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run MISRA-C, MISRA-C++, and structural checks
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: misra
           manifest: ${{ inputs.manifest }}
@@ -196,7 +196,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Build and run host compiler matrix
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: host-tests
           manifest: ${{ inputs.manifest }}
@@ -205,7 +205,7 @@ jobs:
 
       - name: Generate structured Software Verification Results (SVR)
         if: ${{ matrix.platform.label == 'x86_64' }}
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: test-report
           manifest: ${{ inputs.manifest }}
@@ -233,7 +233,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Cross-compile and verify forbidden symbols
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: embedded
           manifest: ${{ inputs.manifest }}
@@ -241,7 +241,7 @@ jobs:
           install-tools: never
 
       - name: Measure static stack usage (-fstack-usage) and Flash/RAM footprint
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: resources
           manifest: ${{ inputs.manifest }}
@@ -250,7 +250,7 @@ jobs:
           args: "--out-dir build-resources/resources"
 
       - name: Run bare-metal target tests (QEMU Cortex-M / custom target)
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: target-test
           manifest: ${{ inputs.manifest }}
@@ -259,7 +259,7 @@ jobs:
           args: "--out-dir build-target-svr/target_svr"
 
       - name: Run DO-332 OOT inventory and deactivated-code audit
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: do332
           manifest: ${{ inputs.manifest }}
@@ -355,7 +355,7 @@ jobs:
         continue-on-error: true
 
       - name: Generate initial SCI for scorecard evaluation
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: release-pack
           manifest: ${{ inputs.manifest }}
@@ -363,7 +363,7 @@ jobs:
           args: "--out-dir build-qdp"
 
       - name: Generate DO-178C Annex A Pre-Qualification Scorecard
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: scorecard
           manifest: ${{ inputs.manifest }}
@@ -371,7 +371,7 @@ jobs:
           args: "--out-dir qdp-inputs/scorecard --trace-dir qdp-inputs/trace --svr-dir qdp-inputs/svr --target-svr-dir qdp-inputs/target_svr --resources-dir qdp-inputs/resources --coupling-dir qdp-inputs/coupling --do332-dir qdp-inputs/do332 --qdp-dir build-qdp"
 
       - name: Assemble final Pre-Qualification Data Package (SCI, VDD, OPR, evidence, scorecard, SHA256SUMS)
-        uses: sfwa/qa@main
+        uses: sfwa/qa@v0.1.1
         with:
           command: release-pack
           manifest: ${{ inputs.manifest }}
