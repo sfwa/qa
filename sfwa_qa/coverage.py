@@ -1352,9 +1352,10 @@ def _collect_assert_wrapper_macros(
     root: Path,
     included_files: set[str],
     src_cache: dict[str, list[str]],
-) -> set[str]:
-    """Collect `#define` macro names across owned files whose replacement list invokes `assert(` (N53)."""
-    names: set[str] = set()
+) -> dict[str, str | None]:
+    """Map `#define` wrapper macro names across owned files to their `assert(...)` argument text (N53, N54)."""
+    raw_defs: dict[str, str] = {}
+    assert_macros: dict[str, str | None] = {}
     for frel in sorted(included_files):
         lines = _load_source_lines(root, frel, src_cache)
         i = 0
@@ -1371,10 +1372,37 @@ def _collect_assert_wrapper_macros(
                 i += 1
                 combined = combined.rstrip()[:-1] + " " + lines[i]
             body = combined[m.end() :]
-            if _ASSERT_TOKEN_RE.search(body):
-                names.add(macro_name)
+            raw_defs[macro_name] = body
+            m_tok = _ASSERT_TOKEN_RE.search(body)
+            if m_tok:
+                open_col0 = m_tok.end() - 1
+                assert_macros[macro_name] = _extract_balanced_call_arg([body], 1, open_col0)
             i += 1
-    return names
+
+    # Resolve transitive wrappers (e.g. `#define OUTER(a, b) INNER((a) > 0 || (b) > 0)`).
+    for _hop in range(4):
+        if not assert_macros:
+            break
+        known_pat = re.compile(
+            r"\b(" + "|".join(re.escape(k) for k in sorted(assert_macros)) + r")\s*\("
+        )
+        added = False
+        for name, body in raw_defs.items():
+            if name in assert_macros:
+                continue
+            m_wrap = known_pat.search(body)
+            if not m_wrap:
+                continue
+            inner_name = m_wrap.group(1)
+            inner_call_arg = _extract_balanced_call_arg([body], 1, m_wrap.end() - 1)
+            inner_body_arg = assert_macros.get(inner_name)
+            parts = [p for p in (inner_body_arg, inner_call_arg) if p]
+            assert_macros[name] = " ".join(parts) if parts else ""
+            added = True
+        if not added:
+            break
+
+    return assert_macros
 
 
 def _extract_balanced_call_arg(lines: list[str], ls: int, open_paren_col0: int) -> str | None:
@@ -1436,16 +1464,17 @@ def _extract_balanced_call_arg(lines: list[str], ls: int, open_paren_col0: int) 
 
 
 def _is_c_assert_site(
-    root: Path,
+    manifest: Manifest,
     frel: str,
     ls: int,
     cs: int,
     src_cache: dict[str, list[str]],
-    assert_macro_names_box: list[set[str] | None],
+    assert_macros_box: list[dict[str, str | None] | None],
     included_files: set[str],
+    source_roots: tuple[Path, ...],
 ) -> tuple[bool, str | None]:
-    """Return `(is_assert_site, stripped_arg_or_none)` for a zero-width branch/decision site `(frel, ls, cs)` (N53)."""
-    lines = _load_source_lines(root, frel, src_cache)
+    """Return `(is_assert_site, stripped_arg_or_none)` for a zero-width branch/decision site `(frel, ls, cs)` (N53, N54)."""
+    lines = _load_source_lines(manifest.root, frel, src_cache)
     if not (1 <= ls <= len(lines)):
         return False, None
     line_text = lines[ls - 1]
@@ -1459,10 +1488,22 @@ def _is_c_assert_site(
         return True, _extract_balanced_call_arg(lines, ls, open_col0)
     m_ident = _IDENT_CALL_RE.match(tail)
     if m_ident:
-        if assert_macro_names_box[0] is None:
-            assert_macro_names_box[0] = _collect_assert_wrapper_macros(root, included_files, src_cache)
-        if m_ident.group(1) in assert_macro_names_box[0]:
-            return True, None
+        if assert_macros_box[0] is None:
+            scan_files = set(included_files)
+            try:
+                for proj_p in resolve_project_files(
+                    manifest.root, manifest.project.sources, manifest.project.exclude
+                ):
+                    scan_files.add(normalize_rel_path(str(proj_p), manifest.root, source_roots))
+            except OSError:
+                pass
+            assert_macros_box[0] = _collect_assert_wrapper_macros(manifest.root, scan_files, src_cache)
+        macro_name = m_ident.group(1)
+        if macro_name in assert_macros_box[0]:
+            body_arg = assert_macros_box[0][macro_name]
+            call_arg = _extract_balanced_call_arg(lines, ls, col0 + m_ident.end() - 1)
+            parts = [p for p in (body_arg, call_arg) if p is not None and p.strip()]
+            return True, (" ".join(parts) if parts else "")
     return False, None
 
 
@@ -1473,7 +1514,7 @@ def _count_logical_branch_ops(cleaned_expr: str) -> int:
 
 def _find_glibc_c_assert_sizeof_skips(
     *,
-    root: Path,
+    manifest: Manifest,
     sym: str,
     mcdc_enabled: bool,
     fn_idx: int,
@@ -1485,23 +1526,25 @@ def _find_glibc_c_assert_sizeof_skips(
     mcdc_resolved_fid: dict[tuple[int, int], int],
     mcdc_show_entries: dict[tuple[int, int], dict[str, Any] | None],
     src_cache: dict[str, list[str]],
-    assert_macro_names_box: list[set[str] | None],
-) -> tuple[set[int], set[int]]:
-    """Identify glibc GNU-C unevaluated `sizeof ((expr) ? 1 : 0)` duplicate branches and MC/DC decisions at `assert(...)` sites (N53).
+    assert_macros_box: list[dict[str, str | None] | None],
+) -> tuple[set[int], set[int], set[int]]:
+    """Identify glibc GNU-C unevaluated `sizeof ((expr) ? 1 : 0)` duplicate regions, branches, and MC/DC decisions at `assert(...)` sites (N53, N54).
 
     In GNU C mode (`__GNUC__` without `__STRICT_ANSI__`), glibc's `<assert.h>` evaluates `expr`
     inside an unevaluated `sizeof ((expr) ? 1 : 0)` before `if (expr) ; else __assert_fail(...)`.
     Clang 20 instruments both copies at the identical zero-width macro-call span `(ls, cs, ls, cs)`.
     ISO C (`-std=c99`/`c11`/`c17`) and C++ (`static_cast<bool>`) emit only one copy and are untouched.
     """
+    root = manifest.root
+    skip_regions: set[int] = set()
     skip_branches: set[int] = set()
     skip_mcdc: set[int] = set()
     if sym.startswith("_Z"):
-        return skip_branches, skip_mcdc
+        return skip_regions, skip_branches, skip_mcdc
 
     fn_branches = fn_entry.get("branches")
     if not isinstance(fn_branches, list) or len(fn_branches) < 2:
-        return skip_branches, skip_mcdc
+        return skip_regions, skip_branches, skip_mcdc
 
     # Group zero-width branches by `(frel, ls, cs)` in exact export order.
     zw_branches: dict[tuple[str, int, int], list[tuple[int, int, int, int, bool, bool]]] = {}
@@ -1525,7 +1568,27 @@ def _find_glibc_c_assert_sizeof_skips(
         zw_branches.setdefault((frel, bls, bcs), []).append((br_idx, kind, tc, fc, tf, ff))
 
     if not zw_branches:
-        return skip_branches, skip_mcdc
+        return skip_regions, skip_branches, skip_mcdc
+
+    # Group zero-width code regions by `(frel, ls, cs)` in exact export order for N53/N54.
+    zw_regions: dict[tuple[str, int, int], list[tuple[int, int]]] = {}
+    fn_regions = fn_entry.get("regions")
+    if isinstance(fn_regions, list) and fn_regions:
+        for reg_idx, reg in enumerate(fn_regions):
+            if not isinstance(reg, list) or len(reg) < 8:
+                continue
+            if int(reg[7]) != _LLVM_CODE:
+                continue
+            rls, rcs, rle, rce = int(reg[0]), int(reg[1]), int(reg[2]), int(reg[3])
+            if rls != rle or rcs != rce:
+                continue
+            fid = int(reg[5])
+            if not (0 <= fid < len(fnames)):
+                continue
+            frel = normalize_rel_path(fnames[fid], root, source_roots)
+            site = (frel, rls, rcs)
+            if site in zw_branches:
+                zw_regions.setdefault(site, []).append((reg_idx, int(reg[4])))
 
     zw_mcdc: dict[tuple[str, int, int], list[tuple[int, list[bool], dict[str, Any] | None]]] = {}
     if mcdc_enabled:
@@ -1547,17 +1610,28 @@ def _find_glibc_c_assert_sizeof_skips(
                 show_entry = mcdc_show_entries.get((fn_idx, rec_idx))
                 zw_mcdc.setdefault((frel, ls, cs), []).append((rec_idx, conds, show_entry))
 
+    def _drop_sizeof_regions(site_key: tuple[str, int, int], k_conds: int, expr_arg: str | None) -> None:
+        # In glibc GNU C `((void) sizeof ((expr) ? 1 : 0), ...)`, the `sizeof` copy emits
+        # `2*k + n_ternary` zero-width code regions immediately after the site's first code region.
+        site_zregs = zw_regions.get(site_key, [])
+        n_tern = expr_arg.count("?") if expr_arg is not None else 0
+        n_drop = 2 * k_conds + n_tern
+        if len(site_zregs) >= 1 + n_drop:
+            for reg_idx, _cnt in site_zregs[1 : 1 + n_drop]:
+                skip_regions.add(reg_idx)
+
     for site, site_brs in zw_branches.items():
         if len(site_brs) < 2:
             continue
         frel, ls, cs = site
         is_assert, assert_arg = _is_c_assert_site(
-            root, frel, ls, cs, src_cache, assert_macro_names_box, included_files
+            manifest, frel, ls, cs, src_cache, assert_macros_box, included_files, source_roots
         )
         if not is_assert:
             continue
 
         site_recs = zw_mcdc.get(site, [])
+        site_zregs = zw_regions.get(site, [])
         if len(site_recs) == 2:
             r0_idx, r0_conds, r0_show = site_recs[0]
             _r1_idx, r1_conds, _r1_show = site_recs[1]
@@ -1574,33 +1648,46 @@ def _find_glibc_c_assert_sizeof_skips(
                 skip_mcdc.add(r0_idx)
                 for b in site_brs[:k]:
                     skip_branches.add(b[0])
+                _drop_sizeof_regions(site, k, assert_arg)
         elif len(site_recs) == 0 and len(site_brs) % 2 == 0 and all(b[1] == 4 for b in site_brs):
             k = len(site_brs) // 2
+            # In GNU C `sizeof ((expr) ? 1 : 0)`, the region immediately after entry (`site_zregs[1]`)
+            # is the unevaluated true arm `1` (count == 0); ISO C multi-condition asserts execute it (N54).
+            if len(site_zregs) >= 2 and site_zregs[1][1] != 0:
+                continue
             if k == 1:
                 b0 = site_brs[0]
                 # `sizeof ((expr) ? 1 : 0)` never takes the true arm (`b0.tc == 0`).
                 if b0[2] != 0:
                     continue
                 if not mcdc_enabled and assert_arg is not None and _count_logical_branch_ops(assert_arg) > 0:
-                    # ISO C `--no-mcdc` on a 2-condition `assert(a || b)` also emits 2 kind-4 branches; do not drop.
+                    # ISO C `--no-mcdc` on a 2-condition `assert(a || b)` (direct or wrapper macro) also emits
+                    # 2 kind-4 branches; do not drop (N54).
                     continue
                 skip_branches.add(b0[0])
+                _drop_sizeof_regions(site, 1, assert_arg)
             else:
-                # Multi-condition `assert(...)` under `--no-mcdc`: `2 * k` kind-4 branches.
+                # Multi-condition or ternary `assert(...)` under `--no-mcdc` (or ternary under MC/DC): `2 * k` kind-4 branches.
                 first_half = site_brs[:k]
                 second_half = site_brs[k:]
-                if not all(b[2] == 0 and b[3] == 0 for b in first_half[1:]):
-                    continue
-                if first_half[0][2] != 0 and first_half[0][3] != 0:
-                    continue
+                n_tern = assert_arg.count("?") if assert_arg is not None else 0
+                if n_tern > 0:
+                    if not all(b[2] == 0 for b in first_half):
+                        continue
+                else:
+                    if not all(b[2] == 0 and b[3] == 0 for b in first_half[1:]):
+                        continue
+                    if first_half[0][2] != 0 and first_half[0][3] != 0:
+                        continue
                 second_executed = any((b[2] + b[3]) > 0 for b in second_half)
                 if second_executed or (
                     assert_arg is not None and (1 + _count_logical_branch_ops(assert_arg)) == k
                 ):
                     for b in first_half:
                         skip_branches.add(b[0])
+                    _drop_sizeof_regions(site, k, assert_arg)
 
-    return skip_branches, skip_mcdc
+    return skip_regions, skip_branches, skip_mcdc
 
 
 def _pop_matching_top_branch(
@@ -1683,7 +1770,7 @@ def load_coverage_dir(
     d0 = exported["data"][0]
 
     src_cache: dict[str, list[str]] = {}
-    assert_macro_names_box: list[set[str] | None] = [None]
+    assert_macros_box: list[dict[str, str | None] | None] = [None]
     files_summary: list[dict[str, Any]] = []
     mcdc_decisions: list[dict[str, Any]] = []
 
@@ -2002,8 +2089,8 @@ def load_coverage_dir(
             main_fid = _clang_fn_main_fid(fn_entry) if not is_gcov_export else None
 
             if not is_gcov_export:
-                skip_branch_indices, skip_mcdc_indices = _find_glibc_c_assert_sizeof_skips(
-                    root=manifest.root,
+                skip_region_indices, skip_branch_indices, skip_mcdc_indices = _find_glibc_c_assert_sizeof_skips(
+                    manifest=manifest,
                     sym=sym,
                     mcdc_enabled=mcdc_enabled,
                     fn_idx=fn_idx,
@@ -2015,9 +2102,10 @@ def load_coverage_dir(
                     mcdc_resolved_fid=mcdc_resolved_fid,
                     mcdc_show_entries=mcdc_show_entries,
                     src_cache=src_cache,
-                    assert_macro_names_box=assert_macro_names_box,
+                    assert_macros_box=assert_macros_box,
                 )
             else:
+                skip_region_indices = set()
                 skip_branch_indices = set()
                 skip_mcdc_indices = set()
 
@@ -2030,7 +2118,9 @@ def load_coverage_dir(
                         frel_i = normalize_rel_path(raw_fn, manifest.root, source_roots)
                         if frel_i in included_files:
                             owned_fids[fid_i] = frel_i
-                    for reg in fn_regions:
+                    for reg_idx, reg in enumerate(fn_regions):
+                        if reg_idx in skip_region_indices:
+                            continue
                         if not isinstance(reg, list) or len(reg) < 8:
                             continue
                         if int(reg[7]) != _LLVM_CODE:  # CodeRegion only
