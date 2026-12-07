@@ -5264,6 +5264,7 @@ class Round6ReReviewRegressionTests(unittest.TestCase):
             res_mcdc = json.loads((b_mcdc / "gnu17" / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
             gnu_t = res_mcdc["configs"]["gnu17"]["totals"]
             iso_t = res_mcdc["configs"]["iso99"]["totals"]
+            self.assertEqual(gnu_t["regions"], iso_t["regions"], f"gnu={gnu_t} vs iso={iso_t}")
             self.assertEqual(gnu_t["branches"], iso_t["branches"], f"gnu={gnu_t} vs iso={iso_t}")
             self.assertEqual(gnu_t["mcdc"], iso_t["mcdc"], f"gnu={gnu_t} vs iso={iso_t}")
             # 6 multi-condition asserts (f_and, f_or, f_three, f_multiline, f_macro, f_uncalled) -> 6 decisions, NOT 12!
@@ -5280,7 +5281,7 @@ class Round6ReReviewRegressionTests(unittest.TestCase):
             self.assertEqual(len(loaded_gnu["mcdc_decisions"]), 6, loaded_gnu["mcdc_decisions"])
             self.assertEqual(gnu_t["mcdc"]["count"], 13, gnu_t)
 
-            # Without MC/DC (`--no-mcdc`): GNU C branch totals STILL equal ISO C99 1-for-1!
+            # Without MC/DC (`--no-mcdc`): GNU C region & branch totals STILL equal ISO C99 1-for-1!
             b_nomcdc = root / "b-nomcdc"
             self.assertEqual(
                 cli_main(
@@ -5294,6 +5295,11 @@ class Round6ReReviewRegressionTests(unittest.TestCase):
                 0,
             )
             res_nm = json.loads((b_nomcdc / "gnu17" / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                res_nm["configs"]["gnu17"]["totals"]["regions"],
+                res_nm["configs"]["iso99"]["totals"]["regions"],
+                res_nm,
+            )
             self.assertEqual(
                 res_nm["configs"]["gnu17"]["totals"]["branches"],
                 res_nm["configs"]["iso99"]["totals"]["branches"],
@@ -5336,6 +5342,136 @@ class Round6ReReviewRegressionTests(unittest.TestCase):
             res1 = json.loads((b1 / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
             self.assertEqual(res1["configs"]["default"]["totals"]["branches"]["count"], 1)
             self.assertEqual(res1["configs"]["default"]["totals"]["branches"]["missed"], 0)
+
+    def test_n54_wrapper_macro_iso_c_no_mcdc_preserves_real_branches_and_regions(self) -> None:
+        # Reproduces src_wrap (N54): CHECK2(a, b) wraps `assert((a) > 0 || (b) > 0)` and is called
+        # with (0, 1) alongside a direct `assert(a > 0 || b > 0)`. Under ISO C with `--no-mcdc`,
+        # CHECK2's never-true `a > 0` branch must NOT be mistaken for a GNU C sizeof copy:
+        # both ISO C and GNU C must report 4/8 branches (NOT 3/6!) and identical regions!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+
+            (root / "include" / "wrap.h").write_text(
+                "#ifndef WRAP_H\n#define WRAP_H\n"
+                "#include <assert.h>\n"
+                "#define CHECK2(a, b) assert((a) > 0 || (b) > 0)\n"
+                "#define CHECK_EXPR(c) assert(c)\n"
+                "#define OUTER_CHECK2(a, b) CHECK_EXPR((a) > 0 || (b) > 0)\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "wrap.c").write_text(
+                '#include "wrap.h"\n'
+                "int via_wrap(int a, int b) {\n"
+                "    CHECK2(a, b);\n"
+                "    return a + b;\n"
+                "}\n"
+                "int via_direct(int a, int b) {\n"
+                "    assert(a > 0 || b > 0);\n"
+                "    return a + b;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_wrap.c").write_text(
+                "int via_wrap(int, int); int via_direct(int, int);\n"
+                "int main(void) {\n"
+                "    return (via_wrap(0, 1) == 1 && via_direct(0, 1) == 1) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n54_wrap LANGUAGES C)\n"
+                "enable_testing()\n"
+                "option(USE_ISO_C99 \"ISO C99\" OFF)\n"
+                "add_library(wlib STATIC src/wrap.c)\n"
+                "target_include_directories(wlib PUBLIC include)\n"
+                "if(USE_ISO_C99)\n"
+                "  target_compile_options(wlib PRIVATE -std=c99)\n"
+                "else()\n"
+                "  target_compile_options(wlib PRIVATE -std=gnu17)\n"
+                "endif()\n"
+                "add_executable(test_wrap tests/test_wrap.c)\n"
+                "target_link_libraries(test_wrap PRIVATE wlib)\n"
+                "add_test(NAME test_wrap COMMAND test_wrap)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n[project]\nname = "sfwa/demo-n54"\nlanguages = ["c99"]\n'
+                'sources = ["include/**/*.h", "src/**/*.c"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 0\nmin_line = 0\nmin_branch = 0\nmin_mcdc = 0\n'
+                '[[coverage.configs]]\nname = "gnu17"\ncmake_args = ["-DUSE_ISO_C99=OFF"]\n'
+                '[[coverage.configs]]\nname = "iso99"\ncmake_args = ["-DUSE_ISO_C99=ON"]\n',
+                encoding="utf-8",
+            )
+
+            for extra_flags, bname in (([], "b-mcdc"), (["--no-mcdc"], "b-nomcdc")):
+                bdir = root / bname
+                self.assertEqual(
+                    cli_main(
+                        [
+                            "--manifest", str(manifest),
+                            "coverage", "--toolchain", "clang", *extra_flags,
+                            "--config", "gnu17", "--config", "iso99",
+                            "--build-dir", str(bdir), "--no-html",
+                        ]
+                    ),
+                    0,
+                )
+                res = json.loads((bdir / "gnu17" / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                gnu_t = res["configs"]["gnu17"]["totals"]
+                iso_t = res["configs"]["iso99"]["totals"]
+                # Exact 4/8 branches (NOT 3/6!) and identical regions under BOTH MC/DC and --no-mcdc!
+                self.assertEqual(iso_t["branches"]["covered"], 4, f"{bname} iso={iso_t}")
+                self.assertEqual(iso_t["branches"]["count"], 8, f"{bname} iso={iso_t}")
+                self.assertEqual(gnu_t["branches"], iso_t["branches"], f"{bname} gnu={gnu_t} vs iso={iso_t}")
+                self.assertEqual(gnu_t["regions"], iso_t["regions"], f"{bname} gnu={gnu_t} vs iso={iso_t}")
+
+            # Also verify transitive wrapper (`OUTER_CHECK2`), single-arg call-site expression (`CHECK_EXPR`),
+            # and uncalled `CHECK2` under ISO C `--no-mcdc` vs GNU C `--no-mcdc`!
+            (root / "src" / "wrap.c").write_text(
+                '#include "wrap.h"\n'
+                "int via_wrap(int a, int b) { CHECK2(a, b); return a + b; }\n"
+                "int via_direct(int a, int b) { assert(a > 0 || b > 0); return a + b; }\n"
+                "int via_expr(int a, int b) { CHECK_EXPR(a > 0 || b > 0); return a + b; }\n"
+                "int via_outer(int a, int b) { OUTER_CHECK2(a, b); return a + b; }\n"
+                "int uncalled_wrap(int a, int b) { CHECK2(a, b); return a - b; }\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_wrap.c").write_text(
+                "int via_wrap(int, int); int via_direct(int, int);\n"
+                "int via_expr(int, int); int via_outer(int, int);\n"
+                "int main(void) {\n"
+                "    return (via_wrap(0, 1) == 1 && via_direct(0, 1) == 1\n"
+                "            && via_expr(0, 1) == 1 && via_outer(0, 1) == 1) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            b_ext = root / "b-nomcdc-ext"
+            self.assertEqual(
+                cli_main(
+                    [
+                        "--manifest", str(manifest),
+                        "coverage", "--toolchain", "clang", "--no-mcdc",
+                        "--config", "gnu17", "--config", "iso99",
+                        "--build-dir", str(b_ext), "--no-html",
+                    ]
+                ),
+                0,
+            )
+            res_ext = json.loads((b_ext / "gnu17" / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            gnu_e = res_ext["configs"]["gnu17"]["totals"]
+            iso_e = res_ext["configs"]["iso99"]["totals"]
+            # 4 executed two-cond asserts (8/16) + 1 uncalled two-cond assert (0/4) = 8/20 branches!
+            self.assertEqual(iso_e["branches"]["covered"], 8, iso_e)
+            self.assertEqual(iso_e["branches"]["count"], 20, iso_e)
+            self.assertEqual(gnu_e["branches"], iso_e["branches"], f"gnu={gnu_e} vs iso={iso_e}")
+            self.assertEqual(gnu_e["regions"], iso_e["regions"], f"gnu={gnu_e} vs iso={iso_e}")
 
     def test_same_span_decisions_kept_distinct_clang_fold_and_gcc_multiline(self) -> None:
         # 1. Clang: C++17 comma fold expression emits 2 MC/DC decisions with identical span in one function.
