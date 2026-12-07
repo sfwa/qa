@@ -4,6 +4,12 @@ on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Force a fresh multi-arch build even if a matching digest is already pinned"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -13,8 +19,69 @@ env:
   IMAGE_NAME: ghcr.io/sfwa/qa-toolchain
 
 jobs:
+  resolve:
+    name: Resolve build vs. tag-alias mode
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.check.outputs.mode }}
+      pinned_digest: ${{ steps.check.outputs.pinned_digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: check
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" != "push" ] || [ "${{ inputs.force_rebuild }}" = "true" ]; then
+            echo "Building fresh multi-arch image (${GITHUB_EVENT_NAME})."
+            echo "mode=build" >> "$GITHUB_OUTPUT"
+            echo "pinned_digest=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          expected_ver="sfwa-qa ${GITHUB_REF_NAME#v}"
+          pinned_digest="$(grep -oE 'ghcr\.io/sfwa/qa-toolchain(:[^@[:space:]\"]+)?@sha256:[0-9a-f]{64}' .github/workflows/embedded-qa.yml | head -n 1 | grep -oE 'sha256:[0-9a-f]{64}' || true)"
+
+          if [ -z "$pinned_digest" ]; then
+            echo "No pinned digest found in embedded-qa.yml; building fresh."
+            echo "mode=build" >> "$GITHUB_OUTPUT"
+            echo "pinned_digest=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Checking pre-built pinned digest: ${IMAGE_NAME}@${pinned_digest}"
+          inspect_out="$(docker buildx imagetools inspect "${IMAGE_NAME}@${pinned_digest}" 2>&1 || true)"
+          if ! grep -q 'linux/amd64' <<< "$inspect_out" || ! grep -q 'linux/arm64' <<< "$inspect_out"; then
+            echo "Pinned digest does not contain both linux/amd64 and linux/arm64; building fresh."
+            echo "mode=build" >> "$GITHUB_OUTPUT"
+            echo "pinned_digest=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          actual_ver="$(docker run --rm "${IMAGE_NAME}@${pinned_digest}" --version | tr -d '\r')"
+          echo "Container reports: '${actual_ver}' (expected: '${expected_ver}')"
+          if [ "$actual_ver" = "$expected_ver" ]; then
+            echo "Verified exact pre-built multi-arch image for ${GITHUB_REF_NAME}; using fast tag-alias."
+            echo "mode=alias" >> "$GITHUB_OUTPUT"
+            echo "pinned_digest=${pinned_digest}" >> "$GITHUB_OUTPUT"
+          else
+            echo "Version mismatch between tag and pinned container; building fresh."
+            echo "mode=build" >> "$GITHUB_OUTPUT"
+            echo "pinned_digest=" >> "$GITHUB_OUTPUT"
+          fi
+
   build:
     name: Build ${{ matrix.platform }} image
+    needs: [resolve]
+    if: ${{ needs.resolve.outputs.mode == 'build' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -46,7 +113,6 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=raw,value=latest,enable={{is_default_branch}}
 
       - id: build
         uses: docker/build-push-action@v6
@@ -74,7 +140,8 @@ jobs:
 
   merge:
     name: Merge multi-arch manifest & push tags
-    needs: [build]
+    needs: [resolve, build]
+    if: ${{ needs.resolve.outputs.mode == 'build' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -100,15 +167,24 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Create & push multi-arch manifest list
         run: |
           set -euo pipefail
           tag_args=()
-          while IFS= read -r t; do
-            [ -n "$t" ] && tag_args+=(-t "$t")
-          done <<< "${{ steps.meta.outputs.tags }}"
+          first_tag=""
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            while IFS= read -r t; do
+              if [ -n "$t" ]; then
+                tag_args+=(-t "$t")
+                [ -z "$first_tag" ] && first_tag="$t"
+              fi
+            done <<< "${{ steps.meta.outputs.tags }}"
+          else
+            short_sha="${GITHUB_SHA:0:7}"
+            first_tag="${IMAGE_NAME}:sha-${short_sha}"
+            tag_args+=(-t "$first_tag")
+          fi
 
           digest_refs=()
           for f in /tmp/digests/*; do
@@ -117,6 +193,56 @@ jobs:
 
           docker buildx imagetools create "${tag_args[@]}" "${digest_refs[@]}"
 
-          first_tag="$(printf '%s\n' "${{ steps.meta.outputs.tags }}" | head -n 1)"
           echo "=== Published multi-arch manifest ==="
           docker buildx imagetools inspect "$first_tag"
+
+  alias:
+    name: Alias verified pre-built digest to release tags
+    needs: [resolve]
+    if: ${{ needs.resolve.outputs.mode == 'alias' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+
+      - name: Tag pinned multi-arch digest for release & verify exact digest match
+        env:
+          PINNED_DIGEST: ${{ needs.resolve.outputs.pinned_digest }}
+        run: |
+          set -euo pipefail
+          tag_args=()
+          first_tag=""
+          while IFS= read -r t; do
+            if [ -n "$t" ]; then
+              tag_args+=(-t "$t")
+              [ -z "$first_tag" ] && first_tag="$t"
+            fi
+          done <<< "${{ steps.meta.outputs.tags }}"
+
+          docker buildx imagetools create "${tag_args[@]}" "${IMAGE_NAME}@${PINNED_DIGEST}"
+
+          echo "=== Aliased release manifest ==="
+          docker buildx imagetools inspect "$first_tag"
+
+          actual_digest="$(docker buildx imagetools inspect "$first_tag" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          echo "Expected digest: ${PINNED_DIGEST}"
+          echo "Actual digest  : ${actual_digest}"
+          if [ "$actual_digest" != "$PINNED_DIGEST" ]; then
+            echo "ERROR: Aliased manifest digest drifted from pinned digest!" >&2
+            exit 1
+          fi

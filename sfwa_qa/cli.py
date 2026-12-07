@@ -54,7 +54,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--embedded", action="store_true", help="Enable bare-metal Cortex-M7 symbol & resource checks")
     p_init.add_argument("--prequal", action="store_true", help="Scaffold Phase 2-3 pre-qualification configs (trace, coupling, do332, scorecard)")
     p_init.add_argument("--dal", default="A", choices=["A", "B", "C", "D"], help="Default DO-178C DAL for scorecard (default: A)")
-    p_init.add_argument("--ci-ref", default="v0.1.0", help="sfwa/qa git ref pinned in generated .github/workflows/ci.yml (default: v0.1.0)")
+    p_init.add_argument("--ci-ref", default=f"v{__version__}", help=f"sfwa/qa git ref pinned in generated .github/workflows/ci.yml (default: v{__version__})")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing scaffold files")
 
     # validate

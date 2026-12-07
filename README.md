@@ -249,3 +249,15 @@ sfwa/qa/
     ├── ci.yml                          # Self-test workflow for sfwa/qa
     └── release-toolchain.yml           # Publishes multi-arch ghcr.io/sfwa/qa-toolchain
 ```
+
+---
+
+## Cutting a Release (Zero-Lag Container Pinning)
+
+Because [`.dockerignore`](.dockerignore) excludes `.github/`, `README.md`, and `tests/`, workflow/doc edits do not alter the container digest, allowing release `vX.Y.Z` to cryptographically pin its own `X.Y.Z` image:
+
+1. **Bump version** (`sfwa_qa/__init__.py`, `pyproject.toml`) in a PR and merge to `main`.
+2. **Pre-build multi-arch container:** Run `gh workflow run release-toolchain.yml -R sfwa/qa --ref main` and note the published `sha256:<digest>` from the `merge` job.
+3. **Pin & verify:** Open a PR pinning `ghcr.io/sfwa/qa-toolchain@sha256:<digest>` (and `@vX.Y.Z` action refs) in `.github/workflows/embedded-qa.yml` and `.github/workflows/ci.yml` — CI tests that exact digest on `x86_64` and `arm64` — then merge to `main`.
+4. **Tag `vX.Y.Z`:** Push `git tag -a vX.Y.Z && git push origin vX.Y.Z`. `release-toolchain.yml` verifies `sfwa-qa --version` inside `sha256:<digest>` matches `X.Y.Z`, aliases `:X.Y.Z`, `:X.Y`, `:X`, and `:latest` onto that exact digest in ~20 seconds, and asserts byte-identical digest equality.
+
