@@ -13,6 +13,7 @@ from .coupling import run_coupling_analysis
 from .coverage import run_coverage
 from .do332 import load_deactivated_registry, run_do332_check
 from .host_tests import run_host_tests
+from .init_repo import run_init
 from .manifest import ManifestError, load_deviations, load_manifest, validate_safety_manual
 from .misra import run_misra_check
 from .release_pack import run_release_pack
@@ -38,6 +39,23 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to repository .sfwa-qa.toml manifest (default: .sfwa-qa.toml)",
     )
     sub = ap.add_subparsers(dest="command", required=True)
+
+    # init
+    p_init = sub.add_parser(
+        "init",
+        help="Scaffold .sfwa-qa.toml, docs/misra_deviations.toml, safety_manual.md, .clang-tidy, and CI workflow",
+    )
+    p_init.add_argument("--dir", type=Path, default=Path("."), help="Target repository directory (default: current directory)")
+    p_init.add_argument("--name", default=None, help="Repository name (e.g. sfwa/my-lib; auto-inferred from git origin if omitted)")
+    p_init.add_argument("--lang", action="append", default=None, help="Language standard (c99, c11, c++17, c++20; repeatable)")
+    p_init.add_argument("--runner", default="ctest", choices=["ctest", "executable_target", "cmake_target"], help="Coverage runner mode (default: ctest)")
+    p_init.add_argument("--target", default=None, help="CMake target name (required for executable_target / cmake_target)")
+    p_init.add_argument("--misra-mode", default="ratchet", choices=["ratchet", "strict"], help="Initial MISRA policy mode (default: ratchet)")
+    p_init.add_argument("--embedded", action="store_true", help="Enable bare-metal Cortex-M7 symbol & resource checks")
+    p_init.add_argument("--prequal", action="store_true", help="Scaffold Phase 2-3 pre-qualification configs (trace, coupling, do332, scorecard)")
+    p_init.add_argument("--dal", default="A", choices=["A", "B", "C", "D"], help="Default DO-178C DAL for scorecard (default: A)")
+    p_init.add_argument("--ci-ref", default="v0.1.0", help="sfwa/qa git ref pinned in generated .github/workflows/ci.yml (default: v0.1.0)")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing scaffold files")
 
     # validate
     sub.add_parser("validate", help="Validate .sfwa-qa.toml, misra_deviations.toml, and safety manual schemas")
@@ -252,6 +270,22 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             print(f"[SYMBOLS] PASS: 0 forbidden symbols across {len(args.artifacts)} artifact(s).")
             return 0
+
+        if args.command == "init":
+            return run_init(
+                args.dir,
+                manifest_path=args.manifest,
+                name=args.name,
+                languages=args.lang,
+                runner=args.runner,
+                target=args.target,
+                misra_mode=args.misra_mode,
+                embedded=args.embedded,
+                prequal=args.prequal,
+                dal=args.dal,
+                ci_ref=args.ci_ref,
+                force=args.force,
+            )
 
         manifest = load_manifest(args.manifest)
 

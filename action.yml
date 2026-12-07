@@ -3,7 +3,7 @@ description: Run centralized SFWA coverage (MC/DC), MISRA-C/C++, host-test, and 
 
 inputs:
   command:
-    description: "sfwa-qa subcommand: validate, sync, check-sync, coverage, misra, host-tests, embedded, resources, test-report, trace, target-test, coupling, do332, scorecard, release-pack, symbols, or setup"
+    description: "sfwa-qa subcommand: init, validate, sync, check-sync, coverage, misra, host-tests, embedded, resources, test-report, trace, target-test, coupling, do332, scorecard, release-pack, symbols, or setup"
     required: true
   manifest:
     description: "Path to the repository .sfwa-qa.toml manifest"
@@ -69,14 +69,16 @@ runs:
             if need_cmd python3; then pkgs+=(python3); fi
             ;;
           embedded|target-test|do332)
-            if need_cmd arm-none-eabi-gcc; then pkgs+=(gcc-arm-none-eabi libnewlib-arm-none-eabi); fi
+            if need_cmd arm-none-eabi-gcc || [ ! -d /usr/include/newlib/c++ ]; then
+              pkgs+=(gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-dev libstdc++-arm-none-eabi-newlib)
+            fi
             if need_cmd qemu-system-arm; then pkgs+=(qemu-system-arm); fi
             if need_cmd cmake; then pkgs+=(cmake); fi
             if need_cmd make; then pkgs+=(make); fi
             if need_cmd python3; then pkgs+=(python3); fi
             ;;
           all)
-            pkgs+=(clang-20 llvm-20 libclang-rt-20-dev clang-tidy-20 cppcheck gcc g++ gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm cmake make python3)
+            pkgs+=(clang-20 llvm-20 libclang-rt-20-dev clang-tidy-20 cppcheck gcc g++ gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-dev libstdc++-arm-none-eabi-newlib qemu-system-arm cmake make python3)
             ;;
           *)
             echo "Unknown toolchain bundle: ${{ inputs.toolchain }}" >&2
