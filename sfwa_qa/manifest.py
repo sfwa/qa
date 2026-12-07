@@ -130,6 +130,40 @@ class EmbeddedConfig:
 
 
 @dataclass(frozen=True)
+class ResourcesConfig:
+    enabled: bool = False
+    size_tool: str = "arm-none-eabi-size"
+    forbid_dynamic_stack: bool = True
+    max_function_stack_bytes: int | None = None
+    max_text_bytes: int | None = None
+    max_rodata_bytes: int | None = None
+    max_data_bytes: int | None = None
+    max_bss_bytes: int | None = None
+    max_flash_bytes: int | None = None
+    max_ram_bytes: int | None = None
+
+
+@dataclass(frozen=True)
+class PrequalConfig:
+    spdx_license: str | None = None
+    safety_manual: str | None = None
+    spec_files: tuple[str, ...] = ("spec/**",)
+    test_files: tuple[str, ...] = ("tests/**", "test/**")
+    opr_safety_labels: tuple[str, ...] = ("safety-impact", "bug", "defect", "critical")
+
+
+REQUIRED_SAFETY_MANUAL_HEADINGS: tuple[str, ...] = (
+    "Scope & Pre-Qualification Boundary",
+    "Target Environment & Compiler Constraints",
+    "Execution, Concurrency & Timing Assumptions",
+    "Memory & Resource Guarantees",
+    "Input Validation & Defensive Preconditions",
+    "Known Limitations, Deviations & Open Problem Reports",
+    "Integrator Verification Responsibilities",
+)
+
+
+@dataclass(frozen=True)
 class Manifest:
     root: Path
     path: Path
@@ -139,6 +173,8 @@ class Manifest:
     misra: MisraConfig
     host_tests: tuple[HostTestEntry, ...]
     embedded: EmbeddedConfig
+    resources: ResourcesConfig = field(default_factory=ResourcesConfig)
+    prequal: PrequalConfig = field(default_factory=PrequalConfig)
 
 
 @dataclass(frozen=True)
@@ -385,6 +421,44 @@ def load_manifest(manifest_path: Path) -> Manifest:
         ),
     )
 
+    res_raw = data.get("resources", {})
+    if not isinstance(res_raw, dict):
+        raise ManifestError("[resources] must be a table")
+
+    def _opt_nonneg_int(val: Any, fname: str) -> int | None:
+        if val is None:
+            return None
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ManifestError(f"Field '{fname}' must be a non-negative integer")
+        return val
+
+    resources = ResourcesConfig(
+        enabled=bool(res_raw.get("enabled", embedded.enabled)),
+        size_tool=_as_opt_str(res_raw.get("size_tool"), "resources.size_tool") or "arm-none-eabi-size",
+        forbid_dynamic_stack=bool(res_raw.get("forbid_dynamic_stack", True)),
+        max_function_stack_bytes=_opt_nonneg_int(
+            res_raw.get("max_function_stack_bytes"), "resources.max_function_stack_bytes"
+        ),
+        max_text_bytes=_opt_nonneg_int(res_raw.get("max_text_bytes"), "resources.max_text_bytes"),
+        max_rodata_bytes=_opt_nonneg_int(res_raw.get("max_rodata_bytes"), "resources.max_rodata_bytes"),
+        max_data_bytes=_opt_nonneg_int(res_raw.get("max_data_bytes"), "resources.max_data_bytes"),
+        max_bss_bytes=_opt_nonneg_int(res_raw.get("max_bss_bytes"), "resources.max_bss_bytes"),
+        max_flash_bytes=_opt_nonneg_int(res_raw.get("max_flash_bytes"), "resources.max_flash_bytes"),
+        max_ram_bytes=_opt_nonneg_int(res_raw.get("max_ram_bytes"), "resources.max_ram_bytes"),
+    )
+
+    pq_raw = data.get("prequal", {})
+    if not isinstance(pq_raw, dict):
+        raise ManifestError("[prequal] must be a table")
+    prequal = PrequalConfig(
+        spdx_license=_as_opt_str(pq_raw.get("spdx_license"), "prequal.spdx_license"),
+        safety_manual=_as_opt_str(pq_raw.get("safety_manual"), "prequal.safety_manual"),
+        spec_files=_as_str_tuple(pq_raw.get("spec_files"), "prequal.spec_files") or ("spec/**",),
+        test_files=_as_str_tuple(pq_raw.get("test_files"), "prequal.test_files") or ("tests/**", "test/**"),
+        opr_safety_labels=_as_str_tuple(pq_raw.get("opr_safety_labels"), "prequal.opr_safety_labels")
+        or ("safety-impact", "bug", "defect", "critical"),
+    )
+
     return Manifest(
         root=path.parent,
         path=path,
@@ -394,7 +468,26 @@ def load_manifest(manifest_path: Path) -> Manifest:
         misra=misra,
         host_tests=tuple(host_entries),
         embedded=embedded,
+        resources=resources,
+        prequal=prequal,
     )
+
+
+def validate_safety_manual(path: Path) -> None:
+    """Ensure a configured AC 20-148 safety manual exists and contains all required headings."""
+    if not path.is_file():
+        raise ManifestError(f"Configured safety manual not found: {path}")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    headings = {
+        line.lstrip("#").strip()
+        for line in text.splitlines()
+        if line.lstrip().startswith("## ")
+    }
+    missing = [h for h in REQUIRED_SAFETY_MANUAL_HEADINGS if h not in headings]
+    if missing:
+        raise ManifestError(
+            f"Safety manual {path} is missing required AC 20-148 section heading(s): {missing}"
+        )
 
 
 def load_deviations(path: Path) -> tuple[Deviation, ...]:

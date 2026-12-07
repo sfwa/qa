@@ -1,0 +1,406 @@
+"""Pre-Qualification Data Package (QDP) generator: SCI, VDD, OPR snapshot, and SHA-256 bundle."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from . import QA_ROOT, __version__
+from .coverage import get_git_commit, probe_tool_version
+from .manifest import Manifest, ManifestError, resolve_project_files
+from .test_report import is_git_dirty, sha256_file
+
+
+def _git_output(root: Path, *args: str) -> str | None:
+    try:
+        res = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    except OSError:
+        return None
+    return res.stdout.strip() if res.returncode == 0 else None
+
+
+def _resolve_version(root: Path, override: str | None) -> str:
+    if override:
+        return override
+    desc = _git_output(root, "describe", "--tags", "--always", "--dirty")
+    return desc or "0.0.0-unknown"
+
+
+def _collect_category_files(root: Path, patterns: tuple[str, ...], exclude: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    files = resolve_project_files(root, patterns, exclude)
+    root_res = root.resolve()
+    out: list[dict[str, Any]] = []
+    for p in files:
+        rel = p.relative_to(root_res).as_posix()
+        out.append({"path": rel, "size_bytes": p.stat().st_size, "sha256": sha256_file(p)})
+    return out
+
+
+def _collect_build_qa_files(manifest: Manifest) -> list[dict[str, Any]]:
+    candidates: list[str] = [
+        "CMakeLists.txt",
+        "tests/CMakeLists.txt",
+        "test/CMakeLists.txt",
+        "Makefile",
+        "LICENSE",
+        manifest.path.relative_to(manifest.root.resolve()).as_posix(),
+    ]
+    for opt in (
+        manifest.coverage.baseline,
+        manifest.coverage.baseline_md,
+        manifest.misra.deviations,
+        manifest.misra.baseline,
+        manifest.misra.sync_clang_tidy,
+        manifest.prequal.safety_manual,
+    ):
+        if opt:
+            candidates.append(opt)
+
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for rel in sorted(candidates):
+        if rel in seen:
+            continue
+        p = (manifest.root / rel).resolve()
+        if p.is_file():
+            seen.add(rel)
+            out.append({"path": rel, "size_bytes": p.stat().st_size, "sha256": sha256_file(p)})
+    return out
+
+
+def _build_opr_snapshot(
+    manifest: Manifest,
+    *,
+    opr_file: Path | None,
+    fetch_gh_issues: bool,
+) -> dict[str, Any]:
+    safety_labels = set(manifest.prequal.opr_safety_labels)
+    if opr_file is not None:
+        raw = json.loads(opr_file.read_text(encoding="utf-8"))
+        issues = raw if isinstance(raw, list) else raw.get("issues", [])
+        source = f"file:{opr_file.name}"
+    elif fetch_gh_issues:
+        gh_bin = shutil.which("gh")
+        if gh_bin is None:
+            raise RuntimeError("--fetch-gh-issues requested but `gh` CLI is not on PATH")
+        res = subprocess.run(
+            [
+                gh_bin,
+                "issue",
+                "list",
+                "-R",
+                manifest.project.name,
+                "--state",
+                "open",
+                "--limit",
+                "200",
+                "--json",
+                "number,title,labels,state,createdAt,updatedAt,url",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"Failed to query GitHub issues for {manifest.project.name}:\n{res.stderr.strip()}")
+        issues = json.loads(res.stdout)
+        source = "github-issues"
+    else:
+        issues = []
+        source = "offline-not-queried"
+
+    normalized: list[dict[str, Any]] = []
+    safety_count = 0
+    for item in issues:
+        raw_labels = item.get("labels", [])
+        labels = [
+            lbl["name"] if isinstance(lbl, dict) else str(lbl)
+            for lbl in raw_labels
+        ]
+        is_safety = bool(safety_labels.intersection(labels))
+        if is_safety:
+            safety_count += 1
+        normalized.append(
+            {
+                "id": item.get("number", item.get("id")),
+                "title": item.get("title", ""),
+                "state": item.get("state", "OPEN"),
+                "labels": sorted(labels),
+                "safety_relevant": is_safety,
+                "created_at": item.get("createdAt", item.get("created_at", "")),
+                "updated_at": item.get("updatedAt", item.get("updated_at", "")),
+                "url": item.get("url", ""),
+            }
+        )
+
+    return {
+        "schema_version": 1,
+        "project": manifest.project.name,
+        "source": source,
+        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "open_count": len(normalized),
+        "safety_relevant_count": safety_count,
+        "safety_labels": sorted(safety_labels),
+        "issues": normalized,
+    }
+
+
+def _render_sci_markdown(sci: dict[str, Any]) -> str:
+    lines: list[str] = [
+        f"# {sci['project']} — Software Configuration Index (SCI)",
+        "",
+        "## Release Identification",
+        "",
+        f"- **Version:** `{sci['version']}`",
+        f"- **Git commit:** `{sci['git_commit'] or 'unknown'}` (branch: `{sci['git_branch'] or 'unknown'}`, dirty: `{sci['git_dirty']}`)",
+        f"- **License (SPDX):** `{sci['spdx_license'] or 'unspecified'}` (LICENSE file present: `{sci['license_file_present']}`)",
+        f"- **Generated (UTC):** `{sci['generated_utc']}`",
+        f"- **QA Toolkit:** `sfwa-qa {sci['qa_toolkit']['version']}` (commit `{sci['qa_toolkit']['commit'] or 'unknown'}`)",
+    ]
+    if sci["qa_toolkit"].get("container_image_digest"):
+        lines.append(f"- **Toolchain Container Digest:** `{sci['qa_toolkit']['container_image_digest']}`")
+    lines.extend(["", "## Toolchain Versions", ""])
+    for tool, ver in sorted(sci["toolchains"].items()):
+        if ver:
+            lines.append(f"- **{tool}:** `{ver}`")
+
+    for cat_key, cat_title in (
+        ("sources", "Source & Header Configuration Items"),
+        ("specifications", "Specification Configuration Items"),
+        ("tests", "Verification Test Configuration Items"),
+        ("build_and_qa", "Build, Policy & Baseline Configuration Items"),
+    ):
+        items = sci["items"][cat_key]
+        lines.extend(["", f"## {cat_title} ({len(items)})", ""])
+        if not items:
+            lines.append("*(none)*")
+            continue
+        lines.append("| Path | Bytes | SHA-256 |")
+        lines.append("| :--- | ---: | :--- |")
+        for it in items:
+            lines.append(f"| `{it['path']}` | {it['size_bytes']} | `{it['sha256']}` |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_vdd_markdown(
+    manifest: Manifest,
+    *,
+    version: str,
+    prev_tag: str | None,
+    commits: list[str],
+    opr: dict[str, Any],
+) -> str:
+    lines: list[str] = [
+        f"# {manifest.project.name} — Version Description Document (VDD)",
+        "",
+        "## Release Summary",
+        "",
+        f"- **Project:** `{manifest.project.name}`",
+        f"- **Release / Baseline:** `{version}`",
+        f"- **Languages:** `{', '.join(manifest.project.languages)}`",
+        f"- **SPDX License:** `{manifest.prequal.spdx_license or 'unspecified'}`",
+        f"- **Previous Baseline:** `{prev_tag or '(initial baseline)'}`",
+        f"- **Open Problem Reports (OPRs):** {opr['open_count']} open ({opr['safety_relevant_count']} safety-relevant; source: `{opr['source']}`)",
+        "",
+        "## Included Pre-Qualification Artifacts",
+        "",
+        "- `SCI.json` / `SCI.md` — Software Configuration Index & SHA-256 inventory",
+        "- `VDD.md` — Version Description Document & change history",
+        "- `OPR.json` / `OPR.md` — Open Problem Reports snapshot",
+        "- `evidence/` — Coverage baselines, MISRA deviations/baseline, SVR, resource bounds, and Safety Manual",
+        "- `SHA256SUMS.txt` — Cryptographic integrity manifest of the entire package",
+        "",
+        "## Change History",
+        "",
+    ]
+    if commits:
+        for line in commits:
+            lines.append(f"- {line}")
+    else:
+        lines.append("*(no git history available)*")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _render_opr_markdown(opr: dict[str, Any]) -> str:
+    lines: list[str] = [
+        f"# {opr['project']} — Open Problem Reports (OPR) Snapshot",
+        "",
+        f"- **Source:** `{opr['source']}`",
+        f"- **Generated (UTC):** `{opr['generated_utc']}`",
+        f"- **Open issues:** {opr['open_count']} ({opr['safety_relevant_count']} safety-relevant)",
+        "",
+    ]
+    if opr["source"] == "offline-not-queried":
+        lines.append(
+            "> **Note:** Generated offline without querying GitHub Issues. Re-run with "
+            "`--fetch-gh-issues` or `--opr-file <export.json>` before formal release delivery."
+        )
+        lines.append("")
+    elif not opr["issues"]:
+        lines.append("No open problem reports at time of snapshot.")
+        lines.append("")
+    else:
+        lines.append("| ID | Safety-Relevant | Labels | Title |")
+        lines.append("| ---: | :---: | :--- | :--- |")
+        for iss in opr["issues"]:
+            lbls = ", ".join(f"`{l}`" for l in iss["labels"]) or "—"
+            title = str(iss["title"]).replace("|", "\\|")
+            lines.append(f"| #{iss['id']} | {'YES' if iss['safety_relevant'] else 'no'} | {lbls} | {title} |")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def run_release_pack(
+    manifest: Manifest,
+    *,
+    out_dir: Path | None = None,
+    version: str | None = None,
+    prev_tag: str | None = None,
+    tarball: Path | None = None,
+    opr_file: Path | None = None,
+    fetch_gh_issues: bool = False,
+    svr_dir: Path | None = None,
+    resources_dir: Path | None = None,
+    coverage_dir: Path | None = None,
+    require_clean_git: bool = False,
+) -> int:
+    from .manifest import validate_safety_manual
+
+    if manifest.prequal.safety_manual:
+        sm_path = manifest.root / manifest.prequal.safety_manual
+        validate_safety_manual(sm_path)
+
+    dirty = is_git_dirty(manifest.root)
+    if require_clean_git and dirty:
+        raise RuntimeError("Working tree is dirty and --require-clean-git was specified.")
+
+    ver = _resolve_version(manifest.root, version)
+    safe_ver = ver.replace("/", "_")
+    pack_dir = (out_dir or (manifest.root / f"build-qdp-{safe_ver}")).resolve()
+    if pack_dir.exists():
+        shutil.rmtree(pack_dir)
+    evidence_dir = pack_dir / "evidence"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    # Previous tag discovery for VDD changelog
+    eff_prev = prev_tag
+    if eff_prev is None:
+        eff_prev = _git_output(manifest.root, "describe", "--tags", "--abbrev=0", "HEAD~1")
+    log_range = f"{eff_prev}..HEAD" if eff_prev else "-n 30"
+    raw_log = _git_output(manifest.root, "log", *log_range.split(), "--pretty=format:`%h` %ad %s", "--date=short")
+    commits = [ln for ln in (raw_log or "").splitlines() if ln.strip()]
+
+    toolchains = {
+        "clang": probe_tool_version("clang-20") or probe_tool_version("clang"),
+        "gcc": probe_tool_version("gcc"),
+        "arm_none_eabi_gcc": probe_tool_version(manifest.embedded.c_compiler) if manifest.embedded.enabled else None,
+        "llvm_cov": probe_tool_version("llvm-cov-20") or probe_tool_version("llvm-cov"),
+        "clang_tidy": probe_tool_version("clang-tidy-20") or probe_tool_version("clang-tidy"),
+        "cppcheck": probe_tool_version("cppcheck"),
+        "cmake": probe_tool_version("cmake"),
+        "python": probe_tool_version(sys.executable),
+    }
+
+    sci: dict[str, Any] = {
+        "schema_version": 1,
+        "project": manifest.project.name,
+        "version": ver,
+        "git_commit": get_git_commit(manifest.root),
+        "git_branch": _git_output(manifest.root, "rev-parse", "--abbrev-ref", "HEAD"),
+        "git_dirty": dirty,
+        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "spdx_license": manifest.prequal.spdx_license,
+        "license_file_present": (manifest.root / "LICENSE").is_file(),
+        "qa_toolkit": {
+            "version": __version__,
+            "commit": get_git_commit(QA_ROOT),
+            "container_image_digest": os.environ.get("SFWA_QA_IMAGE_DIGEST") or None,
+        },
+        "toolchains": toolchains,
+        "items": {
+            "sources": _collect_category_files(manifest.root, manifest.project.sources, manifest.project.exclude),
+            "specifications": _collect_category_files(manifest.root, manifest.prequal.spec_files),
+            "tests": _collect_category_files(manifest.root, manifest.prequal.test_files),
+            "build_and_qa": _collect_build_qa_files(manifest),
+        },
+    }
+
+    opr = _build_opr_snapshot(manifest, opr_file=opr_file, fetch_gh_issues=fetch_gh_issues)
+
+    # Copy checked-in and generated verification evidence into evidence/
+    checked_in_evidence = [
+        manifest.coverage.baseline,
+        manifest.coverage.baseline_md,
+        manifest.misra.deviations,
+        manifest.misra.baseline,
+        manifest.prequal.safety_manual,
+    ]
+    for rel in checked_in_evidence:
+        if not rel:
+            continue
+        src = (manifest.root / rel).resolve()
+        if src.is_file():
+            dst = evidence_dir / Path(rel).name
+            shutil.copy2(src, dst)
+
+    for cat_name, opt_dir, names in (
+        ("svr", svr_dir, ("svr.json", "svr.md", "junit.xml")),
+        ("resources", resources_dir, ("resources.json", "resources.md")),
+        ("coverage", coverage_dir, ("report.txt", "summary.json", "metadata.json")),
+    ):
+        if opt_dir is None:
+            continue
+        for fname in names:
+            src = (opt_dir / fname).resolve()
+            if src.is_file():
+                dst_sub = evidence_dir / cat_name
+                dst_sub.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst_sub / fname)
+
+    (pack_dir / "SCI.json").write_text(json.dumps(sci, indent=2) + "\n", encoding="utf-8")
+    (pack_dir / "SCI.md").write_text(_render_sci_markdown(sci), encoding="utf-8")
+    (pack_dir / "VDD.md").write_text(
+        _render_vdd_markdown(manifest, version=ver, prev_tag=eff_prev, commits=commits, opr=opr),
+        encoding="utf-8",
+    )
+    (pack_dir / "OPR.json").write_text(json.dumps(opr, indent=2) + "\n", encoding="utf-8")
+    (pack_dir / "OPR.md").write_text(_render_opr_markdown(opr), encoding="utf-8")
+
+    # Compute deterministic SHA256SUMS.txt over all files in the QDP
+    sum_lines: list[str] = []
+    all_pack_files = sorted(p for p in pack_dir.rglob("*") if p.is_file() and p.name != "SHA256SUMS.txt")
+    for p in all_pack_files:
+        rel = p.relative_to(pack_dir).as_posix()
+        sum_lines.append(f"{sha256_file(p)}  {rel}")
+    (pack_dir / "SHA256SUMS.txt").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+
+    if tarball is not None:
+        tb_path = tarball.resolve()
+        tb_path.parent.mkdir(parents=True, exist_ok=True)
+        archive_root = f"{manifest.project.name.replace('/', '-')}-qdp-{safe_ver}"
+        with tarfile.open(tb_path, "w:gz") as tf:
+            for p in sorted(p for p in pack_dir.rglob("*") if p.is_file()):
+                rel = p.relative_to(pack_dir).as_posix()
+                info = tf.gettarinfo(str(p), arcname=f"{archive_root}/{rel}")
+                info.uid = 0
+                info.gid = 0
+                info.uname = "root"
+                info.gname = "root"
+                info.mtime = 0
+                with p.open("rb") as fh:
+                    tf.addfile(info, fh)
+        print(f"[QDP] Wrote archive   : {tb_path} (sha256={sha256_file(tb_path)})")
+
+    print(
+        f"[QDP] Built Pre-Qualification Data Package at {pack_dir} "
+        f"({len(sum_lines)} hashed files, sources={len(sci['items']['sources'])}, OPRs={opr['open_count']})"
+    )
+    return 0

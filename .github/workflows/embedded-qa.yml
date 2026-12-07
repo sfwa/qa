@@ -9,7 +9,7 @@ on:
         required: false
         default: ".sfwa-qa.toml"
       run_sync_check:
-        description: "Validate manifest and verify synced IDE configs (e.g. .clang-tidy) have not drifted"
+        description: "Validate manifest, safety manual, and synced IDE configs"
         type: boolean
         required: false
         default: true
@@ -24,12 +24,17 @@ on:
         required: false
         default: true
       run_host_tests:
-        description: "Run host compiler build & CTest matrix"
+        description: "Run host compiler build & CTest matrix + generate Software Verification Results (SVR)"
         type: boolean
         required: false
         default: true
       run_embedded:
-        description: "Run bare-metal cross-compile and forbidden-symbol verification"
+        description: "Run bare-metal cross-compile, forbidden-symbol verification, and -fstack-usage resource bounds"
+        type: boolean
+        required: false
+        default: true
+      run_release_pack:
+        description: "Assemble and upload Pre-Qualification Data Package (QDP: SCI, VDD, OPR, evidence, SHA256SUMS)"
         type: boolean
         required: false
         default: true
@@ -54,7 +59,7 @@ on:
         required: false
         default: '[{"label":"x86_64","runner":"ubuntu-24.04"},{"label":"arm64","runner":"ubuntu-24.04-arm"}]'
       embedded_runner:
-        description: "Runner label for bare-metal cross-compile job"
+        description: "Runner label for bare-metal cross-compile and resource analysis job"
         type: string
         required: false
         default: "ubuntu-24.04"
@@ -65,12 +70,12 @@ permissions:
 jobs:
   policy-sync:
     if: ${{ inputs.run_sync_check }}
-    name: Policy & config sync check
+    name: Policy, safety manual & config sync check
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-      - name: Validate manifest and deviation schemas
+      - name: Validate manifest, deviation schemas, and AC 20-148 safety manual
         uses: sfwa/qa@main
         with:
           command: validate
@@ -129,7 +134,7 @@ jobs:
 
   host-tests:
     if: ${{ inputs.run_host_tests }}
-    name: Host unit tests (${{ matrix.platform.label }})
+    name: Host unit tests & SVR (${{ matrix.platform.label }})
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 20
     strategy:
@@ -146,9 +151,27 @@ jobs:
           manifest: ${{ inputs.manifest }}
           toolchain: host-tests
 
+      - name: Generate structured Software Verification Results (SVR)
+        if: ${{ matrix.platform.label == 'x86_64' }}
+        uses: sfwa/qa@main
+        with:
+          command: test-report
+          manifest: ${{ inputs.manifest }}
+          toolchain: host-tests
+          install-tools: never
+          args: "--out-dir build-svr/svr"
+
+      - name: Upload SVR artifacts
+        if: ${{ matrix.platform.label == 'x86_64' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: prequal-svr
+          path: build-svr/svr/
+          retention-days: 30
+
   embedded:
     if: ${{ inputs.run_embedded }}
-    name: Bare-metal cross-compile & symbol check
+    name: Bare-metal cross-compile, symbols & resource bounds
     runs-on: ${{ inputs.embedded_runner }}
     timeout-minutes: 15
     steps:
@@ -160,3 +183,62 @@ jobs:
           command: embedded
           manifest: ${{ inputs.manifest }}
           toolchain: embedded
+
+      - name: Measure static stack usage (-fstack-usage) and Flash/RAM footprint
+        uses: sfwa/qa@main
+        with:
+          command: resources
+          manifest: ${{ inputs.manifest }}
+          toolchain: embedded
+          install-tools: never
+          args: "--out-dir build-resources/resources"
+
+      - name: Upload static resource & stack usage artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: prequal-resources
+          path: build-resources/resources/
+          retention-days: 30
+
+  release-pack:
+    if: ${{ inputs.run_release_pack }}
+    needs: [policy-sync, host-tests, embedded]
+    name: Pre-Qualification Data Package (QDP)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download SVR artifacts
+        if: ${{ inputs.run_host_tests }}
+        uses: actions/download-artifact@v4
+        with:
+          name: prequal-svr
+          path: qdp-inputs/svr
+        continue-on-error: true
+
+      - name: Download resource artifacts
+        if: ${{ inputs.run_embedded }}
+        uses: actions/download-artifact@v4
+        with:
+          name: prequal-resources
+          path: qdp-inputs/resources
+        continue-on-error: true
+
+      - name: Assemble Pre-Qualification Data Package (SCI, VDD, OPR, evidence, SHA256SUMS)
+        uses: sfwa/qa@main
+        with:
+          command: release-pack
+          manifest: ${{ inputs.manifest }}
+          args: "--out-dir build-qdp --tarball build-qdp.tar.gz --svr-dir qdp-inputs/svr --resources-dir qdp-inputs/resources"
+
+      - name: Upload Pre-Qualification Data Package
+        uses: actions/upload-artifact@v4
+        with:
+          name: prequal-data-package
+          path: |
+            build-qdp/
+            build-qdp.tar.gz
+          retention-days: 30

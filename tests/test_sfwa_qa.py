@@ -326,5 +326,204 @@ class MisraAndSymbolsIntegrationTests(unittest.TestCase):
             )
 
 
+class Phase1PrequalificationTests(unittest.TestCase):
+    def test_resources_stack_usage_dynamic_rejection_and_budgets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "leaf.c").write_text(
+                "int add_buf(int x) {\n"
+                "    volatile int buf[16];\n"
+                "    buf[0] = x;\n"
+                "    return buf[0];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_res LANGUAGES C)\n"
+                "add_library(demo_leaf STATIC src/leaf.c)\n"
+                "target_compile_features(demo_leaf PUBLIC c_std_99)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-res"\nlanguages = ["c99"]\nsources = ["src/**/*.c"]\n'
+                '[embedded]\nenabled = true\nname = "cortex-m7"\n'
+                'c_flags = "-mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -O2"\n'
+                'artifacts = ["libdemo_leaf.a"]\n'
+                '[resources]\nenabled = true\nforbid_dynamic_stack = true\n'
+                'max_function_stack_bytes = 256\nmax_flash_bytes = 4096\nmax_ram_bytes = 256\n',
+                encoding="utf-8",
+            )
+
+            out_dir = root / "res-out"
+            rc_ok = cli_main(
+                [
+                    "--manifest",
+                    str(manifest),
+                    "resources",
+                    "--build-dir",
+                    str(root / "b-res"),
+                    "--out-dir",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            rep = json.loads((out_dir / "resources.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["stack_summary"]["dynamic_count"], 0)
+            self.assertGreaterEqual(rep["stack_summary"]["max_function_stack_bytes"], 64)
+            self.assertTrue((out_dir / "resources.md").is_file())
+
+            # Exceeding max_function_stack_bytes budget must fail
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8").replace(
+                    "max_function_stack_bytes = 256", "max_function_stack_bytes = 16"
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "resources", "--build-dir", str(root / "b-res")]),
+                1,
+            )
+
+            # Restoring budget but adding a dynamic VLA function must fail forbid_dynamic_stack
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8").replace(
+                    "max_function_stack_bytes = 16", "max_function_stack_bytes = 256"
+                ),
+                encoding="utf-8",
+            )
+            (root / "src" / "leaf.c").write_text(
+                "int bad_vla(int n) {\n"
+                "    volatile int arr[n];\n"
+                "    arr[0] = n;\n"
+                "    return arr[0];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "resources", "--build-dir", str(root / "b-res")]),
+                1,
+            )
+
+    def test_svr_and_release_pack_and_safety_manual_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "tests").mkdir()
+            (root / "docs").mkdir()
+            (root / "spec").mkdir()
+
+            (root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            (root / "spec" / "spec.md").write_text("# Spec\n", encoding="utf-8")
+            (root / "include" / "ok.hpp").write_text(
+                "#ifndef OK_HPP\n#define OK_HPP\ninline int ok_val(int x) noexcept { return x + 1; }\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_ok.cpp").write_text(
+                '#include "ok.hpp"\nint main() { return ok_val(1) == 2 ? 0 : 1; }\n',
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_qdp LANGUAGES CXX)\n"
+                "enable_testing()\n"
+                "add_executable(test_ok tests/test_ok.cpp)\n"
+                "target_compile_features(test_ok PRIVATE cxx_std_17)\n"
+                "target_include_directories(test_ok PRIVATE include)\n"
+                "add_test(NAME test_ok COMMAND test_ok)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-qdp"\nlanguages = ["c++17"]\nsources = ["include/**/*.hpp"]\n'
+                '[prequal]\nspdx_license = "MIT"\nsafety_manual = "docs/safety_manual.md"\n',
+                encoding="utf-8",
+            )
+
+            # Incomplete safety manual must fail `validate`
+            (root / "docs" / "safety_manual.md").write_text("# Incomplete\n## Scope & Pre-Qualification Boundary\n", encoding="utf-8")
+            self.assertEqual(cli_main(["--manifest", str(manifest), "validate"]), 1)
+
+            # Copy official template -> `validate` passes
+            template = (QA_ROOT / "configs" / "safety-manual-template.md").read_text(encoding="utf-8")
+            (root / "docs" / "safety_manual.md").write_text(template, encoding="utf-8")
+            self.assertEqual(cli_main(["--manifest", str(manifest), "validate"]), 0)
+
+            # Generate SVR via `test-report`
+            svr_dir = root / "svr-out"
+            rc_svr = cli_main(
+                [
+                    "--manifest",
+                    str(manifest),
+                    "test-report",
+                    "--build-dir",
+                    str(root / "b-svr"),
+                    "--out-dir",
+                    str(svr_dir),
+                ]
+            )
+            self.assertEqual(rc_svr, 0)
+            svr = json.loads((svr_dir / "svr.json").read_text(encoding="utf-8"))
+            self.assertEqual(svr["summary"]["overall_status"], "PASS")
+            self.assertEqual(svr["summary"]["passed"], 1)
+            self.assertEqual(len(svr["test_binaries"]), 1)
+            self.assertEqual(len(svr["test_binaries"][0]["sha256"]), 64)
+
+            # Assemble QDP via `release-pack` with sample OPR export + tarball
+            opr_in = root / "oprs.json"
+            opr_in.write_text(
+                json.dumps(
+                    [
+                        {"number": 7, "title": "Bounds check", "labels": [{"name": "safety-impact"}], "state": "OPEN"},
+                        {"number": 8, "title": "Docs typo", "labels": [{"name": "docs"}], "state": "OPEN"},
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            qdp_dir = root / "qdp-out"
+            tar_path = root / "qdp.tar.gz"
+            rc_qdp = cli_main(
+                [
+                    "--manifest",
+                    str(manifest),
+                    "release-pack",
+                    "--out-dir",
+                    str(qdp_dir),
+                    "--release-version",
+                    "v0.1.0-test",
+                    "--opr-file",
+                    str(opr_in),
+                    "--svr-dir",
+                    str(svr_dir),
+                    "--tarball",
+                    str(tar_path),
+                ]
+            )
+            self.assertEqual(rc_qdp, 0)
+            self.assertTrue(tar_path.is_file())
+
+            sci = json.loads((qdp_dir / "SCI.json").read_text(encoding="utf-8"))
+            self.assertEqual(sci["spdx_license"], "MIT")
+            self.assertTrue(sci["license_file_present"])
+            self.assertEqual([i["path"] for i in sci["items"]["sources"]], ["include/ok.hpp"])
+
+            opr = json.loads((qdp_dir / "OPR.json").read_text(encoding="utf-8"))
+            self.assertEqual(opr["open_count"], 2)
+            self.assertEqual(opr["safety_relevant_count"], 1)
+
+            # Verify every line in SHA256SUMS.txt matches actual file hash on disk
+            from sfwa_qa.test_report import sha256_file
+
+            sums_lines = (qdp_dir / "SHA256SUMS.txt").read_text(encoding="utf-8").splitlines()
+            self.assertGreaterEqual(len(sums_lines), 6)
+            for line in sums_lines:
+                expected_hash, rel_path = line.split("  ", 1)
+                self.assertEqual(sha256_file(qdp_dir / rel_path), expected_hash)
+
+
 if __name__ == "__main__":
     unittest.main()

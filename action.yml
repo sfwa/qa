@@ -3,7 +3,7 @@ description: Run centralized SFWA coverage (MC/DC), MISRA-C/C++, host-test, and 
 
 inputs:
   command:
-    description: "sfwa-qa subcommand: validate, sync, check-sync, coverage, misra, host-tests, embedded, symbols, or setup"
+    description: "sfwa-qa subcommand: validate, sync, check-sync, coverage, misra, host-tests, embedded, resources, test-report, release-pack, symbols, or setup"
     required: true
   manifest:
     description: "Path to the repository .sfwa-qa.toml manifest"

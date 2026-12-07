@@ -11,16 +11,19 @@ from pathlib import Path
 from . import __version__
 from .coverage import run_coverage
 from .host_tests import run_host_tests
-from .manifest import ManifestError, load_deviations, load_manifest
+from .manifest import ManifestError, load_deviations, load_manifest, validate_safety_manual
 from .misra import run_misra_check
+from .release_pack import run_release_pack
+from .resources import run_resources_check
 from .symbols import check_artifacts_symbols, run_embedded_check
 from .sync import sync_repo_configs
+from .test_report import run_test_report
 
 
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="sfwa-qa",
-        description="SFWA centralized coverage (MC/DC), MISRA-C/C++, host-test, and embedded symbol verification.",
+        description="SFWA centralized coverage (MC/DC), MISRA-C/C++, host-test, embedded, and pre-qualification verification.",
     )
     ap.add_argument("--version", action="version", version=f"sfwa-qa {__version__}")
     ap.add_argument(
@@ -32,7 +35,7 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
 
     # validate
-    sub.add_parser("validate", help="Validate .sfwa-qa.toml and misra_deviations.toml schemas")
+    sub.add_parser("validate", help="Validate .sfwa-qa.toml, misra_deviations.toml, and safety manual schemas")
 
     # sync / check-sync
     sub.add_parser("sync", help="Generate repo-local IDE configs (e.g. .clang-tidy) from central policy")
@@ -99,6 +102,48 @@ def _build_parser() -> argparse.ArgumentParser:
     p_emb.add_argument("--build-dir", type=Path, default=None)
     p_emb.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
 
+    # resources (Phase 1 pre-qualification: -fstack-usage & memory section budgets)
+    p_res = sub.add_parser(
+        "resources",
+        help="Measure target -fstack-usage and .text/.rodata/.data/.bss footprint and enforce budgets",
+    )
+    p_res.add_argument("--build-dir", type=Path, default=None)
+    p_res.add_argument("--out-dir", type=Path, default=None)
+    p_res.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
+    p_res.add_argument("--top", type=int, default=10, help="Print top N stack frames (default: 10)")
+
+    # test-report (Phase 1 pre-qualification: structured SVR from CTest/JUnit XML)
+    p_svr = sub.add_parser(
+        "test-report",
+        help="Generate structured Software Verification Results (svr.json + svr.md) via CTest/JUnit XML",
+    )
+    p_svr.add_argument("--build-dir", type=Path, default=None)
+    p_svr.add_argument("--out-dir", type=Path, default=None)
+    p_svr.add_argument("--from-junit", type=Path, default=None, help="Ingest existing JUnit XML instead of running CTest")
+    p_svr.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
+    p_svr.add_argument("--ctest", default=os.environ.get("CTEST", "ctest"))
+    p_svr.add_argument("--cc", default=os.environ.get("CC", "clang-20"))
+    p_svr.add_argument("--cxx", default=os.environ.get("CXX", "clang++-20"))
+    p_svr.add_argument("--build-type", default="Debug")
+    p_svr.add_argument("--cmake-arg", action="append", default=[])
+    p_svr.add_argument("--ctest-regex", default=None)
+
+    # release-pack (Phase 1 pre-qualification: QDP with SCI, VDD, OPR snapshot, SHA256SUMS)
+    p_qdp = sub.add_parser(
+        "release-pack",
+        help="Assemble a Pre-Qualification Data Package (SCI, VDD, OPR snapshot, evidence, SHA256SUMS)",
+    )
+    p_qdp.add_argument("--out-dir", type=Path, default=None, help="Output QDP directory")
+    p_qdp.add_argument("--release-version", default=None, help="Release version label (default: git describe)")
+    p_qdp.add_argument("--prev-tag", default=None, help="Previous git tag for VDD changelog range")
+    p_qdp.add_argument("--tarball", type=Path, default=None, help="Optional reproducible .tar.gz output path")
+    p_qdp.add_argument("--opr-file", type=Path, default=None, help="Pre-exported Open Problem Reports JSON file")
+    p_qdp.add_argument("--fetch-gh-issues", action="store_true", help="Query open GitHub issues via `gh` for OPR snapshot")
+    p_qdp.add_argument("--svr-dir", type=Path, default=None, help="Include svr.json/svr.md from directory")
+    p_qdp.add_argument("--resources-dir", type=Path, default=None, help="Include resources.json/resources.md from directory")
+    p_qdp.add_argument("--coverage-dir", type=Path, default=None, help="Include live coverage summary from directory")
+    p_qdp.add_argument("--require-clean-git", action="store_true", help="Fail if working tree has uncommitted changes")
+
     # symbols (standalone)
     p_sym = sub.add_parser("symbols", help="Inspect .a/.o/.elf artifacts directly for forbidden undefined symbols")
     p_sym.add_argument("--nm", default="arm-none-eabi-nm", help="nm executable (default: arm-none-eabi-nm)")
@@ -144,9 +189,13 @@ def main(argv: list[str] | None = None) -> int:
                 dev_path = manifest.root / manifest.misra.deviations
                 if dev_path.is_file():
                     dev_count = len(load_deviations(dev_path))
+            sm_note = ""
+            if manifest.prequal.safety_manual:
+                validate_safety_manual(manifest.root / manifest.prequal.safety_manual)
+                sm_note = f", safety_manual={manifest.prequal.safety_manual}"
             print(
                 f"[VALIDATE] OK: {manifest.path} ({manifest.project.name}, "
-                f"languages={list(manifest.project.languages)}, deviations={dev_count})"
+                f"languages={list(manifest.project.languages)}, deviations={dev_count}{sm_note})"
             )
             return 0
 
@@ -227,6 +276,45 @@ def main(argv: list[str] | None = None) -> int:
                 manifest,
                 build_dir=args.build_dir,
                 cmake=args.cmake,
+            )
+
+        if args.command == "resources":
+            return run_resources_check(
+                manifest,
+                build_dir=args.build_dir,
+                out_dir=args.out_dir,
+                cmake=args.cmake,
+                top_n=args.top,
+            )
+
+        if args.command == "test-report":
+            return run_test_report(
+                manifest,
+                build_dir=args.build_dir,
+                out_dir=args.out_dir,
+                from_junit=args.from_junit,
+                cmake=args.cmake,
+                ctest=args.ctest,
+                cc=args.cc,
+                cxx=args.cxx,
+                build_type=args.build_type,
+                extra_cmake_args=args.cmake_arg,
+                ctest_regex=args.ctest_regex,
+            )
+
+        if args.command == "release-pack":
+            return run_release_pack(
+                manifest,
+                out_dir=args.out_dir,
+                version=args.release_version,
+                prev_tag=args.prev_tag,
+                tarball=args.tarball,
+                opr_file=args.opr_file,
+                fetch_gh_issues=args.fetch_gh_issues,
+                svr_dir=args.svr_dir,
+                resources_dir=args.resources_dir,
+                coverage_dir=args.coverage_dir,
+                require_clean_git=args.require_clean_git,
             )
 
     except (ManifestError, RuntimeError, subprocess.CalledProcessError) as exc:

@@ -81,6 +81,15 @@ In all modes, `require_all_sources_mapped = true` (default) cross-checks every `
 - **`mode = "strict"`**: Fails on any undeviated finding from `cppcheck --addon=misra` (C), `clang-tidy` central MISRA profile (C++), or lexical structural checks (`#pragma once`, missing include guards, function-like macros, `#`/`##`).
 - **`mode = "ratchet"`**: Compares current undeviated per-`(file, rule)` counts against `docs/misra_baseline.json`. Blocks any new or increased violations immediately while letting teams burn down legacy findings incrementally (`sfwa-qa misra --write-baseline`) until ready to flip to `strict`.
 
+## Pre-Qualification Artifacts (DO-178C §12.1 / FAA AC 20-148)
+
+`sfwa/qa` generates standard-agnostic, version-controlled pre-qualification data to reduce baseline-upgrade effort when SFWA libraries are integrated into DO-178C certified systems (without claiming standalone certification or DO-330 tool qualification):
+
+- **`sfwa-qa resources`**: Cross-compiles with `-fstack-usage` and inspects target `.text`/`.rodata`/`.data`/`.bss` footprint via `arm-none-eabi-size`, forbids dynamic/unbounded stack frames (`alloca`/VLAs), enforces optional Flash/RAM/stack budgets, and emits `resources.json` + `resources.md`.
+- **`sfwa-qa test-report`**: Runs CTest with `--output-junit` (uniform across GoogleTest and custom runners), hashes every executed test binary (SHA-256), and emits structured Software Verification Results (`svr.json` + `svr.md`) with an explicit DO-330 tool-boundary notice.
+- **`sfwa-qa release-pack`**: Builds a self-contained Pre-Qualification Data Package (`SCI.json`/`SCI.md`, `VDD.md`, `OPR.json`/`OPR.md`, `evidence/`, `SHA256SUMS.txt`, and an optional reproducible `.tar.gz`).
+- **AC 20-148 Safety Manual validation**: `configs/safety-manual-template.md` defines required integration-constraint sections, validated automatically by `sfwa-qa validate` and `sfwa-qa release-pack` whenever `[prequal].safety_manual` is set.
+
 ## Local Usage
 
 Run directly from a sibling checkout of `sfwa/qa` (zero third-party Python dependencies, Python ≥ 3.11):
@@ -95,7 +104,10 @@ sfwa-qa check-sync
 sfwa-qa coverage --no-html
 sfwa-qa misra
 sfwa-qa host-tests
+sfwa-qa test-report
 sfwa-qa embedded
+sfwa-qa resources
+sfwa-qa release-pack --tarball build-qdp.tar.gz
 ```
 
 Or run inside the pinned container image for byte-for-byte CI parity:
