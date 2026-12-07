@@ -1331,6 +1331,338 @@ def _eval_mcdc_independence_pairs(
     return covered
 
 
+_ASSERT_CALL_RE = re.compile(r"^assert\s*\(")
+_IDENT_CALL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_DEFINE_ASSERT_MACRO_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\b")
+_ASSERT_TOKEN_RE = re.compile(r"\bassert\s*\(")
+
+
+def _load_source_lines(root: Path, frel: str, src_cache: dict[str, list[str]]) -> list[str]:
+    """Load and cache 0-indexed source lines for `frel` relative to `root`."""
+    if frel not in src_cache:
+        full = root / frel
+        try:
+            src_cache[frel] = full.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            src_cache[frel] = []
+    return src_cache[frel]
+
+
+def _collect_assert_wrapper_macros(
+    root: Path,
+    included_files: set[str],
+    src_cache: dict[str, list[str]],
+) -> set[str]:
+    """Collect `#define` macro names across owned files whose replacement list invokes `assert(` (N53)."""
+    names: set[str] = set()
+    for frel in sorted(included_files):
+        lines = _load_source_lines(root, frel, src_cache)
+        i = 0
+        n = len(lines)
+        while i < n:
+            line = lines[i]
+            m = _DEFINE_ASSERT_MACRO_RE.match(line)
+            if not m:
+                i += 1
+                continue
+            macro_name = m.group(1)
+            combined = line
+            while combined.rstrip().endswith("\\") and i + 1 < n:
+                i += 1
+                combined = combined.rstrip()[:-1] + " " + lines[i]
+            body = combined[m.end() :]
+            if _ASSERT_TOKEN_RE.search(body):
+                names.add(macro_name)
+            i += 1
+    return names
+
+
+def _extract_balanced_call_arg(lines: list[str], ls: int, open_paren_col0: int) -> str | None:
+    """Extract the balanced `(...)` argument text starting at 1-based line `ls` and 0-based `open_paren_col0`."""
+    depth = 0
+    in_str: str | None = None
+    escaped = False
+    in_block_comment = False
+    out: list[str] = []
+    max_line = min(len(lines), ls + 32)
+    for lno in range(ls, max_line + 1):
+        text = lines[lno - 1]
+        j = open_paren_col0 if lno == ls else 0
+        n = len(text)
+        while j < n:
+            ch = text[j]
+            nxt = text[j + 1] if j + 1 < n else ""
+            if in_block_comment:
+                if ch == "*" and nxt == "/":
+                    in_block_comment = False
+                    j += 2
+                    continue
+                j += 1
+                continue
+            if in_str is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == in_str:
+                    in_str = None
+                j += 1
+                continue
+            if ch == "/" and nxt == "/":
+                break
+            if ch == "/" and nxt == "*":
+                in_block_comment = True
+                j += 2
+                continue
+            if ch in ('"', "'"):
+                in_str = ch
+                j += 1
+                continue
+            if ch == "(":
+                depth += 1
+                if depth > 1:
+                    out.append(ch)
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return "".join(out)
+                out.append(ch)
+            elif depth >= 1:
+                out.append(ch)
+            j += 1
+        if depth >= 1:
+            out.append(" ")
+    return None
+
+
+def _is_c_assert_site(
+    root: Path,
+    frel: str,
+    ls: int,
+    cs: int,
+    src_cache: dict[str, list[str]],
+    assert_macro_names_box: list[set[str] | None],
+    included_files: set[str],
+) -> tuple[bool, str | None]:
+    """Return `(is_assert_site, stripped_arg_or_none)` for a zero-width branch/decision site `(frel, ls, cs)` (N53)."""
+    lines = _load_source_lines(root, frel, src_cache)
+    if not (1 <= ls <= len(lines)):
+        return False, None
+    line_text = lines[ls - 1]
+    col0 = cs - 1
+    if not (0 <= col0 < len(line_text)):
+        return False, None
+    tail = line_text[col0:]
+    m_assert = _ASSERT_CALL_RE.match(tail)
+    if m_assert:
+        open_col0 = col0 + m_assert.end() - 1
+        return True, _extract_balanced_call_arg(lines, ls, open_col0)
+    m_ident = _IDENT_CALL_RE.match(tail)
+    if m_ident:
+        if assert_macro_names_box[0] is None:
+            assert_macro_names_box[0] = _collect_assert_wrapper_macros(root, included_files, src_cache)
+        if m_ident.group(1) in assert_macro_names_box[0]:
+            return True, None
+    return False, None
+
+
+def _count_logical_branch_ops(cleaned_expr: str) -> int:
+    """Count logical branch operators (`&&`, `||`, `?`) in a string/comment-stripped C expression."""
+    return cleaned_expr.count("&&") + cleaned_expr.count("||") + cleaned_expr.count("?")
+
+
+def _find_glibc_c_assert_sizeof_skips(
+    *,
+    root: Path,
+    sym: str,
+    mcdc_enabled: bool,
+    fn_idx: int,
+    fn_entry: dict[str, Any],
+    fnames: list[str],
+    included_files: set[str],
+    source_roots: tuple[Path, ...],
+    branch_show_flags: dict[tuple[int, int], tuple[bool, bool]],
+    mcdc_resolved_fid: dict[tuple[int, int], int],
+    mcdc_show_entries: dict[tuple[int, int], dict[str, Any] | None],
+    src_cache: dict[str, list[str]],
+    assert_macro_names_box: list[set[str] | None],
+) -> tuple[set[int], set[int]]:
+    """Identify glibc GNU-C unevaluated `sizeof ((expr) ? 1 : 0)` duplicate branches and MC/DC decisions at `assert(...)` sites (N53).
+
+    In GNU C mode (`__GNUC__` without `__STRICT_ANSI__`), glibc's `<assert.h>` evaluates `expr`
+    inside an unevaluated `sizeof ((expr) ? 1 : 0)` before `if (expr) ; else __assert_fail(...)`.
+    Clang 20 instruments both copies at the identical zero-width macro-call span `(ls, cs, ls, cs)`.
+    ISO C (`-std=c99`/`c11`/`c17`) and C++ (`static_cast<bool>`) emit only one copy and are untouched.
+    """
+    skip_branches: set[int] = set()
+    skip_mcdc: set[int] = set()
+    if sym.startswith("_Z"):
+        return skip_branches, skip_mcdc
+
+    fn_branches = fn_entry.get("branches")
+    if not isinstance(fn_branches, list) or len(fn_branches) < 2:
+        return skip_branches, skip_mcdc
+
+    # Group zero-width branches by `(frel, ls, cs)` in exact export order.
+    zw_branches: dict[tuple[str, int, int], list[tuple[int, int, int, int, bool, bool]]] = {}
+    for br_idx, br in enumerate(fn_branches):
+        if not isinstance(br, list) or len(br) < 9:
+            continue
+        kind = int(br[8])
+        if kind not in (4, 6):
+            continue
+        bls, bcs, ble, bce = int(br[0]), int(br[1]), int(br[2]), int(br[3])
+        if bls != ble or bcs != bce:
+            continue
+        fid = int(br[6])
+        if not (0 <= fid < len(fnames)):
+            continue
+        frel = normalize_rel_path(fnames[fid], root, source_roots)
+        if frel not in included_files:
+            continue
+        tc, fc = int(br[4]), int(br[5])
+        tf, ff = branch_show_flags.get((fn_idx, br_idx), (False, False))
+        zw_branches.setdefault((frel, bls, bcs), []).append((br_idx, kind, tc, fc, tf, ff))
+
+    if not zw_branches:
+        return skip_branches, skip_mcdc
+
+    zw_mcdc: dict[tuple[str, int, int], list[tuple[int, list[bool], dict[str, Any] | None]]] = {}
+    if mcdc_enabled:
+        fn_recs = fn_entry.get("mcdc_records")
+        if isinstance(fn_recs, list) and fn_recs:
+            for rec_idx, rec in enumerate(fn_recs):
+                if not isinstance(rec, list) or len(rec) < 7 or not isinstance(rec[-1], list):
+                    continue
+                ls, cs, le, ce = int(rec[0]), int(rec[1]), int(rec[2]), int(rec[3])
+                if ls != le or cs != ce:
+                    continue
+                fid = mcdc_resolved_fid.get((fn_idx, rec_idx))
+                if fid is None or not (0 <= fid < len(fnames)):
+                    continue
+                frel = normalize_rel_path(fnames[fid], root, source_roots)
+                if frel not in included_files:
+                    continue
+                conds = [bool(c) for c in rec[-1]]
+                show_entry = mcdc_show_entries.get((fn_idx, rec_idx))
+                zw_mcdc.setdefault((frel, ls, cs), []).append((rec_idx, conds, show_entry))
+
+    for site, site_brs in zw_branches.items():
+        if len(site_brs) < 2:
+            continue
+        frel, ls, cs = site
+        is_assert, assert_arg = _is_c_assert_site(
+            root, frel, ls, cs, src_cache, assert_macro_names_box, included_files
+        )
+        if not is_assert:
+            continue
+
+        site_recs = zw_mcdc.get(site, [])
+        if len(site_recs) == 2:
+            r0_idx, r0_conds, r0_show = site_recs[0]
+            _r1_idx, r1_conds, _r1_show = site_recs[1]
+            k = len(r0_conds)
+            if (
+                k >= 2
+                and len(r1_conds) == k
+                and len(site_brs) == 2 * k
+                and all(b[1] == 6 for b in site_brs)
+                and not any(r0_conds)
+                and (r0_show is None or not r0_show["vectors"])
+                and all(b[2] == 0 and b[3] == 0 for b in site_brs[1:k])
+            ):
+                skip_mcdc.add(r0_idx)
+                for b in site_brs[:k]:
+                    skip_branches.add(b[0])
+        elif len(site_recs) == 0 and len(site_brs) % 2 == 0 and all(b[1] == 4 for b in site_brs):
+            k = len(site_brs) // 2
+            if k == 1:
+                b0 = site_brs[0]
+                # `sizeof ((expr) ? 1 : 0)` never takes the true arm (`b0.tc == 0`).
+                if b0[2] != 0:
+                    continue
+                if not mcdc_enabled and assert_arg is not None and _count_logical_branch_ops(assert_arg) > 0:
+                    # ISO C `--no-mcdc` on a 2-condition `assert(a || b)` also emits 2 kind-4 branches; do not drop.
+                    continue
+                skip_branches.add(b0[0])
+            else:
+                # Multi-condition `assert(...)` under `--no-mcdc`: `2 * k` kind-4 branches.
+                first_half = site_brs[:k]
+                second_half = site_brs[k:]
+                if not all(b[2] == 0 and b[3] == 0 for b in first_half[1:]):
+                    continue
+                if first_half[0][2] != 0 and first_half[0][3] != 0:
+                    continue
+                second_executed = any((b[2] + b[3]) > 0 for b in second_half)
+                if second_executed or (
+                    assert_arg is not None and (1 + _count_logical_branch_ops(assert_arg)) == k
+                ):
+                    for b in first_half:
+                        skip_branches.add(b[0])
+
+    return skip_branches, skip_mcdc
+
+
+def _pop_matching_top_branch(
+    pool: list[tuple[bool, bool, bool, bool]],
+    tc: int,
+    fc: int,
+    *,
+    prefer_folded: tuple[bool, bool] | None = None,
+) -> tuple[bool, bool] | None:
+    """Consume the first compatible entry from `top_branches_pool` in export order (N47, N52)."""
+    if not pool:
+        return None
+    if prefer_folded is not None:
+        want_t, want_f = prefer_folded
+        for p_i, (pf_t, pf_f, pz_t, pz_f) in enumerate(pool):
+            if pf_t == want_t and pf_f == want_f and (pf_t or pz_t == (tc == 0)) and (pf_f or pz_f == (fc == 0)):
+                pool.pop(p_i)
+                return pf_t, pf_f
+    for p_i, (pf_t, pf_f, pz_t, pz_f) in enumerate(pool):
+        if (pf_t and tc > 0) or (pf_f and fc > 0):
+            continue
+        if (pf_t or pz_t == (tc == 0)) and (pf_f or pz_f == (fc == 0)):
+            pool.pop(p_i)
+            return pf_t, pf_f
+    for p_i, (pf_t, pf_f, _pz_t, _pz_f) in enumerate(pool):
+        if not (pf_t and tc > 0) and not (pf_f and fc > 0):
+            pool.pop(p_i)
+            return pf_t, pf_f
+    return None
+
+
+def _pop_matching_top_mcdc(
+    m_pool: list[dict[str, Any]],
+    n_conds: int,
+    cov_set: set[int],
+    *,
+    prefer_folded: set[int] | None = None,
+) -> dict[str, Any] | None:
+    """Consume the first compatible entry from `top_mcdc_pool` in export order (N47, N52)."""
+    if not m_pool:
+        return None
+    if prefer_folded is not None:
+        for m_i, cand_m in enumerate(m_pool):
+            if cand_m["n_conds"] and cand_m["n_conds"] != n_conds:
+                continue
+            if cand_m["folded"] == prefer_folded and cand_m["covered"] == cov_set:
+                return m_pool.pop(m_i)
+    for m_i, cand_m in enumerate(m_pool):
+        if cand_m["n_conds"] and cand_m["n_conds"] != n_conds:
+            continue
+        if any(i in cand_m["folded"] for i in cov_set):
+            continue
+        if cand_m["covered"] == cov_set:
+            return m_pool.pop(m_i)
+    for m_i, cand_m in enumerate(m_pool):
+        if cand_m["n_conds"] and cand_m["n_conds"] != n_conds:
+            continue
+        if not any(i in cand_m["folded"] for i in cov_set):
+            return m_pool.pop(m_i)
+    return None
+
+
 def load_coverage_dir(
     cov_dir: Path,
     *,
@@ -1351,6 +1683,7 @@ def load_coverage_dir(
     d0 = exported["data"][0]
 
     src_cache: dict[str, list[str]] = {}
+    assert_macro_names_box: list[set[str] | None] = [None]
     files_summary: list[dict[str, Any]] = []
     mcdc_decisions: list[dict[str, Any]] = []
 
@@ -1392,6 +1725,10 @@ def load_coverage_dir(
     fn_canonical_syms: dict[FnId, str] = {}
 
     raw_fn_entries = d0.get("functions") or []
+    branch_show_flags: dict[tuple[int, int], tuple[bool, bool]] = {}
+    mcdc_resolved_fid: dict[tuple[int, int], int] = {}
+    mcdc_show_entries: dict[tuple[int, int], dict[str, Any] | None] = {}
+
     if not is_gcov_export:
         active_files = [
             normalize_rel_path(fentry["filename"], manifest.root, source_roots)
@@ -1408,7 +1745,7 @@ def load_coverage_dir(
             included_files=included_files,
             fallback_single_file=active_files[0] if len(active_files) == 1 else None,
         )
-        # Mutable pools for matching top-level (non-subview) branch and MC/DC lines in order (N47).
+        # Mutable pools for matching top-level (non-subview) branch and MC/DC lines in exact export order (N47, N52).
         top_branches_pool: dict[tuple[str, int, int], list[tuple[bool, bool, bool, bool]]] = {
             k: list(v) for k, v in top_branches_raw.items()
         }
@@ -1428,38 +1765,168 @@ def load_coverage_dir(
             if not fe.get("display_name") and fe.get("name")
         ]
         gcov_demangled = _demangle_names(gcov_to_demangle) if gcov_to_demangle else {}
-        canonical_groups: list[tuple[FnId, list[tuple[dict[str, Any], str, str, str, tuple[str, int, int] | None]]]] = []
-        gcov_by_id: dict[FnId, list[tuple[dict[str, Any], str, str, str, tuple[str, int, int] | None]]] = {}
-        for fn_entry in raw_fn_entries:
+        canonical_groups: list[
+            tuple[FnId, list[tuple[int, dict[str, Any], str, str, str, tuple[str, int, int] | None]]]
+        ] = []
+        gcov_by_id: dict[
+            FnId, list[tuple[int, dict[str, Any], str, str, str, tuple[str, int, int] | None]]
+        ] = {}
+        for fn_idx, fn_entry in enumerate(raw_fn_entries):
             mangled = str(fn_entry.get("name") or "<unknown>")
             fn_id: FnId = ("gcov", "", 0, 0, mangled)
             disp = str(fn_entry.get("display_name") or gcov_demangled.get(mangled, mangled))
-            gcov_by_id.setdefault(fn_id, []).append((fn_entry, "", mangled, disp, None))
+            gcov_by_id.setdefault(fn_id, []).append((fn_idx, fn_entry, "", mangled, disp, None))
             fn_display_names.setdefault(fn_id, disp)
             fn_canonical_syms.setdefault(fn_id, mangled)
         canonical_groups = list(gcov_by_id.items())
     else:
-        split_entries: list[tuple[dict[str, Any], str, str, str, tuple[str, int, int] | None]] = []
+        split_entries: list[tuple[int, dict[str, Any], str, str, str, tuple[str, int, int] | None]] = []
         syms_to_demangle: list[str] = []
-        for fn_entry in raw_fn_entries:
+        for fn_idx, fn_entry in enumerate(raw_fn_entries):
             raw_name = str(fn_entry.get("name") or "<unknown>")
             tu_prefix, sym = _split_clang_tu_prefix(raw_name)
             main_loc = _clang_fn_main_loc(fn_entry, manifest.root, source_roots)
-            split_entries.append((fn_entry, raw_name, tu_prefix, sym, main_loc))
+            split_entries.append((fn_idx, fn_entry, raw_name, tu_prefix, sym, main_loc))
             syms_to_demangle.append(sym)
         demangled_syms = _demangle_names(syms_to_demangle) if syms_to_demangle else {}
+
+        # Pass 1 (N52): Hand out `mcdc.txt` folded branch flags and MC/DC show entries in exact
+        # `d0["functions"]` export order across ALL records (owned and non-owned, before grouping
+        # or placeholder suppression), because `llvm-cov show` emits merged top-level entries in
+        # export order across every function that references an included file.
+        for fn_idx, fn_entry, raw_name, tu_prefix, sym, _main_loc in split_entries:
+            fnames = fn_entry.get("filenames") or []
+            dem = demangled_syms.get(sym, sym)
+            subview_candidates = [raw_name]
+            if tu_prefix:
+                prefixed_dem = dem if dem.startswith(f"{tu_prefix}:") else f"{tu_prefix}:{dem}"
+                subview_candidates.insert(0, prefixed_dem)
+                if dem != sym:
+                    subview_candidates.append(f"{tu_prefix}:{sym}")
+            elif dem != raw_name:
+                subview_candidates.insert(0, dem)
+
+            main_fid = _clang_fn_main_fid(fn_entry)
+            fn_branches = fn_entry.get("branches")
+            mcdc_cond_branches: list[tuple[int, int, int, int, int]] = []
+            if isinstance(fn_branches, list) and fn_branches:
+                loc_occ_map: dict[tuple[str, int, int], int] = {}
+                for br_idx, br in enumerate(fn_branches):
+                    if not isinstance(br, list) or len(br) < 9:
+                        continue
+                    kind = int(br[8])
+                    if kind not in (4, 6):
+                        continue
+                    fid = int(br[6])
+                    if not (0 <= fid < len(fnames)):
+                        continue
+                    bls, bcs, ble, bce = int(br[0]), int(br[1]), int(br[2]), int(br[3])
+                    if kind == 6:
+                        mcdc_cond_branches.append((bls, bcs, ble, bce, fid))
+                    frel = normalize_rel_path(fnames[fid], manifest.root, source_roots)
+                    if frel not in included_files:
+                        continue
+                    loc_k = (frel, bls, bcs)
+                    loc_occ = loc_occ_map.get(loc_k, 0)
+                    loc_occ_map[loc_k] = loc_occ + 1
+                    tc, fc = int(br[4]), int(br[5])
+
+                    t_folded = False
+                    f_folded = False
+                    matched_sv = False
+                    for sv_name in subview_candidates:
+                        sv_list = sv_branches.get((frel, sv_name, bls, bcs))
+                        if sv_list and loc_occ < len(sv_list):
+                            t_folded, f_folded = sv_list[loc_occ][0], sv_list[loc_occ][1]
+                            matched_sv = True
+                            break
+                    pool = top_branches_pool.get((frel, bls, bcs))
+                    if matched_sv:
+                        # Keep top-level pool synchronized when executed instantiations also appear in top view.
+                        if pool:
+                            _pop_matching_top_branch(pool, tc, fc, prefer_folded=(t_folded, f_folded))
+                    elif pool:
+                        popped = _pop_matching_top_branch(pool, tc, fc)
+                        if popped is not None:
+                            t_folded, f_folded = popped
+                    if tc > 0:
+                        t_folded = False
+                    if fc > 0:
+                        f_folded = False
+                    branch_show_flags[(fn_idx, br_idx)] = (t_folded, f_folded)
+
+            if mcdc_enabled:
+                fn_recs = fn_entry.get("mcdc_records")
+                if isinstance(fn_recs, list) and fn_recs:
+                    used_mcdc_br_indices: set[int] = set()
+                    mcdc_span_occ: dict[tuple[str, int, int, int, int], int] = {}
+                    for rec_idx, rec in enumerate(fn_recs):
+                        if not isinstance(rec, list) or len(rec) < 7 or not isinstance(rec[-1], list):
+                            continue
+                        fallback_fid = int(rec[4]) if isinstance(rec[4], int) else 0
+                        if main_fid is not None and fallback_fid == 0:
+                            fallback_fid = main_fid
+                        fid = _resolve_mcdc_record_fid(
+                            rec,
+                            mcdc_branches=mcdc_cond_branches,
+                            used_branch_indices=used_mcdc_br_indices,
+                            fallback_fid=fallback_fid,
+                        )
+                        mcdc_resolved_fid[(fn_idx, rec_idx)] = fid
+                        if not (0 <= fid < len(fnames)):
+                            continue
+                        frel = normalize_rel_path(fnames[fid], manifest.root, source_roots)
+                        if frel not in included_files:
+                            continue
+                        ls, cs, le, ce = int(rec[0]), int(rec[1]), int(rec[2]), int(rec[3])
+                        mspan = (frel, ls, cs, le, ce)
+                        m_occ = mcdc_span_occ.get(mspan, 0)
+                        mcdc_span_occ[mspan] = m_occ + 1
+                        conds = [bool(c) for c in rec[-1]]
+                        cov_set = {i for i, b in enumerate(conds) if b}
+
+                        show_entry: dict[str, Any] | None = None
+                        for sv_name in subview_candidates:
+                            sv_list = sv_mcdc.get((frel, sv_name, ls, cs, le, ce))
+                            if sv_list and m_occ < len(sv_list):
+                                show_entry = sv_list[m_occ]
+                                break
+                        m_pool = top_mcdc_pool.get((frel, ls, cs, le, ce))
+                        if show_entry is not None:
+                            if m_pool:
+                                _pop_matching_top_mcdc(
+                                    m_pool, len(conds), cov_set, prefer_folded=show_entry["folded"]
+                                )
+                        elif m_pool:
+                            show_entry = _pop_matching_top_mcdc(m_pool, len(conds), cov_set)
+                        mcdc_show_entries[(fn_idx, rec_idx)] = show_entry
+
+        # N51: Only functions whose own primary definition file is a project source contribute
+        # regions, lines, branches, and MC/DC (matching llvm-cov and GCC; test code expanding
+        # project macros does not count against project headers).
+        def _is_owned_clang_fn(fe: dict[str, Any], ml: tuple[str, int, int] | None) -> bool:
+            if ml is not None:
+                return ml[0] in included_files
+            fns = fe.get("filenames") or []
+            if not fns:
+                return False
+            return normalize_rel_path(fns[0], manifest.root, source_roots) in included_files
+
+        owned_split_entries = [
+            item for item in split_entries if _is_owned_clang_fn(item[1], item[5])
+        ]
 
         # Pre-scan unmangled C definitions so a C++ compilation of a shared C header joins its C copy,
         # without ever merging distinct C++ overloads or float/double builds (N40, N48).
         c_locs: set[tuple[str, int, int, str]] = set()
         cpp_sigs_at_c_loc: dict[tuple[str, int, int, str], set[str]] = {}
-        for _fe, _raw, tu_prefix, sym, main_loc in split_entries:
+        for _idx, _fe, _raw, tu_prefix, sym, main_loc in owned_split_entries:
             if main_loc is None:
                 continue
             def_file, def_ls, def_cs = main_loc
             if not sym.startswith("_Z"):
                 c_locs.add((def_file, def_ls, def_cs, sym))
-        for _fe, _raw, tu_prefix, sym, main_loc in split_entries:
+        for _idx, _fe, _raw, tu_prefix, sym, main_loc in owned_split_entries:
             if main_loc is None or not sym.startswith("_Z"):
                 continue
             dem = demangled_syms.get(sym, sym)
@@ -1472,8 +1939,10 @@ def load_coverage_dir(
                 cpp_sigs_at_c_loc.setdefault(c_key, set()).add(dem)
         joinable_c_locs = {k for k in c_locs if len(cpp_sigs_at_c_loc.get(k, ())) <= 1}
 
-        grouped_clang: dict[FnId, list[tuple[dict[str, Any], str, str, str, tuple[str, int, int] | None]]] = {}
-        for fn_entry, raw_name, tu_prefix, sym, main_loc in split_entries:
+        grouped_clang: dict[
+            FnId, list[tuple[int, dict[str, Any], str, str, str, tuple[str, int, int] | None]]
+        ] = {}
+        for fn_idx, fn_entry, raw_name, tu_prefix, sym, main_loc in owned_split_entries:
             dem = demangled_syms.get(sym, sym)
             if main_loc is None:
                 fn_id = ("raw", "", 0, 0, raw_name)
@@ -1501,7 +1970,7 @@ def load_coverage_dir(
                         fn_id = ("cpp", def_file, def_ls, def_cs, sym)
                         disp = dem
                         canon_sym = sym
-            grouped_clang.setdefault(fn_id, []).append((fn_entry, tu_prefix, sym, disp, main_loc))
+            grouped_clang.setdefault(fn_id, []).append((fn_idx, fn_entry, tu_prefix, sym, disp, main_loc))
             # Prefer unmangled C display name when merging C and C++ compilations of the same header function.
             if fn_id not in fn_display_names or (fn_id[0] == "c" and not sym.startswith("_Z")):
                 fn_display_names[fn_id] = disp
@@ -1512,37 +1981,45 @@ def load_coverage_dir(
             # Suppress uncalled TU placeholder records when the same canonical function has >= 1 real record (N40).
             # If every record is a placeholder (function never called anywhere), keep one zero-count record so
             # strict coverage still reports the uncalled function as uncovered.
-            real_items = [it for it in items if not _is_clang_placeholder(it[0])]
+            real_items = [it for it in items if not _is_clang_placeholder(it[1])]
             kept_items = real_items if real_items else items[:1]
             canonical_groups.append((fn_id, kept_items))
 
     for fn_id, kept_items in canonical_groups:
         if not is_gcov_export:
-            main_loc_first = next((it[4] for it in kept_items if it[4] is not None), None)
+            main_loc_first = next((it[5] for it in kept_items if it[5] is not None), None)
             if main_loc_first is not None:
                 def_file, def_ls, def_cs = main_loc_first
                 if def_file in included_files:
                     has_func_insts = True
-                    inst_exec = sum(int(it[0].get("count", 0)) for it in kept_items)
+                    inst_exec = sum(int(it[1].get("count", 0)) for it in kept_items)
                     per_inst_fn_counts[(def_file, fn_id)] = inst_exec
                     def_k = (def_file, def_ls, def_cs)
                     per_def_fn_counts[def_k] = per_def_fn_counts.get(def_k, 0) + inst_exec
 
-        for fn_entry, tu_prefix, sym, disp, _main_loc in kept_items:
+        for fn_idx, fn_entry, _tu_prefix, sym, _disp, _main_loc in kept_items:
             fnames = fn_entry.get("filenames") or []
-            raw_name = str(fn_entry.get("name") or "<unknown>")
-
-            # Match `llvm-cov show` subview labels (demangled or raw) for this specific record.
-            subview_candidates = [raw_name]
-            if tu_prefix:
-                prefixed_disp = disp if disp.startswith(f"{tu_prefix}:") else f"{tu_prefix}:{disp}"
-                subview_candidates.insert(0, prefixed_disp)
-                if disp != sym:
-                    subview_candidates.append(f"{tu_prefix}:{sym}")
-            elif disp != raw_name:
-                subview_candidates.insert(0, disp)
-
             main_fid = _clang_fn_main_fid(fn_entry) if not is_gcov_export else None
+
+            if not is_gcov_export:
+                skip_branch_indices, skip_mcdc_indices = _find_glibc_c_assert_sizeof_skips(
+                    root=manifest.root,
+                    sym=sym,
+                    mcdc_enabled=mcdc_enabled,
+                    fn_idx=fn_idx,
+                    fn_entry=fn_entry,
+                    fnames=fnames,
+                    included_files=included_files,
+                    source_roots=source_roots,
+                    branch_show_flags=branch_show_flags,
+                    mcdc_resolved_fid=mcdc_resolved_fid,
+                    mcdc_show_entries=mcdc_show_entries,
+                    src_cache=src_cache,
+                    assert_macro_names_box=assert_macro_names_box,
+                )
+            else:
+                skip_branch_indices = set()
+                skip_mcdc_indices = set()
 
             if not is_gcov_export:
                 fn_regions = fn_entry.get("regions")
@@ -1578,11 +2055,11 @@ def load_coverage_dir(
                             per_inst_lines[lkey] = per_inst_lines.get(lkey, 0) + lcnt
 
             fn_branches = fn_entry.get("branches")
-            mcdc_cond_branches: list[tuple[int, int, int, int, int]] = []
             if isinstance(fn_branches, list) and fn_branches:
                 span_occ: dict[tuple[str, int, int, int, int], int] = {}
-                loc_occ_map: dict[tuple[str, int, int], int] = {}
-                for br in fn_branches:
+                for br_idx, br in enumerate(fn_branches):
+                    if br_idx in skip_branch_indices:
+                        continue
                     if not isinstance(br, list) or len(br) < 9:
                         continue
                     kind = int(br[8])
@@ -1592,8 +2069,6 @@ def load_coverage_dir(
                     if not (0 <= fid < len(fnames)):
                         continue
                     bls, bcs, ble, bce = int(br[0]), int(br[1]), int(br[2]), int(br[3])
-                    if kind == 6:
-                        mcdc_cond_branches.append((bls, bcs, ble, bce, fid))
                     frel = normalize_rel_path(fnames[fid], manifest.root, source_roots)
                     if frel not in included_files:
                         continue
@@ -1601,43 +2076,12 @@ def load_coverage_dir(
                     span_k = (frel, bls, bcs, ble, bce)
                     occ = span_occ.get(span_k, 0)
                     span_occ[span_k] = occ + 1
-                    loc_k = (frel, bls, bcs)
-                    loc_occ = loc_occ_map.get(loc_k, 0)
-                    loc_occ_map[loc_k] = loc_occ + 1
                     tc, fc = int(br[4]), int(br[5])
 
-                    t_folded = False
-                    f_folded = False
                     if not is_gcov_export:
-                        matched_fold = False
-                        for sv_name in subview_candidates:
-                            sv_list = sv_branches.get((frel, sv_name, bls, bcs))
-                            if sv_list and loc_occ < len(sv_list):
-                                t_folded, f_folded = sv_list[loc_occ][0], sv_list[loc_occ][1]
-                                matched_fold = True
-                                break
-                        if not matched_fold:
-                            pool = top_branches_pool.get((frel, bls, bcs))
-                            if pool:
-                                chosen_idx: int | None = None
-                                for p_i, (pf_t, pf_f, pz_t, pz_f) in enumerate(pool):
-                                    if (pf_t and tc > 0) or (pf_f and fc > 0):
-                                        continue
-                                    if (pf_t or pz_t == (tc == 0)) and (pf_f or pz_f == (fc == 0)):
-                                        chosen_idx = p_i
-                                        break
-                                if chosen_idx is None:
-                                    for p_i, (pf_t, pf_f, _pz_t, _pz_f) in enumerate(pool):
-                                        if not (pf_t and tc > 0) and not (pf_f and fc > 0):
-                                            chosen_idx = p_i
-                                            break
-                                if chosen_idx is not None:
-                                    pf_t, pf_f, _, _ = pool.pop(chosen_idx)
-                                    t_folded, f_folded = pf_t, pf_f
-                        if tc > 0:
-                            t_folded = False
-                        if fc > 0:
-                            f_folded = False
+                        t_folded, f_folded = branch_show_flags.get((fn_idx, br_idx), (False, False))
+                    else:
+                        t_folded, f_folded = False, False
 
                     bkey = (frel, fn_id, bls, bcs, ble, bce, occ)
                     if bkey not in per_inst_branches:
@@ -1654,23 +2098,18 @@ def load_coverage_dir(
             fn_recs = fn_entry.get("mcdc_records")
             if not isinstance(fn_recs, list) or not fn_recs:
                 continue
-            used_mcdc_br_indices: set[int] = set()
             mcdc_span_occ: dict[tuple[str, int, int, int, int], int] = {}
-            for rec in fn_recs:
+            for rec_idx, rec in enumerate(fn_recs):
+                if rec_idx in skip_mcdc_indices:
+                    continue
                 if not isinstance(rec, list) or len(rec) < 7 or not isinstance(rec[-1], list):
                     continue
-                fallback_fid = int(rec[4]) if isinstance(rec[4], int) else 0
                 if not is_gcov_export:
-                    if main_fid is not None and fallback_fid == 0:
-                        fallback_fid = main_fid
-                    fid = _resolve_mcdc_record_fid(
-                        rec,
-                        mcdc_branches=mcdc_cond_branches,
-                        used_branch_indices=used_mcdc_br_indices,
-                        fallback_fid=fallback_fid,
-                    )
+                    fid = mcdc_resolved_fid.get((fn_idx, rec_idx))
+                    if fid is None:
+                        continue
                 else:
-                    fid = fallback_fid
+                    fid = int(rec[4]) if isinstance(rec[4], int) else 0
                 if not (0 <= fid < len(fnames)):
                     continue
                 frel = normalize_rel_path(fnames[fid], manifest.root, source_roots)
@@ -1689,35 +2128,7 @@ def load_coverage_dir(
                     per_inst_raw[key] = [a or b for a, b in zip(per_inst_raw[key], conds)]
 
                 if not is_gcov_export:
-                    show_entry: dict[str, Any] | None = None
-                    for sv_name in subview_candidates:
-                        sv_list = sv_mcdc.get((frel, sv_name, ls, cs, le, ce))
-                        if sv_list and m_occ < len(sv_list):
-                            show_entry = sv_list[m_occ]
-                            break
-                    if show_entry is None:
-                        m_pool = top_mcdc_pool.get((frel, ls, cs, le, ce))
-                        if m_pool:
-                            cov_set = {i for i, b in enumerate(conds) if b}
-                            chosen_m: int | None = None
-                            for m_i, cand_m in enumerate(m_pool):
-                                if cand_m["n_conds"] and cand_m["n_conds"] != len(conds):
-                                    continue
-                                if any(i in cand_m["folded"] for i in cov_set):
-                                    continue
-                                if cand_m["covered"] == cov_set:
-                                    chosen_m = m_i
-                                    break
-                            if chosen_m is None:
-                                for m_i, cand_m in enumerate(m_pool):
-                                    if cand_m["n_conds"] and cand_m["n_conds"] != len(conds):
-                                        continue
-                                    if not any(i in cand_m["folded"] for i in cov_set):
-                                        chosen_m = m_i
-                                        break
-                            if chosen_m is not None:
-                                show_entry = m_pool.pop(chosen_m)
-
+                    show_entry = mcdc_show_entries.get((fn_idx, rec_idx))
                     rec_folded: set[int] = set(show_entry["folded"]) if show_entry is not None else set()
                     if key not in per_inst_mcdc_folded:
                         per_inst_mcdc_folded[key] = rec_folded

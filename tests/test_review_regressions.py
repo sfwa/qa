@@ -4978,5 +4978,510 @@ class Round5ReReviewRegressionTests(unittest.TestCase):
             self.assertEqual(totals["regions"]["missed"], 0, totals)
 
 
+class Round6ReReviewRegressionTests(unittest.TestCase):
+    """Regression tests for round-6 re-review findings N51-N53 and same-span MC/DC separation."""
+
+    def test_n51_test_code_macro_uses_do_not_count_against_owned_headers(self) -> None:
+        # Both src_tmacro (macro-only header) and src_tmacro2 (macro header + static inline function):
+        # Project code covers all outcomes in include/m.h; a test helper in tests/test_m.c also expands
+        # IN_RANGE with only one outcome. That test expansion must NOT inflate or fail project metrics!
+        for include_static_inline in (False, True):
+            with self.subTest(include_static_inline=include_static_inline), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "include").mkdir()
+                (root / "src").mkdir()
+                (root / "tests").mkdir()
+
+                extra_fn = (
+                    "static inline int id_val(int x) { return x; }\n"
+                    if include_static_inline
+                    else ""
+                )
+                (root / "include" / "m.h").write_text(
+                    "#ifndef M_H\n"
+                    "#define M_H\n"
+                    "#define IN_RANGE(x, lo, hi) (((x) >= (lo)) && ((x) <= (hi)))\n"
+                    "#define SET_IF_POS(dst, v) do { if ((v) > 0) { (dst) = (v); } } while (0)\n"
+                    f"{extra_fn}"
+                    "#endif\n",
+                    encoding="utf-8",
+                )
+                call_id = "    out = id_val(out);\n" if include_static_inline else ""
+                (root / "src" / "m.c").write_text(
+                    '#include "m.h"\n'
+                    "int run_m(int x) {\n"
+                    "    int out = 0;\n"
+                    "    SET_IF_POS(out, x);\n"
+                    "    if (IN_RANGE(x, 0, 10)) {\n"
+                    "        out += 1;\n"
+                    "    }\n"
+                    f"{call_id}"
+                    "    return out;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                # Test helper expands IN_RANGE with only (5 in [0, 10]) -> would add 2 missed branches &
+                # 2 missed MC/DC conditions to include/m.h if non-owned test functions were counted (N51)!
+                (root / "tests" / "test_m.c").write_text(
+                    '#include "m.h"\n'
+                    "int run_m(int x);\n"
+                    "static int test_helper(int v) {\n"
+                    "    return IN_RANGE(v, 0, 10) ? 1 : 0;\n"
+                    "}\n"
+                    "int main(void) {\n"
+                    "    int h = test_helper(5);\n"
+                    "    int a = run_m(5);\n"
+                    "    int b = run_m(-1);\n"
+                    "    int c = run_m(15);\n"
+                    "    return (h == 1 && a == 6 && b == 0 && c == 15) ? 0 : 1;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                (root / "CMakeLists.txt").write_text(
+                    "cmake_minimum_required(VERSION 3.18)\n"
+                    "project(n51_demo LANGUAGES C)\n"
+                    "enable_testing()\n"
+                    "add_library(mlib STATIC src/m.c)\n"
+                    "target_include_directories(mlib PUBLIC include)\n"
+                    "add_executable(test_m tests/test_m.c)\n"
+                    "target_link_libraries(test_m PRIVATE mlib)\n"
+                    "add_test(NAME test_m COMMAND test_m)\n",
+                    encoding="utf-8",
+                )
+                manifest = root / ".sfwa-qa.toml"
+                manifest.write_text(
+                    'schema_version = 1\n'
+                    '[project]\nname = "sfwa/demo-n51"\nlanguages = ["c99"]\n'
+                    'sources = ["include/**/*.h", "src/**/*.c"]\n'
+                    '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                    'min_region = 100\nmin_line = 100\nmin_branch = 100\nmin_mcdc = 100\n',
+                    encoding="utf-8",
+                )
+                for tc, bname in (("clang", "b-clang"), ("gcc", "b-gcc")):
+                    bdir = root / bname
+                    rc = cli_main(
+                        ["--manifest", str(manifest), "coverage", "--toolchain", tc, "--build-dir", str(bdir), "--no-html"]
+                    )
+                    self.assertEqual(rc, 0, f"Test macro expansion must not fail strict {tc} coverage")
+                    res = json.loads((bdir / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                    totals = res["configs"]["default"]["totals"]
+                    self.assertEqual(totals["branches"]["missed"], 0, f"{tc}: {totals}")
+                    self.assertEqual(totals["mcdc"]["missed"], 0, f"{tc}: {totals}")
+                    if tc == "clang":
+                        # Exactly 7/7 branches (NOT 9/11) and 2/2 MC/DC (NOT 2/4)!
+                        self.assertEqual(totals["branches"]["count"], 7, totals)
+                        self.assertEqual(totals["mcdc"]["count"], 2, totals)
+
+    def test_n52_folded_flags_matched_in_export_order_across_placeholder_and_macro(self) -> None:
+        # Reproduces src_mix2: macro POS_COUNT used with a constant in h_const() and with a variable
+        # in static inline f_inline() copied into two TUs (b.c placeholder + a.c real), plus a test
+        # expansion of POS_COUNT linked FIRST in one build and LAST in another!
+        for link_test_first in (False, True):
+            with self.subTest(link_test_first=link_test_first), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "include").mkdir()
+                (root / "src").mkdir()
+                (root / "tests").mkdir()
+
+                (root / "include" / "mix.h").write_text(
+                    "#ifndef MIX_H\n"
+                    "#define MIX_H\n"
+                    "#define POS_COUNT(x) ((x) > 0 ? 1 : 0)\n"
+                    "static inline int f_inline(int x) {\n"
+                    "    return POS_COUNT(x);\n"
+                    "}\n"
+                    "#endif\n",
+                    encoding="utf-8",
+                )
+                # b.c creates an uncalled placeholder for f_inline AND calls POS_COUNT with a constant.
+                (root / "src" / "b.c").write_text(
+                    '#include "mix.h"\n'
+                    "int b_noop(void) { return 0; }\n"
+                    "int h_const(void) { return POS_COUNT(1); }\n",
+                    encoding="utf-8",
+                )
+                # a.c calls f_inline(2) -> variable false side is NEVER taken (1 real miss!).
+                (root / "src" / "a.c").write_text(
+                    '#include "mix.h"\n'
+                    "int call_f(int x) { return f_inline(x); }\n",
+                    encoding="utf-8",
+                )
+                # tests/t.c also uses POS_COUNT with a constant; must consume its own top-level show entry
+                # without stealing h_const's Folded flag or leaking into project counts!
+                (root / "tests" / "t.c").write_text(
+                    '#include "mix.h"\n'
+                    "int b_noop(void); int h_const(void); int call_f(int x);\n"
+                    "int main(void) {\n"
+                    "    int t = POS_COUNT(5);\n"
+                    "    return (t == 1 && b_noop() == 0 && h_const() == 1 && call_f(2) == 1) ? 0 : 1;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                srcs_order = (
+                    "tests/t.c src/b.c src/a.c" if link_test_first else "src/b.c src/a.c tests/t.c"
+                )
+                (root / "CMakeLists.txt").write_text(
+                    "cmake_minimum_required(VERSION 3.18)\n"
+                    "project(n52_demo LANGUAGES C)\n"
+                    "enable_testing()\n"
+                    f"add_executable(test_mix {srcs_order})\n"
+                    "target_include_directories(test_mix PRIVATE include)\n"
+                    "add_test(NAME test_mix COMMAND test_mix)\n",
+                    encoding="utf-8",
+                )
+                manifest = root / ".sfwa-qa.toml"
+                manifest.write_text(
+                    'schema_version = 1\n'
+                    '[project]\nname = "sfwa/demo-n52"\nlanguages = ["c99"]\n'
+                    'sources = ["include/**/*.h", "src/**/*.c"]\n'
+                    '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                    'min_region = 0\nmin_line = 0\nmin_branch = 0\nmin_mcdc = 0\n',
+                    encoding="utf-8",
+                )
+                bdir = root / "b-clang"
+                self.assertEqual(
+                    cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "clang", "--build-dir", str(bdir), "--no-html"]),
+                    0,
+                )
+                res = json.loads((bdir / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                totals = res["configs"]["default"]["totals"]
+                # h_const: [True: 1, Folded] (1/1) + f_inline: [True: 1, False: 0] (1/2) = 2/3 branches (1 miss)!
+                self.assertEqual(totals["branches"]["count"], 3, totals)
+                self.assertEqual(totals["branches"]["covered"], 2, totals)
+                self.assertEqual(totals["branches"]["missed"], 1, totals)
+
+    def test_n53_glibc_gnu_c_assert_sizeof_copy_filtered_without_touching_iso_c_or_cpp(self) -> None:
+        from sfwa_qa.coverage import load_coverage_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+
+            (root / "src" / "chk.c").write_text(
+                "#include <assert.h>\n"
+                "#define MY_ASSERT(x, y) assert((x) > 0 && (y) > 0)\n"
+                "int f_single(int x) {\n"
+                "    assert(x > 0);\n"
+                "    return x;\n"
+                "}\n"
+                "int f_not(int x) {\n"
+                "    assert(!x);\n"
+                "    return x;\n"
+                "}\n"
+                "int f_const(int x) {\n"
+                "    assert(1);\n"
+                "    return x;\n"
+                "}\n"
+                "int f_and(int a, int b) {\n"
+                "    assert(a > 0 && b > 0);\n"
+                "    return a + b;\n"
+                "}\n"
+                "int f_or(int a, int b) {\n"
+                "    assert(a > 0 || b > 0);\n"
+                "    return a + b;\n"
+                "}\n"
+                "int f_three(int a, int b, int c) {\n"
+                "    assert((a > 0 && b > 0) || c > 0);\n"
+                "    return a + b + c;\n"
+                "}\n"
+                "int f_multiline(int a, int b) {\n"
+                "    assert(\n"
+                "        a > 0 &&\n"
+                "        b > 0\n"
+                "    );\n"
+                "    return a;\n"
+                "}\n"
+                "int f_two_on_line(int a, int b) {\n"
+                "    assert(a > 0); assert(b > 0);\n"
+                "    return a + b;\n"
+                "}\n"
+                "int f_macro(int a, int b) {\n"
+                "    MY_ASSERT(a, b);\n"
+                "    return a + b;\n"
+                "}\n"
+                "int f_uncalled(int a, int b) {\n"
+                "    assert(a > 0 && b > 0);\n"
+                "    return a - b;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Note f_or(0, 1) specifically exercises ISO C `--no-mcdc` [(0, 1), (1, 0)] so we verify
+            # ISO C `assert(a || b)` is NEVER falsely mistaken for a duplicated single-condition assert!
+            (root / "tests" / "test_chk.c").write_text(
+                "int f_single(int); int f_not(int); int f_const(int);\n"
+                "int f_and(int, int); int f_or(int, int); int f_three(int, int, int);\n"
+                "int f_multiline(int, int); int f_two_on_line(int, int); int f_macro(int, int);\n"
+                "int main(void) {\n"
+                "    f_single(1); f_not(0); f_const(1);\n"
+                "    f_and(1, 1); f_or(0, 1); f_three(1, 1, 0);\n"
+                "    f_multiline(1, 1); f_two_on_line(1, 1); f_macro(1, 1);\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n53_demo LANGUAGES C)\n"
+                "enable_testing()\n"
+                "option(USE_ISO_C99 \"Compile with strict ISO C99\" OFF)\n"
+                "add_library(chk STATIC src/chk.c)\n"
+                "if(USE_ISO_C99)\n"
+                "  target_compile_options(chk PRIVATE -std=c99)\n"
+                "else()\n"
+                "  target_compile_options(chk PRIVATE -std=gnu17)\n"
+                "endif()\n"
+                "add_executable(test_chk tests/test_chk.c)\n"
+                "target_link_libraries(test_chk PRIVATE chk)\n"
+                "add_test(NAME test_chk COMMAND test_chk)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n53"\nlanguages = ["c99"]\n'
+                'sources = ["src/**/*.c"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 0\nmin_line = 0\nmin_branch = 0\nmin_mcdc = 0\n'
+                '[[coverage.configs]]\nname = "gnu17"\ncmake_args = ["-DUSE_ISO_C99=OFF"]\n'
+                '[[coverage.configs]]\nname = "iso99"\ncmake_args = ["-DUSE_ISO_C99=ON"]\n',
+                encoding="utf-8",
+            )
+
+            # With MC/DC enabled: GNU C branch & MC/DC totals MUST equal ISO C99 1-for-1!
+            b_mcdc = root / "b-mcdc"
+            self.assertEqual(
+                cli_main(
+                    [
+                        "--manifest", str(manifest),
+                        "coverage", "--toolchain", "clang",
+                        "--config", "gnu17", "--config", "iso99",
+                        "--build-dir", str(b_mcdc), "--no-html",
+                    ]
+                ),
+                0,
+            )
+            res_mcdc = json.loads((b_mcdc / "gnu17" / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            gnu_t = res_mcdc["configs"]["gnu17"]["totals"]
+            iso_t = res_mcdc["configs"]["iso99"]["totals"]
+            self.assertEqual(gnu_t["branches"], iso_t["branches"], f"gnu={gnu_t} vs iso={iso_t}")
+            self.assertEqual(gnu_t["mcdc"], iso_t["mcdc"], f"gnu={gnu_t} vs iso={iso_t}")
+            # 6 multi-condition asserts (f_and, f_or, f_three, f_multiline, f_macro, f_uncalled) -> 6 decisions, NOT 12!
+            loaded_gnu = load_coverage_dir(
+                b_mcdc / "gnu17" / "coverage",
+                manifest=load_manifest(manifest),
+                config_name="gnu17",
+                config_description="gnu17",
+                compiler_ver="clang",
+                llvm_cov_ver="llvm-cov",
+                mcdc_enabled=True,
+                source_roots=(root.resolve(),),
+            )
+            self.assertEqual(len(loaded_gnu["mcdc_decisions"]), 6, loaded_gnu["mcdc_decisions"])
+            self.assertEqual(gnu_t["mcdc"]["count"], 13, gnu_t)
+
+            # Without MC/DC (`--no-mcdc`): GNU C branch totals STILL equal ISO C99 1-for-1!
+            b_nomcdc = root / "b-nomcdc"
+            self.assertEqual(
+                cli_main(
+                    [
+                        "--manifest", str(manifest),
+                        "coverage", "--toolchain", "clang", "--no-mcdc",
+                        "--config", "gnu17", "--config", "iso99",
+                        "--build-dir", str(b_nomcdc), "--no-html",
+                    ]
+                ),
+                0,
+            )
+            res_nm = json.loads((b_nomcdc / "gnu17" / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                res_nm["configs"]["gnu17"]["totals"]["branches"],
+                res_nm["configs"]["iso99"]["totals"]["branches"],
+                res_nm,
+            )
+
+        # Also verify GNU C `assert(1)` reaches 100% branches (1/1, dropping sizeof's [True: 0, Folded]).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "src" / "c1.c").write_text(
+                "#include <assert.h>\nint ok(int x) { assert(1); return x; }\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "t1.c").write_text(
+                "int ok(int); int main(void) { return ok(0); }\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\nproject(n53_c1 LANGUAGES C)\nenable_testing()\n"
+                "add_library(c1 STATIC src/c1.c)\ntarget_compile_options(c1 PRIVATE -std=gnu17)\n"
+                "add_executable(t1 tests/t1.c)\ntarget_link_libraries(t1 PRIVATE c1)\n"
+                "add_test(NAME t1 COMMAND t1)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n[project]\nname = "sfwa/demo-n53-c1"\nlanguages = ["c99"]\n'
+                'sources = ["src/**/*.c"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 0\nmin_line = 0\nmin_branch = 100\nmin_mcdc = 100\n',
+                encoding="utf-8",
+            )
+            b1 = root / "b1"
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "clang", "--build-dir", str(b1), "--no-html"]),
+                0,
+            )
+            res1 = json.loads((b1 / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res1["configs"]["default"]["totals"]["branches"]["count"], 1)
+            self.assertEqual(res1["configs"]["default"]["totals"]["branches"]["missed"], 0)
+
+    def test_same_span_decisions_kept_distinct_clang_fold_and_gcc_multiline(self) -> None:
+        # 1. Clang: C++17 comma fold expression emits 2 MC/DC decisions with identical span in one function.
+        # Covering only arg 1 (2/2) while leaving arg 2 constant (0/2) MUST report 2/4 and fail strict!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "tests").mkdir()
+            (root / "include" / "fold.hpp").write_text(
+                "#ifndef FOLD_HPP\n#define FOLD_HPP\n"
+                "template <typename... Args>\n"
+                "int count_in_range(Args... args) noexcept {\n"
+                "    int n = 0;\n"
+                "    (((args > 0 && args < 10) ? ++n : 0), ...);\n"
+                "    return n;\n"
+                "}\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_fold.cpp").write_text(
+                '#include "fold.hpp"\n'
+                "int main() {\n"
+                "    int a = count_in_range(5, 5);\n"
+                "    int b = count_in_range(-1, 5);\n"
+                "    int c = count_in_range(20, 5);\n"
+                "    return (a == 2 && b == 1 && c == 1) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(same_span_clang LANGUAGES CXX)\n"
+                "enable_testing()\n"
+                "add_executable(test_fold tests/test_fold.cpp)\n"
+                "target_compile_features(test_fold PRIVATE cxx_std_17)\n"
+                "target_include_directories(test_fold PRIVATE include)\n"
+                "add_test(NAME test_fold COMMAND test_fold)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n[project]\nname = "sfwa/demo-fold"\nlanguages = ["c++17"]\n'
+                'sources = ["include/**/*.hpp"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 0\nmin_line = 100\nmin_branch = 100\nmin_mcdc = 100\n',
+                encoding="utf-8",
+            )
+            b_fail = root / "b-fail"
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "clang", "--build-dir", str(b_fail), "--no-html"]),
+                1,
+                "Uncovered second pack element in fold expression must NOT merge with covered first element",
+            )
+            res_f = json.loads((b_fail / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res_f["configs"]["default"]["totals"]["mcdc"]["count"], 4)
+            self.assertEqual(res_f["configs"]["default"]["totals"]["mcdc"]["covered"], 2)
+
+            # Now also vary arg 2 so both fold decisions reach 100% (4/4).
+            (root / "tests" / "test_fold.cpp").write_text(
+                '#include "fold.hpp"\n'
+                "int main() {\n"
+                "    int a = count_in_range(5, 5);\n"
+                "    int b = count_in_range(-1, -1);\n"
+                "    int c = count_in_range(20, 20);\n"
+                "    return (a == 2 && b == 0 && c == 0) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            b_ok = root / "b-ok"
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "clang", "--build-dir", str(b_ok), "--no-html"]),
+                0,
+            )
+            res_ok = json.loads((b_ok / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res_ok["configs"]["default"]["totals"]["mcdc"]["count"], 4)
+            self.assertEqual(res_ok["configs"]["default"]["totals"]["mcdc"]["missed"], 0)
+
+        # 2. GCC: two MC/DC decisions on the exact same line share span (line, 1, line, 1).
+        # Covering only the first decision (4/4) while leaving the second at 2/4 MUST report 6/8 and fail strict!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "src" / "two.c").write_text(
+                "int two_on_line(int a, int b, int c, int d) {\n"
+                "    return ((a > 0 && b > 0) ? 1 : 0) + ((c > 0 && d > 0) ? 2 : 0);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_two.c").write_text(
+                "int two_on_line(int, int, int, int);\n"
+                "int main(void) {\n"
+                "    int r1 = two_on_line(1, 1, 1, 1);\n"
+                "    int r2 = two_on_line(0, 1, 1, 1);\n"
+                "    int r3 = two_on_line(1, 0, 1, 1);\n"
+                "    return (r1 == 3 && r2 == 2 && r3 == 2) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(same_span_gcc LANGUAGES C)\n"
+                "enable_testing()\n"
+                "add_library(two STATIC src/two.c)\n"
+                "add_executable(test_two tests/test_two.c)\n"
+                "target_link_libraries(test_two PRIVATE two)\n"
+                "add_test(NAME test_two COMMAND test_two)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n[project]\nname = "sfwa/demo-two-gcc"\nlanguages = ["c99"]\n'
+                'sources = ["src/**/*.c"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 0\nmin_line = 100\nmin_branch = 0\nmin_mcdc = 100\n',
+                encoding="utf-8",
+            )
+            b_fail = root / "b-gcc-fail"
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "gcc", "--build-dir", str(b_fail), "--no-html"]),
+                1,
+                "Second decision on the same line under GCC must NOT merge with first decision",
+            )
+            res_gf = json.loads((b_fail / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res_gf["configs"]["default"]["totals"]["mcdc"]["count"], 8)
+            self.assertEqual(res_gf["configs"]["default"]["totals"]["mcdc"]["covered"], 6)
+
+            # Now also vary c and d so both same-line decisions reach 8/8 (100%).
+            (root / "tests" / "test_two.c").write_text(
+                "int two_on_line(int, int, int, int);\n"
+                "int main(void) {\n"
+                "    int r1 = two_on_line(1, 1, 1, 1);\n"
+                "    int r2 = two_on_line(0, 1, 0, 1);\n"
+                "    int r3 = two_on_line(1, 0, 1, 0);\n"
+                "    return (r1 == 3 && r2 == 0 && r3 == 0) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            b_ok = root / "b-gcc-ok"
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "gcc", "--build-dir", str(b_ok), "--no-html"]),
+                0,
+            )
+            res_gok = json.loads((b_ok / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            self.assertEqual(res_gok["configs"]["default"]["totals"]["mcdc"]["count"], 8)
+            self.assertEqual(res_gok["configs"]["default"]["totals"]["mcdc"]["missed"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()
