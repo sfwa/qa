@@ -36,7 +36,8 @@ ENV SFWA_QA_ROOT=/opt/sfwa-qa \
     PYTHONPATH=/opt/sfwa-qa
 
 RUN printf '#!/bin/sh\nexec python3 -m sfwa_qa "$@"\n' > /usr/local/bin/sfwa-qa \
-    && chmod +x /usr/local/bin/sfwa-qa
+    && chmod +x /usr/local/bin/sfwa-qa \
+    && git config --system --add safe.directory '*'
 
 WORKDIR /workspace
 ENTRYPOINT ["sfwa-qa"]
