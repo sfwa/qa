@@ -594,6 +594,174 @@ def _find_built_executable(build_dir: Path, target_name: str) -> Path:
     raise RuntimeError(f"Could not find built executable target {target_name!r} under {build_dir}")
 
 
+_CMAKE_TARGET_DIR_RE = re.compile(r"CMakeFiles/([^/]+)\.dir/")
+
+
+def _extract_c_tu_gnu_mode(
+    compile_commands_path: Path,
+    *,
+    root: Path,
+    source_roots: tuple[Path, ...] = (),
+    binaries: list[Path] | tuple[Path, ...] = (),
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Classify each C translation unit in `compile_commands.json` as `'gnu'`, `'iso'`, or `'mixed'` (N55).
+
+    Clang's default C standard is `gnu17` (`__GNUC__` without `__STRICT_ANSI__`), where glibc's
+    `assert(expr)` expands a never-executed `sizeof ((expr) ? 1 : 0)` copy before `if (expr)`.
+    Strict ISO C (`-std=c89`..`-std=c23`, `-std=iso9899:...`, `-ansi`, `-D__STRICT_ANSI__`) and
+    `-DNDEBUG` do not expand the duplicate copy and are recorded as `'iso'`.
+    """
+    if not compile_commands_path.is_file():
+        return {}, {}
+    try:
+        entries = json.loads(compile_commands_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}, {}
+    if not isinstance(entries, list):
+        return {}, {}
+
+    bin_targets: set[str] = set()
+    for b in binaries:
+        bin_targets.add(b.name)
+        bin_targets.add(b.stem)
+
+    per_file: dict[str, list[tuple[bool, str | None]]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        raw_file = str(entry.get("file") or "")
+        if not raw_file:
+            continue
+        raw_dir = str(entry.get("directory") or "")
+        file_p = Path(raw_file)
+        if not file_p.is_absolute() and raw_dir:
+            file_p = Path(raw_dir) / file_p
+
+        args_raw = entry.get("arguments")
+        if isinstance(args_raw, list) and args_raw:
+            argv = [str(a) for a in args_raw]
+        else:
+            cmd_str = str(entry.get("command") or "")
+            if not cmd_str:
+                continue
+            try:
+                argv = shlex.split(cmd_str)
+            except ValueError:
+                argv = cmd_str.split()
+        if not argv:
+            continue
+
+        # Determine language (C vs C++): last `-x <lang>` wins, otherwise compiler/extension.
+        explicit_lang: str | None = None
+        i = 1
+        n = len(argv)
+        while i < n:
+            tok = argv[i]
+            if tok == "-x" and i + 1 < n:
+                explicit_lang = argv[i + 1].lower()
+                i += 2
+                continue
+            if tok.startswith("-x") and len(tok) > 2:
+                explicit_lang = tok[2:].lower()
+            i += 1
+        if explicit_lang is not None:
+            if explicit_lang not in ("c", "c-header", "cpp-output"):
+                continue
+        else:
+            compiler_base = Path(argv[0]).name.lower()
+            if "++" in compiler_base:
+                continue
+            if file_p.suffix != ".c":
+                continue
+
+        # Parse C standard & NDEBUG flags left-to-right (last flag wins, matching Clang).
+        gnu_mode = True  # Clang's C default is gnu17.
+        ndebug = False
+        out_path = str(entry.get("output") or "")
+        i = 1
+        while i < n:
+            tok = argv[i]
+            if tok == "-ansi":
+                gnu_mode = False
+            elif tok.startswith("-std=") or tok.startswith("--std="):
+                val = tok.split("=", 1)[1].strip().lower()
+                if val.startswith("gnu"):
+                    gnu_mode = True
+                elif val.startswith("c") or val.startswith("iso"):
+                    gnu_mode = False
+            elif tok in ("-std", "--std") and i + 1 < n:
+                val = argv[i + 1].strip().lower()
+                if val.startswith("gnu"):
+                    gnu_mode = True
+                elif val.startswith("c") or val.startswith("iso"):
+                    gnu_mode = False
+                i += 2
+                continue
+            elif tok == "-D" and i + 1 < n:
+                defn = argv[i + 1]
+                if defn == "NDEBUG" or defn.startswith("NDEBUG="):
+                    ndebug = True
+                elif defn == "__STRICT_ANSI__" or defn.startswith("__STRICT_ANSI__="):
+                    gnu_mode = False
+                i += 2
+                continue
+            elif tok.startswith("-D"):
+                defn = tok[2:]
+                if defn == "NDEBUG" or defn.startswith("NDEBUG="):
+                    ndebug = True
+                elif defn == "__STRICT_ANSI__" or defn.startswith("__STRICT_ANSI__="):
+                    gnu_mode = False
+            elif tok == "-U" and i + 1 < n:
+                if argv[i + 1] == "NDEBUG":
+                    ndebug = False
+                i += 2
+                continue
+            elif tok == "-UNDEBUG":
+                ndebug = False
+            elif tok == "-o" and i + 1 < n:
+                if not out_path:
+                    out_path = argv[i + 1]
+                i += 2
+                continue
+            i += 1
+
+        target_name: str | None = None
+        if out_path:
+            m_t = _CMAKE_TARGET_DIR_RE.search(out_path.replace("\\", "/"))
+            if m_t:
+                target_name = m_t.group(1)
+
+        rel = normalize_rel_path(str(file_p), root, source_roots)
+        per_file.setdefault(rel, []).append((gnu_mode and not ndebug, target_name))
+
+    c_tu_mode: dict[str, str] = {}
+    by_base_vals: dict[str, set[str]] = {}
+    for rel, recs in sorted(per_file.items()):
+        vals = {g for g, _t in recs}
+        if vals == {True}:
+            mode = "gnu"
+        elif vals == {False}:
+            mode = "iso"
+        else:
+            # Same .c compiled under multiple targets (e.g. library -std=c99 vs unittest gnu17):
+            # prefer entries whose CMake target matches an executed coverage binary.
+            bin_vals = {g for g, t in recs if t and t in bin_targets}
+            if bin_vals == {True}:
+                mode = "gnu"
+            elif bin_vals == {False}:
+                mode = "iso"
+            else:
+                mode = "mixed"
+        c_tu_mode[rel] = mode
+        by_base_vals.setdefault(Path(rel).name, set()).add(mode)
+
+    c_tu_mode_by_basename = {
+        base: (next(iter(modes)) if len(modes) == 1 else "mixed")
+        for base, modes in sorted(by_base_vals.items())
+    }
+    return c_tu_mode, c_tu_mode_by_basename
+
+
 def _export_llvm_cov_dir(
     *,
     manifest: Manifest,
@@ -607,6 +775,7 @@ def _export_llvm_cov_dir(
     compiler_ver: str,
     mcdc: bool,
     no_html: bool,
+    build_dir: Path | None = None,
 ) -> None:
     if not profraw_files:
         raise RuntimeError(f"No raw .profraw files created under {cov_dir / 'profraw'}")
@@ -723,6 +892,13 @@ def _export_llvm_cov_dir(
         )
 
     llvm_cov_ver = probe_tool_version(llvm_cov) or "unknown"
+    ccdb_path = (build_dir / "compile_commands.json") if build_dir is not None else (cov_dir.parent / "compile_commands.json")
+    c_tu_mode, c_tu_mode_by_basename = _extract_c_tu_gnu_mode(
+        ccdb_path,
+        root=manifest.root,
+        source_roots=(manifest.root.resolve(),),
+        binaries=binaries,
+    )
     (cov_dir / "metadata.json").write_text(
         json.dumps(
             {
@@ -733,6 +909,8 @@ def _export_llvm_cov_dir(
                 "git_commit": get_git_commit(manifest.root),
                 "git_dirty": is_git_dirty(manifest.root),
                 "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "c_tu_mode": c_tu_mode,
+                "c_tu_mode_by_basename": c_tu_mode_by_basename,
             },
             indent=2,
         )
@@ -1333,6 +1511,7 @@ def _eval_mcdc_independence_pairs(
 
 _ASSERT_CALL_RE = re.compile(r"^assert\s*\(")
 _IDENT_CALL_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_IDENT_LEAD_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\b")
 _DEFINE_ASSERT_MACRO_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\b")
 _ASSERT_TOKEN_RE = re.compile(r"\bassert\s*\(")
 
@@ -1346,63 +1525,6 @@ def _load_source_lines(root: Path, frel: str, src_cache: dict[str, list[str]]) -
         except OSError:
             src_cache[frel] = []
     return src_cache[frel]
-
-
-def _collect_assert_wrapper_macros(
-    root: Path,
-    included_files: set[str],
-    src_cache: dict[str, list[str]],
-) -> dict[str, str | None]:
-    """Map `#define` wrapper macro names across owned files to their `assert(...)` argument text (N53, N54)."""
-    raw_defs: dict[str, str] = {}
-    assert_macros: dict[str, str | None] = {}
-    for frel in sorted(included_files):
-        lines = _load_source_lines(root, frel, src_cache)
-        i = 0
-        n = len(lines)
-        while i < n:
-            line = lines[i]
-            m = _DEFINE_ASSERT_MACRO_RE.match(line)
-            if not m:
-                i += 1
-                continue
-            macro_name = m.group(1)
-            combined = line
-            while combined.rstrip().endswith("\\") and i + 1 < n:
-                i += 1
-                combined = combined.rstrip()[:-1] + " " + lines[i]
-            body = combined[m.end() :]
-            raw_defs[macro_name] = body
-            m_tok = _ASSERT_TOKEN_RE.search(body)
-            if m_tok:
-                open_col0 = m_tok.end() - 1
-                assert_macros[macro_name] = _extract_balanced_call_arg([body], 1, open_col0)
-            i += 1
-
-    # Resolve transitive wrappers (e.g. `#define OUTER(a, b) INNER((a) > 0 || (b) > 0)`).
-    for _hop in range(4):
-        if not assert_macros:
-            break
-        known_pat = re.compile(
-            r"\b(" + "|".join(re.escape(k) for k in sorted(assert_macros)) + r")\s*\("
-        )
-        added = False
-        for name, body in raw_defs.items():
-            if name in assert_macros:
-                continue
-            m_wrap = known_pat.search(body)
-            if not m_wrap:
-                continue
-            inner_name = m_wrap.group(1)
-            inner_call_arg = _extract_balanced_call_arg([body], 1, m_wrap.end() - 1)
-            inner_body_arg = assert_macros.get(inner_name)
-            parts = [p for p in (inner_body_arg, inner_call_arg) if p]
-            assert_macros[name] = " ".join(parts) if parts else ""
-            added = True
-        if not added:
-            break
-
-    return assert_macros
 
 
 def _extract_balanced_call_arg(lines: list[str], ls: int, open_paren_col0: int) -> str | None:
@@ -1463,29 +1585,89 @@ def _extract_balanced_call_arg(lines: list[str], ls: int, open_paren_col0: int) 
     return None
 
 
-def _is_c_assert_site(
+def _collect_assert_wrapper_macros(
+    root: Path,
+    included_files: set[str],
+    src_cache: dict[str, list[str]],
+) -> dict[str, list[str]]:
+    """Map `#define` wrapper macro names across owned files to their ordered `assert(...)` argument strings (N53, N56)."""
+    raw_defs: dict[str, str] = {}
+    assert_macros: dict[str, list[str]] = {}
+    for frel in sorted(included_files):
+        lines = _load_source_lines(root, frel, src_cache)
+        i = 0
+        n = len(lines)
+        while i < n:
+            line = lines[i]
+            m = _DEFINE_ASSERT_MACRO_RE.match(line)
+            if not m:
+                i += 1
+                continue
+            macro_name = m.group(1)
+            combined = line
+            while combined.rstrip().endswith("\\") and i + 1 < n:
+                i += 1
+                combined = combined.rstrip()[:-1] + " " + lines[i]
+            body = combined[m.end() :]
+            raw_defs[macro_name] = body
+            args_list: list[str] = []
+            for m_tok in _ASSERT_TOKEN_RE.finditer(body):
+                arg = _extract_balanced_call_arg([body], 1, m_tok.end() - 1)
+                args_list.append(arg if arg is not None else "")
+            if args_list:
+                assert_macros[macro_name] = args_list
+            i += 1
+
+    # Resolve transitive wrappers (e.g. `#define OUTER(a, b) INNER((a) > 0 || (b) > 0)`).
+    for _hop in range(4):
+        if not assert_macros:
+            break
+        known_pat = re.compile(
+            r"\b(" + "|".join(re.escape(k) for k in sorted(assert_macros)) + r")\s*\("
+        )
+        added = False
+        for name, body in raw_defs.items():
+            if name in assert_macros:
+                continue
+            expanded: list[str] = []
+            for m_wrap in known_pat.finditer(body):
+                inner_name = m_wrap.group(1)
+                inner_call_arg = _extract_balanced_call_arg([body], 1, m_wrap.end() - 1) or ""
+                for inner_arg in assert_macros[inner_name]:
+                    parts = [p for p in (inner_arg, inner_call_arg) if p.strip()]
+                    expanded.append(" ".join(parts))
+            if expanded:
+                assert_macros[name] = expanded
+                added = True
+        if not added:
+            break
+
+    return assert_macros
+
+
+def _inspect_assert_site(
     manifest: Manifest,
     frel: str,
     ls: int,
     cs: int,
     src_cache: dict[str, list[str]],
-    assert_macros_box: list[dict[str, str | None] | None],
+    assert_macros_box: list[dict[str, list[str]] | None],
     included_files: set[str],
     source_roots: tuple[Path, ...],
-) -> tuple[bool, str | None]:
-    """Return `(is_assert_site, stripped_arg_or_none)` for a zero-width branch/decision site `(frel, ls, cs)` (N53, N54)."""
+) -> tuple[bool, bool, list[str]]:
+    """Inspect source at `(frel, ls, cs)` returning `(is_known_assert, is_ident_site, assert_args_hint)` (N53, N56)."""
     lines = _load_source_lines(manifest.root, frel, src_cache)
     if not (1 <= ls <= len(lines)):
-        return False, None
+        return False, False, []
     line_text = lines[ls - 1]
     col0 = cs - 1
     if not (0 <= col0 < len(line_text)):
-        return False, None
+        return False, False, []
     tail = line_text[col0:]
     m_assert = _ASSERT_CALL_RE.match(tail)
     if m_assert:
-        open_col0 = col0 + m_assert.end() - 1
-        return True, _extract_balanced_call_arg(lines, ls, open_col0)
+        arg = _extract_balanced_call_arg(lines, ls, col0 + m_assert.end() - 1)
+        return True, True, [arg if arg is not None else ""]
     m_ident = _IDENT_CALL_RE.match(tail)
     if m_ident:
         if assert_macros_box[0] is None:
@@ -1500,11 +1682,16 @@ def _is_c_assert_site(
             assert_macros_box[0] = _collect_assert_wrapper_macros(manifest.root, scan_files, src_cache)
         macro_name = m_ident.group(1)
         if macro_name in assert_macros_box[0]:
-            body_arg = assert_macros_box[0][macro_name]
-            call_arg = _extract_balanced_call_arg(lines, ls, col0 + m_ident.end() - 1)
-            parts = [p for p in (body_arg, call_arg) if p is not None and p.strip()]
-            return True, (" ".join(parts) if parts else "")
-    return False, None
+            call_arg = _extract_balanced_call_arg(lines, ls, col0 + m_ident.end() - 1) or ""
+            body_args = assert_macros_box[0][macro_name]
+            if len(body_args) == 1:
+                parts = [p for p in (body_args[0], call_arg) if p.strip()]
+                return True, True, [" ".join(parts)]
+            return True, True, list(body_args)
+        return False, True, []
+    if _IDENT_LEAD_RE.match(tail):
+        return False, True, []
+    return False, False, []
 
 
 def _count_logical_branch_ops(cleaned_expr: str) -> int:
@@ -1512,10 +1699,327 @@ def _count_logical_branch_ops(cleaned_expr: str) -> int:
     return cleaned_expr.count("&&") + cleaned_expr.count("||") + cleaned_expr.count("?")
 
 
+def _resolve_clang_fn_c_tu_mode(
+    *,
+    tu_prefix: str,
+    sym: str,
+    main_loc: tuple[str, int, int] | None,
+    c_tu_mode: dict[str, str],
+    c_tu_mode_by_basename: dict[str, str],
+    root: Path,
+    source_roots: tuple[Path, ...],
+) -> str:
+    """Resolve a Clang function record's compilation mode: `'gnu'`, `'iso'`, `'mixed'`, `'cpp'`, or `'unknown'` (N55)."""
+    if sym.startswith("_Z"):
+        return "cpp"
+    if tu_prefix:
+        tu_low = tu_prefix.lower()
+        if tu_low.endswith((".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx")) or tu_prefix.endswith(".C"):
+            return "cpp"
+    if main_loc is not None:
+        def_file = main_loc[0]
+        if def_file in c_tu_mode:
+            return c_tu_mode[def_file]
+        def_low = def_file.lower()
+        if def_low.endswith((".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx")) or def_file.endswith(".C"):
+            return "cpp"
+    if tu_prefix:
+        tu_rel = normalize_rel_path(tu_prefix, root, source_roots)
+        if tu_rel in c_tu_mode:
+            return c_tu_mode[tu_rel]
+        norm_suffix = "/" + tu_rel.lstrip("./")
+        matched = {m for rel, m in c_tu_mode.items() if ("/" + rel).endswith(norm_suffix)}
+        if len(matched) == 1:
+            return next(iter(matched))
+        if matched:
+            return "mixed"
+        base = Path(tu_prefix).name
+        if base in c_tu_mode_by_basename:
+            return c_tu_mode_by_basename[base]
+    if main_loc is not None and main_loc[0].lower().endswith(".h") and c_tu_mode:
+        all_modes = set(c_tu_mode.values())
+        if len(all_modes) == 1:
+            return next(iter(all_modes))
+        return "mixed"
+    return "unknown"
+
+
+def _check_gnu_kind4_block(
+    brs: list[tuple[int, int, int, int, bool, bool]],
+    b_start: int,
+    k: int,
+    t: int,
+) -> bool:
+    """Validate that `brs[b_start : b_start + 2*k]` matches glibc GNU-C `sizeof` + real `if` branches."""
+    first = brs[b_start : b_start + k]
+    if k == 1:
+        return first[0][2] == 0
+    if t > 0:
+        return all(b[2] == 0 for b in first)
+    return all(b[2] == 0 and b[3] == 0 for b in first[1:]) and (first[0][2] == 0 or first[0][3] == 0)
+
+
+def _score_zreg_block_order(
+    zregs: list[tuple[int, int]],
+    specs: list[tuple[int, int]],
+) -> tuple[bool, int]:
+    """Validate and score a sequence of `(k, t)` glibc GNU-C assert region blocks against `zregs` (N53, N56).
+
+    Each GNU C assert block has length `7 + 4*k + 2*t`; index 1 within every block is the unevaluated
+    `sizeof` true arm (`count == 0`), and every executed block ends with `[0, 0, 0, 0, 0, N]` (`N > 0`).
+    """
+    ri = 0
+    score = 0
+    total = len(zregs)
+    for k, t in specs:
+        blen = 7 + 4 * k + 2 * t
+        if ri + blen > total:
+            return False, -1
+        if zregs[ri + 1][1] != 0:
+            return False, -1
+        entry_cnt = zregs[ri][1]
+        if entry_cnt > 0:
+            tail = [c for _idx, c in zregs[ri + blen - 6 : ri + blen]]
+            if tail[:5] == [0, 0, 0, 0, 0] and tail[5] > 0:
+                score += 2
+            elif tail[5] > 0:
+                score += 1
+        ri += blen
+    return (ri == total), score
+
+
+def _find_best_zreg_order(
+    zregs: list[tuple[int, int]],
+    specs: list[tuple[int, int]],
+) -> list[tuple[int, int]] | None:
+    """Find the AST ordering of `specs` (each `(k, t)`) that matches `zregs` block boundaries."""
+    if not specs:
+        return []
+    if len(specs) == 1:
+        ok, _sc = _score_zreg_block_order(zregs, specs)
+        return specs if ok else None
+    if len(set(specs)) == 1:
+        ok, _sc = _score_zreg_block_order(zregs, specs)
+        return specs if ok else None
+    # Small bounded permutation search (wrappers contain 2..4 asserts).
+    if len(specs) > 6:
+        ok, _sc = _score_zreg_block_order(zregs, specs)
+        return specs if ok else None
+
+    best_order: list[tuple[int, int]] | None = None
+    best_score = -1
+
+    def _bt(rem: list[tuple[int, int]], cur: list[tuple[int, int]], ri: int, sc: int) -> None:
+        nonlocal best_order, best_score
+        if not rem:
+            if ri == len(zregs) and sc > best_score:
+                best_score = sc
+                best_order = list(cur)
+            return
+        seen: set[tuple[int, int]] = set()
+        for idx, sp in enumerate(rem):
+            if sp in seen:
+                continue
+            seen.add(sp)
+            k, t = sp
+            blen = 7 + 4 * k + 2 * t
+            if ri + blen > len(zregs) or zregs[ri + 1][1] != 0:
+                continue
+            add_sc = 0
+            if zregs[ri][1] > 0:
+                tail = [c for _i, c in zregs[ri + blen - 6 : ri + blen]]
+                if tail[:5] == [0, 0, 0, 0, 0] and tail[5] > 0:
+                    add_sc = 2
+                elif tail[5] > 0:
+                    add_sc = 1
+            cur.append(sp)
+            _bt(rem[:idx] + rem[idx + 1 :], cur, ri + blen, sc + add_sc)
+            cur.pop()
+
+    _bt(specs, [], 0, 0)
+    return best_order
+
+
+def _pair_gnu_c_assert_site(
+    site_brs: list[tuple[int, int, int, int, bool, bool]],
+    site_recs: list[tuple[int, list[bool], dict[str, Any] | None]],
+    site_zregs: list[tuple[int, int]],
+    hint_args: list[str],
+    *,
+    allow_mixed_only_unambiguous: bool = False,
+) -> tuple[set[int], set[int], set[int]] | None:
+    """Structurally pair glibc GNU-C `sizeof` assert copies at a zero-width site (N53, N55, N56).
+
+    Returns `(skip_regions, skip_branches, skip_mcdc)` on an exact structural cover of the site,
+    or `None` if the site does not cleanly pair.
+    """
+    b_total = len(site_brs)
+    r_total = len(site_zregs)
+    if b_total < 2 or b_total % 2 != 0 or r_total < 11:
+        return None
+    if allow_mixed_only_unambiguous and len(site_recs) < 2:
+        return None
+
+    brs_4 = [b for b in site_brs if b[1] == 4]
+    brs_6 = [b for b in site_brs if b[1] == 6]
+    if len(brs_4) % 2 != 0 or len(brs_6) % 2 != 0:
+        return None
+
+    skip_reg: set[int] = set()
+    skip_br: set[int] = set()
+    skip_mc: set[int] = set()
+
+    # 1. Pair all MC/DC (`kind == 6`) asserts from consecutive `site_recs` pairs.
+    mcdc_specs: list[tuple[int, int]] = []
+    if site_recs:
+        if len(site_recs) % 2 != 0:
+            return None
+        b6_off = 0
+        for mi in range(0, len(site_recs), 2):
+            r0_idx, r0_conds, r0_show = site_recs[mi]
+            _r1_idx, r1_conds, _r1_show = site_recs[mi + 1]
+            k = len(r0_conds)
+            if (
+                k < 2
+                or len(r1_conds) != k
+                or b6_off + 2 * k > len(brs_6)
+                or any(r0_conds)
+                or (r0_show is not None and bool(r0_show["vectors"]))
+                or not all(b[2] == 0 and b[3] == 0 for b in brs_6[b6_off + 1 : b6_off + k])
+            ):
+                return None
+            skip_mc.add(r0_idx)
+            for b in brs_6[b6_off : b6_off + k]:
+                skip_br.add(b[0])
+            mcdc_specs.append((k, 0))
+            b6_off += 2 * k
+        if b6_off != len(brs_6):
+            return None
+    elif brs_6:
+        return None
+
+    # Special case: ternary inside a single MC/DC assert (e.g. `assert((p ? a : b) && c)`):
+    # `brs_4` holds the ternary's `2 * k4` branches and `brs_6` holds the MC/DC's `2 * k6` branches,
+    # sharing ONE assert region block of size `7 + 4*(k4 + k6) + 2*k4`.
+    if len(mcdc_specs) == 1 and brs_4:
+        k6 = mcdc_specs[0][0]
+        k4 = len(brs_4) // 2
+        if r_total == 7 + 4 * (k4 + k6) + 2 * k4 and _check_gnu_kind4_block(brs_4, 0, k4, k4):
+            ok, _sc = _score_zreg_block_order(site_zregs, [(k4 + k6, k4)])
+            if ok:
+                for b in brs_4[:k4]:
+                    skip_br.add(b[0])
+                n_drop = 2 * (k4 + k6) + k4
+                for reg_idx, _cnt in site_zregs[1 : 1 + n_drop]:
+                    skip_reg.add(reg_idx)
+                return skip_reg, skip_br, skip_mc
+
+    # 2. Pair all `kind == 4` asserts (single-condition asserts under MC/DC, ternary asserts,
+    #    or all asserts under `--no-mcdc`) using the remaining region budget `r_rem_4`.
+    r_mcdc = sum(7 + 4 * k for k, _t in mcdc_specs)
+    r_rem_4 = r_total - r_mcdc
+    if not brs_4:
+        if r_rem_4 != 0:
+            return None
+        ordered = _find_best_zreg_order(site_zregs, mcdc_specs)
+        if ordered is None:
+            return None
+        ri = 0
+        for k, t in ordered:
+            for reg_idx, _cnt in site_zregs[ri + 1 : ri + 1 + 2 * k + t]:
+                skip_reg.add(reg_idx)
+            ri += 7 + 4 * k + 2 * t
+        return skip_reg, skip_br, skip_mc
+
+    b4_total = len(brs_4)
+    k4_total = b4_total // 2
+    delta_4 = r_rem_4 - 2 * b4_total
+    if delta_4 < 7:
+        return None
+
+    kind4_specs: list[tuple[int, int]] | None = None
+    if delta_4 == 7:
+        # Exactly one non-ternary assert of size `k4_total`.
+        if _check_gnu_kind4_block(brs_4, 0, k4_total, 0):
+            kind4_specs = [(k4_total, 0)]
+    elif delta_4 % 7 == 0:
+        m4 = delta_4 // 7
+        if m4 <= k4_total:
+            if m4 == k4_total:
+                cand_part = [1] * m4
+                if all(_check_gnu_kind4_block(brs_4, 2 * idx, 1, 0) for idx in range(m4)):
+                    kind4_specs = [(1, 0)] * m4
+            elif m4 <= 6 and k4_total <= 16:
+                hint_ks: list[int] | None = None
+                if len(hint_args) == m4:
+                    hk = [1 + _count_logical_branch_ops(a) for a in hint_args]
+                    if sum(hk) == k4_total:
+                        hint_ks = hk
+
+                best_part: list[int] | None = None
+                best_part_score: tuple[int, int] = (-1, -1)
+
+                def _search_parts(rem_m: int, rem_k: int, b_off: int, acc: list[int]) -> None:
+                    nonlocal best_part, best_part_score
+                    if rem_m == 1:
+                        k_last = rem_k
+                        if k_last >= 1 and _check_gnu_kind4_block(brs_4, b_off, k_last, 0):
+                            cand = [*acc, k_last]
+                            specs_cand = [(k, 0) for k in cand]
+                            if not mcdc_specs:
+                                ok, zsc = _score_zreg_block_order(site_zregs, specs_cand)
+                                if not ok:
+                                    return
+                            else:
+                                zsc = 0
+                            hint_match = 1 if (hint_ks is not None and cand == hint_ks) else 0
+                            sc_pair = (hint_match, zsc)
+                            if sc_pair > best_part_score:
+                                best_part_score = sc_pair
+                                best_part = cand
+                        return
+                    max_k = rem_k - (rem_m - 1)
+                    for k_try in range(1, max_k + 1):
+                        if _check_gnu_kind4_block(brs_4, b_off, k_try, 0):
+                            acc.append(k_try)
+                            _search_parts(rem_m - 1, rem_k - k_try, b_off + 2 * k_try, acc)
+                            acc.pop()
+
+                _search_parts(m4, k4_total, 0, [])
+                if best_part is not None:
+                    kind4_specs = [(k, 0) for k in best_part]
+    if kind4_specs is None and (delta_4 - 7) % 2 == 0:
+        # Single assert containing `t` ternary operator(s): `R - 2*B = 7 + 2*t`.
+        t_est = (delta_4 - 7) // 2
+        if 1 <= t_est < k4_total and _check_gnu_kind4_block(brs_4, 0, k4_total, t_est):
+            kind4_specs = [(k4_total, t_est)]
+
+    if kind4_specs is None:
+        return None
+
+    all_specs = [*kind4_specs, *mcdc_specs]
+    ordered_specs = _find_best_zreg_order(site_zregs, all_specs)
+    if ordered_specs is None:
+        return None
+
+    b4_off = 0
+    for k, _t in kind4_specs:
+        for b in brs_4[b4_off : b4_off + k]:
+            skip_br.add(b[0])
+        b4_off += 2 * k
+    ri = 0
+    for k, t in ordered_specs:
+        for reg_idx, _cnt in site_zregs[ri + 1 : ri + 1 + 2 * k + t]:
+            skip_reg.add(reg_idx)
+        ri += 7 + 4 * k + 2 * t
+    return skip_reg, skip_br, skip_mc
+
+
 def _find_glibc_c_assert_sizeof_skips(
     *,
     manifest: Manifest,
     sym: str,
+    tu_mode: str,
     mcdc_enabled: bool,
     fn_idx: int,
     fn_entry: dict[str, Any],
@@ -1526,20 +2030,20 @@ def _find_glibc_c_assert_sizeof_skips(
     mcdc_resolved_fid: dict[tuple[int, int], int],
     mcdc_show_entries: dict[tuple[int, int], dict[str, Any] | None],
     src_cache: dict[str, list[str]],
-    assert_macros_box: list[dict[str, str | None] | None],
+    assert_macros_box: list[dict[str, list[str]] | None],
+    warned_assert_sites: set[tuple[str, int, int]],
 ) -> tuple[set[int], set[int], set[int]]:
-    """Identify glibc GNU-C unevaluated `sizeof ((expr) ? 1 : 0)` duplicate regions, branches, and MC/DC decisions at `assert(...)` sites (N53, N54).
+    """Identify glibc GNU-C unevaluated `sizeof ((expr) ? 1 : 0)` duplicate regions, branches, and MC/DC decisions (N53, N55, N56).
 
-    In GNU C mode (`__GNUC__` without `__STRICT_ANSI__`), glibc's `<assert.h>` evaluates `expr`
-    inside an unevaluated `sizeof ((expr) ? 1 : 0)` before `if (expr) ; else __assert_fail(...)`.
-    Clang 20 instruments both copies at the identical zero-width macro-call span `(ls, cs, ls, cs)`.
-    ISO C (`-std=c99`/`c11`/`c17`) and C++ (`static_cast<bool>`) emit only one copy and are untouched.
+    Runs ONLY on functions compiled as GNU C (`tu_mode == 'gnu'`, or conservatively on `'mixed'`
+    for unambiguous paired MC/DC sites). ISO C (`-std=c99`..`-std=c23`, `CMAKE_C_EXTENSIONS OFF`),
+    C++, and `-DNDEBUG` translation units are never filtered.
     """
     root = manifest.root
     skip_regions: set[int] = set()
     skip_branches: set[int] = set()
     skip_mcdc: set[int] = set()
-    if sym.startswith("_Z"):
+    if sym.startswith("_Z") or tu_mode not in ("gnu", "mixed"):
         return skip_regions, skip_branches, skip_mcdc
 
     fn_branches = fn_entry.get("branches")
@@ -1570,7 +2074,6 @@ def _find_glibc_c_assert_sizeof_skips(
     if not zw_branches:
         return skip_regions, skip_branches, skip_mcdc
 
-    # Group zero-width code regions by `(frel, ls, cs)` in exact export order for N53/N54.
     zw_regions: dict[tuple[str, int, int], list[tuple[int, int]]] = {}
     fn_regions = fn_entry.get("regions")
     if isinstance(fn_regions, list) and fn_regions:
@@ -1610,82 +2113,37 @@ def _find_glibc_c_assert_sizeof_skips(
                 show_entry = mcdc_show_entries.get((fn_idx, rec_idx))
                 zw_mcdc.setdefault((frel, ls, cs), []).append((rec_idx, conds, show_entry))
 
-    def _drop_sizeof_regions(site_key: tuple[str, int, int], k_conds: int, expr_arg: str | None) -> None:
-        # In glibc GNU C `((void) sizeof ((expr) ? 1 : 0), ...)`, the `sizeof` copy emits
-        # `2*k + n_ternary` zero-width code regions immediately after the site's first code region.
-        site_zregs = zw_regions.get(site_key, [])
-        n_tern = expr_arg.count("?") if expr_arg is not None else 0
-        n_drop = 2 * k_conds + n_tern
-        if len(site_zregs) >= 1 + n_drop:
-            for reg_idx, _cnt in site_zregs[1 : 1 + n_drop]:
-                skip_regions.add(reg_idx)
-
     for site, site_brs in zw_branches.items():
         if len(site_brs) < 2:
             continue
         frel, ls, cs = site
-        is_assert, assert_arg = _is_c_assert_site(
-            manifest, frel, ls, cs, src_cache, assert_macros_box, included_files, source_roots
-        )
-        if not is_assert:
-            continue
-
         site_recs = zw_mcdc.get(site, [])
         site_zregs = zw_regions.get(site, [])
-        if len(site_recs) == 2:
-            r0_idx, r0_conds, r0_show = site_recs[0]
-            _r1_idx, r1_conds, _r1_show = site_recs[1]
-            k = len(r0_conds)
-            if (
-                k >= 2
-                and len(r1_conds) == k
-                and len(site_brs) == 2 * k
-                and all(b[1] == 6 for b in site_brs)
-                and not any(r0_conds)
-                and (r0_show is None or not r0_show["vectors"])
-                and all(b[2] == 0 and b[3] == 0 for b in site_brs[1:k])
-            ):
-                skip_mcdc.add(r0_idx)
-                for b in site_brs[:k]:
-                    skip_branches.add(b[0])
-                _drop_sizeof_regions(site, k, assert_arg)
-        elif len(site_recs) == 0 and len(site_brs) % 2 == 0 and all(b[1] == 4 for b in site_brs):
-            k = len(site_brs) // 2
-            # In GNU C `sizeof ((expr) ? 1 : 0)`, the region immediately after entry (`site_zregs[1]`)
-            # is the unevaluated true arm `1` (count == 0); ISO C multi-condition asserts execute it (N54).
-            if len(site_zregs) >= 2 and site_zregs[1][1] != 0:
-                continue
-            if k == 1:
-                b0 = site_brs[0]
-                # `sizeof ((expr) ? 1 : 0)` never takes the true arm (`b0.tc == 0`).
-                if b0[2] != 0:
-                    continue
-                if not mcdc_enabled and assert_arg is not None and _count_logical_branch_ops(assert_arg) > 0:
-                    # ISO C `--no-mcdc` on a 2-condition `assert(a || b)` (direct or wrapper macro) also emits
-                    # 2 kind-4 branches; do not drop (N54).
-                    continue
-                skip_branches.add(b0[0])
-                _drop_sizeof_regions(site, 1, assert_arg)
-            else:
-                # Multi-condition or ternary `assert(...)` under `--no-mcdc` (or ternary under MC/DC): `2 * k` kind-4 branches.
-                first_half = site_brs[:k]
-                second_half = site_brs[k:]
-                n_tern = assert_arg.count("?") if assert_arg is not None else 0
-                if n_tern > 0:
-                    if not all(b[2] == 0 for b in first_half):
-                        continue
-                else:
-                    if not all(b[2] == 0 and b[3] == 0 for b in first_half[1:]):
-                        continue
-                    if first_half[0][2] != 0 and first_half[0][3] != 0:
-                        continue
-                second_executed = any((b[2] + b[3]) > 0 for b in second_half)
-                if second_executed or (
-                    assert_arg is not None and (1 + _count_logical_branch_ops(assert_arg)) == k
-                ):
-                    for b in first_half:
-                        skip_branches.add(b[0])
-                    _drop_sizeof_regions(site, k, assert_arg)
+        is_known_assert, is_ident_site, hint_args = _inspect_assert_site(
+            manifest, frel, ls, cs, src_cache, assert_macros_box, included_files, source_roots
+        )
+        if not is_known_assert and not is_ident_site:
+            continue
+
+        paired = _pair_gnu_c_assert_site(
+            site_brs,
+            site_recs,
+            site_zregs,
+            hint_args,
+            allow_mixed_only_unambiguous=(tu_mode == "mixed"),
+        )
+        if paired is not None:
+            s_reg, s_br, s_mc = paired
+            skip_regions.update(s_reg)
+            skip_branches.update(s_br)
+            skip_mcdc.update(s_mc)
+        elif is_known_assert and tu_mode == "gnu" and site not in warned_assert_sites:
+            warned_assert_sites.add(site)
+            print(
+                f"[COV] WARNING: Could not structurally pair GNU C glibc assert copy at "
+                f"{frel}:{ls}:{cs}; compile C coverage builds with -std=c99 (CMAKE_C_EXTENSIONS OFF) or -DNDEBUG.",
+                file=sys.stderr,
+            )
 
     return skip_regions, skip_branches, skip_mcdc
 
@@ -1770,7 +2228,8 @@ def load_coverage_dir(
     d0 = exported["data"][0]
 
     src_cache: dict[str, list[str]] = {}
-    assert_macros_box: list[dict[str, str | None] | None] = [None]
+    assert_macros_box: list[dict[str, list[str]] | None] = [None]
+    warned_assert_sites: set[tuple[str, int, int]] = set()
     files_summary: list[dict[str, Any]] = []
     mcdc_decisions: list[dict[str, Any]] = []
 
@@ -1795,8 +2254,8 @@ def load_coverage_dir(
     per_inst_mcdc_vecs: dict[tuple[str, FnId, int, int, int, int, int], set[tuple[tuple[str, ...], str]]] = {}
     has_func_mcdc = False
 
-    # Per-instantiation branch entry: [tc, fc, t_folded, f_folded] (N30, N47).
-    per_inst_branches: dict[tuple[str, FnId, int, int, int, int, int], list[Any]] = {}
+    # Per-instantiation branch entry keyed by (file, fn_id, ls, cs, le, ce, kind, occ): [tc, fc, t_folded, f_folded] (N30, N47, N57).
+    per_inst_branches: dict[tuple[str, FnId, int, int, int, int, int, int], list[Any]] = {}
     has_func_branches = False
 
     per_inst_regions: dict[tuple[str, FnId, int, int, int, int, int], int] = {}
@@ -1816,7 +2275,30 @@ def load_coverage_dir(
     mcdc_resolved_fid: dict[tuple[int, int], int] = {}
     mcdc_show_entries: dict[tuple[int, int], dict[str, Any] | None] = {}
 
+    c_tu_mode: dict[str, str] = {}
+    c_tu_mode_by_basename: dict[str, str] = {}
     if not is_gcov_export:
+        meta = load_coverage_metadata(cov_dir)
+        raw_modes = meta.get("c_tu_mode")
+        raw_base_modes = meta.get("c_tu_mode_by_basename")
+        if isinstance(raw_modes, dict):
+            c_tu_mode = {str(k): str(v) for k, v in raw_modes.items()}
+            if isinstance(raw_base_modes, dict):
+                c_tu_mode_by_basename = {str(k): str(v) for k, v in raw_base_modes.items()}
+            else:
+                by_b: dict[str, set[str]] = {}
+                for rel_k, mode_v in c_tu_mode.items():
+                    by_b.setdefault(Path(rel_k).name, set()).add(mode_v)
+                c_tu_mode_by_basename = {
+                    b: (next(iter(ms)) if len(ms) == 1 else "mixed") for b, ms in by_b.items()
+                }
+        else:
+            ccdb_fallback = cov_dir.parent / "compile_commands.json"
+            if ccdb_fallback.is_file():
+                c_tu_mode, c_tu_mode_by_basename = _extract_c_tu_gnu_mode(
+                    ccdb_fallback, root=manifest.root, source_roots=source_roots
+                )
+
         active_files = [
             normalize_rel_path(fentry["filename"], manifest.root, source_roots)
             for fentry in d0["files"]
@@ -2084,14 +2566,24 @@ def load_coverage_dir(
                     def_k = (def_file, def_ls, def_cs)
                     per_def_fn_counts[def_k] = per_def_fn_counts.get(def_k, 0) + inst_exec
 
-        for fn_idx, fn_entry, _tu_prefix, sym, _disp, _main_loc in kept_items:
+        for fn_idx, fn_entry, tu_prefix, sym, _disp, main_loc in kept_items:
             fnames = fn_entry.get("filenames") or []
             main_fid = _clang_fn_main_fid(fn_entry) if not is_gcov_export else None
 
             if not is_gcov_export:
+                fn_tu_mode = _resolve_clang_fn_c_tu_mode(
+                    tu_prefix=tu_prefix,
+                    sym=sym,
+                    main_loc=main_loc,
+                    c_tu_mode=c_tu_mode,
+                    c_tu_mode_by_basename=c_tu_mode_by_basename,
+                    root=manifest.root,
+                    source_roots=source_roots,
+                )
                 skip_region_indices, skip_branch_indices, skip_mcdc_indices = _find_glibc_c_assert_sizeof_skips(
                     manifest=manifest,
                     sym=sym,
+                    tu_mode=fn_tu_mode,
                     mcdc_enabled=mcdc_enabled,
                     fn_idx=fn_idx,
                     fn_entry=fn_entry,
@@ -2103,6 +2595,7 @@ def load_coverage_dir(
                     mcdc_show_entries=mcdc_show_entries,
                     src_cache=src_cache,
                     assert_macros_box=assert_macros_box,
+                    warned_assert_sites=warned_assert_sites,
                 )
             else:
                 skip_region_indices = set()
@@ -2146,7 +2639,7 @@ def load_coverage_dir(
 
             fn_branches = fn_entry.get("branches")
             if isinstance(fn_branches, list) and fn_branches:
-                span_occ: dict[tuple[str, int, int, int, int], int] = {}
+                span_occ: dict[tuple[str, int, int, int, int, int], int] = {}
                 for br_idx, br in enumerate(fn_branches):
                     if br_idx in skip_branch_indices:
                         continue
@@ -2163,7 +2656,9 @@ def load_coverage_dir(
                     if frel not in included_files:
                         continue
                     has_func_branches = True
-                    span_k = (frel, bls, bcs, ble, bce)
+                    # Count occurrences per (span, kind) so C++ `static_cast<bool>` kind-4 branches on an
+                    # assert do not misalign against C kind-6 MC/DC condition branches when merging (N57).
+                    span_k = (frel, bls, bcs, ble, bce, kind)
                     occ = span_occ.get(span_k, 0)
                     span_occ[span_k] = occ + 1
                     tc, fc = int(br[4]), int(br[5])
@@ -2173,7 +2668,7 @@ def load_coverage_dir(
                     else:
                         t_folded, f_folded = False, False
 
-                    bkey = (frel, fn_id, bls, bcs, ble, bce, occ)
+                    bkey = (frel, fn_id, bls, bcs, ble, bce, kind, occ)
                     if bkey not in per_inst_branches:
                         per_inst_branches[bkey] = [tc, fc, t_folded, f_folded]
                     else:
@@ -3590,6 +4085,7 @@ def _run_single_config_build(
         compiler_ver=compiler_ver,
         mcdc=mcdc,
         no_html=no_html,
+        build_dir=build_dir,
     )
     if manifest.project.has_cpp and cov_cfg.check_uninstantiated_templates and cxx_bin:
         _collect_template_inventory(manifest, build_dir=build_dir, cov_dir=cov_dir, cxx_bin=cxx_bin)
