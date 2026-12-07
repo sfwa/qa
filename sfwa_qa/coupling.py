@@ -15,7 +15,9 @@ from typing import Any
 from .coverage import (
     HEADER_SOURCE_EXTS,
     commits_match,
+    extract_source_snippet,
     get_git_commit,
+    is_git_dirty,
     load_coverage_metadata,
     normalize_rel_path,
     resolve_llvm_tool,
@@ -200,29 +202,29 @@ def _parse_ir_file(
     list[dict[str, Any]],
     list[tuple[str, str, str, str | None, int, int]],
     list[tuple[str, str, str | None, int, int]],
-    list[tuple[str, str, str, str]],
+    list[tuple[str, str, str, str, str]],
 ]:
     """Parse one .ll file with debug metadata.
 
     Returns:
       - defined_funcs: sym -> (defining_file, is_weak)
-      - mutable_globals: list of {symbol, file, linkage, is_external_decl}
+      - mutable_globals: list of {key, symbol, file, linkage, is_external_decl}
       - direct_calls: list of (caller_file, caller_sym, callee_sym, site_file, site_line, site_col)
       - indirect_calls: list of (caller_file, caller_sym, site_file, site_line, site_col)
-      - global_accesses: list of (fn_file, fn_sym, global_sym, access_kind)
+      - global_accesses: list of (fn_file, fn_sym, global_key, raw_global_sym, access_kind)
     """
     defined_funcs: dict[str, tuple[str, bool]] = {}
     mutable_globals: list[dict[str, Any]] = []
     direct_calls: list[tuple[str, str, str, str | None, int, int]] = []
     indirect_calls: list[tuple[str, str, str | None, int, int]] = []
-    global_accesses: list[tuple[str, str, str, str]] = []
+    global_accesses: list[tuple[str, str, str, str, str]] = []
 
     text = ll_path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
     scope_to_rel, loc_to_site = _parse_debug_metadata(lines, root)
 
-    # Pass 1: collect mutable global variables
-    mutable_sym_set: set[str] = set()
+    # Pass 1: collect mutable global variables; qualify internal-linkage globals by TU (N19).
+    mutable_sym_to_key: dict[str, str] = {}
     for line in lines:
         gm = GLOBAL_DEF_RE.match(line)
         if not gm:
@@ -237,10 +239,12 @@ def _parse_ir_file(
         if " global " not in f" {head_tokens} ":
             continue
         is_ext_decl = head_tokens.strip().startswith("external ")
-        is_internal = "internal " in head_tokens or "private " in head_tokens
-        mutable_sym_set.add(sym)
+        is_internal = "internal " in f" {head_tokens} " or "private " in f" {head_tokens} "
+        gkey = f"{rel_tu}::{sym}" if is_internal else sym
+        mutable_sym_to_key[sym] = gkey
         mutable_globals.append(
             {
+                "key": gkey,
                 "symbol": sym,
                 "file": rel_tu,
                 "linkage": "external_decl" if is_ext_decl else ("internal" if is_internal else "external_def"),
@@ -282,22 +286,28 @@ def _parse_ir_file(
         elif INDIRECT_CALL_RE.search(stripped):
             indirect_calls.append((cur_fn_file, cur_fn, s_file or cur_fn_file, s_line, s_col))
 
-        if mutable_sym_set and ("@" in stripped):
+        if mutable_sym_to_key and ("@" in stripped):
             is_store = stripped.startswith("store ")
             is_load = "= load " in stripped
             if is_store or is_load:
                 for rm in GLOBAL_REF_RE.finditer(stripped):
                     gsym = rm.group(1) or rm.group(2)
-                    if gsym in mutable_sym_set:
-                        global_accesses.append((cur_fn_file, cur_fn, gsym, "write" if is_store else "read"))
+                    if gsym in mutable_sym_to_key:
+                        global_accesses.append(
+                            (cur_fn_file, cur_fn, mutable_sym_to_key[gsym], gsym, "write" if is_store else "read")
+                        )
 
     return defined_funcs, mutable_globals, direct_calls, indirect_calls, global_accesses
 
 
 def _load_coverage_region_index(
     coverage_dir: Path, root: Path
-) -> tuple[dict[str, list[tuple[int, int, int, int, int]]], str | None]:
-    """Load llvm-cov code regions per file (summed across template instantiations) for call-site lookup (R2)."""
+) -> tuple[
+    dict[str, list[tuple[int, int, int, int, int]]],
+    dict[str, list[dict[str, Any]]],
+    str | None,
+]:
+    """Load llvm-cov code regions and macro expansion regions per file for call-site lookup (R2, N15)."""
     cov_json = coverage_dir / "coverage.json"
     if not cov_json.is_file():
         raise RuntimeError(f"Expected coverage.json not found in --coverage-dir: {cov_json}")
@@ -309,15 +319,16 @@ def _load_coverage_region_index(
         source_roots.append(Path(meta["source_dir"]))
 
     data = json.loads(cov_json.read_text(encoding="utf-8"))
+    d0 = data.get("data", [{}])[0]
     # Group code regions (kind == 0) by (rel_file, ls, cs, le, ce) summing counts across instantiations.
     span_counts: dict[str, dict[tuple[int, int, int, int], int]] = {}
-    for fn in data.get("data", [{}])[0].get("functions", []):
+    for fn in d0.get("functions", []):
         fnames = fn.get("filenames") or []
         for reg in fn.get("regions") or []:
             if not isinstance(reg, list) or len(reg) < 8:
                 continue
             kind = int(reg[7])
-            if kind != 0:  # CodeRegion only (skip expansion/skipped/gap/branch regions)
+            if kind != 0:  # CodeRegion only
                 continue
             fid = int(reg[5])
             if not (0 <= fid < len(fnames)):
@@ -331,22 +342,107 @@ def _load_coverage_region_index(
     region_index: dict[str, list[tuple[int, int, int, int, int]]] = {}
     for rel, fmap in span_counts.items():
         region_index[rel] = [(ls, cs, le, ce, cnt) for (ls, cs, le, ce), cnt in fmap.items()]
-    return region_index, cov_commit
+
+    # Load macro expansion regions from `files[].expansions` so calls inside conditional macros
+    # are resolved inside the expanded macro body instead of inheriting the outer region count (N15).
+    expansion_index: dict[str, list[dict[str, Any]]] = {}
+    for fe in d0.get("files", []):
+        fe_rel = normalize_rel_path(fe.get("filename", ""), root.resolve(), tuple(source_roots))
+        for exp in fe.get("expansions") or []:
+            if not isinstance(exp, dict):
+                continue
+            sr = exp.get("source_region")
+            fnames = exp.get("filenames") or []
+            if not isinstance(sr, list) or len(sr) < 8 or not fnames:
+                continue
+            s_fid = int(sr[5])
+            exp_fid = int(sr[6])
+            src_rel = (
+                normalize_rel_path(fnames[s_fid], root.resolve(), tuple(source_roots))
+                if 0 <= s_fid < len(fnames)
+                else fe_rel
+            )
+            target_code: list[tuple[str, int, int, int, int, int]] = []
+            for treg in exp.get("target_regions") or []:
+                if not isinstance(treg, list) or len(treg) < 8:
+                    continue
+                if int(treg[7]) != 0:
+                    continue
+                tfid = int(treg[5])
+                if tfid == s_fid or not (0 <= tfid < len(fnames)):
+                    continue
+                t_rel = normalize_rel_path(fnames[tfid], root.resolve(), tuple(source_roots))
+                target_code.append((t_rel, int(treg[0]), int(treg[1]), int(treg[2]), int(treg[3]), int(treg[4])))
+            expansion_index.setdefault(src_rel, []).append(
+                {
+                    "span": (int(sr[0]), int(sr[1]), int(sr[2]), int(sr[3])),
+                    "exp_file": normalize_rel_path(fnames[exp_fid], root.resolve(), tuple(source_roots))
+                    if 0 <= exp_fid < len(fnames)
+                    else None,
+                    "target_code": target_code,
+                }
+            )
+
+    return region_index, expansion_index, cov_commit
+
+
+def _callee_short_name(demangled: str | None) -> str | None:
+    if not demangled:
+        return None
+    head = demangled.split("(", 1)[0].strip()
+    if "::" in head:
+        head = head.rsplit("::", 1)[-1].strip()
+    return head or None
 
 
 def _lookup_call_site_count(
     region_index: dict[str, list[tuple[int, int, int, int, int]]],
+    expansion_index: dict[str, list[dict[str, Any]]],
     site_file: str | None,
     line: int,
     col: int,
+    *,
+    callee_name: str | None = None,
+    root: Path | None = None,
+    src_cache: dict[str, list[str]] | None = None,
 ) -> int | None:
-    """Return execution count of the innermost llvm-cov code region containing (site_file, line, col) (R2)."""
+    """Return execution count of the call site, resolving macro expansions before enclosing regions (R2, N15)."""
     if not site_file or line <= 0:
         return None
+    pos = (line, col if col > 0 else 1)
+
+    # First check if the call site sits inside a macro expansion (N15).
+    matching_exps: list[tuple[tuple[int, int], dict[str, Any]]] = []
+    for exp in expansion_index.get(site_file) or []:
+        ls, cs, le, ce = exp["span"]
+        if (ls, cs) <= pos <= (le, ce):
+            matching_exps.append(((le - ls, ce - cs), exp))
+    if matching_exps:
+        matching_exps.sort(key=lambda item: item[0])
+        exp = matching_exps[0][1]
+        tregs = exp["target_code"]
+        if not tregs:
+            return None
+        short_callee = _callee_short_name(callee_name)
+        if short_callee and root is not None:
+            cache = src_cache if src_cache is not None else {}
+            call_re = re.compile(rf"\b{re.escape(short_callee)}\s*\(")
+            matched_tregs: list[tuple[tuple[int, int], int]] = []
+            for t_rel, tls, tcs, tle, tce, tcnt in tregs:
+                snippet = extract_source_snippet(root, t_rel, tls, tcs, tle, tce, cache)
+                if call_re.search(snippet):
+                    matched_tregs.append(((tle - tls, tce - tcs), tcnt))
+            if matched_tregs:
+                matched_tregs.sort(key=lambda item: item[0])
+                # Innermost region containing `callee(...)` gives its exact execution count!
+                return matched_tregs[0][1]
+        # If every expanded code region executed (> 0), the call ran; otherwise fail closed (None = UNKNOWN).
+        min_cnt = min(r[5] for r in tregs)
+        return min_cnt if min_cnt > 0 else None
+
     regions = region_index.get(site_file)
     if not regions:
         return None
-    pos = (line, col if col > 0 else 1)
     containing: list[tuple[tuple[int, int], int]] = []
     for ls, cs, le, ce, cnt in regions:
         if (ls, cs) <= pos <= (le, ce):
@@ -506,7 +602,7 @@ def run_coupling_analysis(
     all_mutable_globals: list[dict[str, Any]] = []
     all_direct_calls: list[tuple[str, str, str, str | None, int, int]] = []
     all_indirect_calls: list[tuple[str, str, str | None, int, int]] = []
-    all_global_accesses: list[tuple[str, str, str, str]] = []
+    all_global_accesses: list[tuple[str, str, str, str, str]] = []
     analyzed_modules: set[str] = set()
 
     for idx, rel, p, entry in target_tu_entries:
@@ -530,9 +626,9 @@ def run_coupling_analysis(
         for c_file, c_sym, s_file, s_line, s_col in icalls:
             if c_file in owned_all_files:
                 all_indirect_calls.append((c_file, c_sym, s_file, s_line, s_col))
-        for fn_file, fn_sym, gsym, kind in gacc:
+        for fn_file, fn_sym, gkey, gsym, kind in gacc:
             if fn_file in owned_all_files:
-                all_global_accesses.append((fn_file, fn_sym, gsym, kind))
+                all_global_accesses.append((fn_file, fn_sym, gkey, gsym, kind))
 
     # Group cross-module direct call sites by edge (caller_mod, caller_sym, callee_mod, callee_sym)
     edge_sites: dict[tuple[str, str, str, str], set[tuple[str | None, int, int]]] = {}
@@ -551,7 +647,7 @@ def run_coupling_analysis(
         syms_to_demangle.add(fn_sym)
     for g in all_mutable_globals:
         syms_to_demangle.add(g["symbol"])
-    for _, fn_sym, gsym, _ in all_global_accesses:
+    for _, fn_sym, _, gsym, _ in all_global_accesses:
         syms_to_demangle.add(fn_sym)
         syms_to_demangle.add(gsym)
 
@@ -562,8 +658,9 @@ def run_coupling_analysis(
     violations: list[str] = []
     head_commit = get_git_commit(manifest.root)
     region_index: dict[str, list[tuple[int, int, int, int, int]]] | None = None
+    expansion_index: dict[str, list[dict[str, Any]]] = {}
     if coverage_dir is not None:
-        region_index, cov_commit = _load_coverage_region_index(coverage_dir, manifest.root)
+        region_index, expansion_index, cov_commit = _load_coverage_region_index(coverage_dir, manifest.root)
         if head_commit is not None and cov_commit is not None and not commits_match(head_commit, cov_commit):
             violations.append(
                 f"Coverage directory '{coverage_dir}' commit '{cov_commit}' does not match HEAD '{head_commit}'"
@@ -574,6 +671,7 @@ def run_coupling_analysis(
             "coupling.require_all_controls_covered = true requires call-site dynamic verification"
         )
 
+    src_cache: dict[str, list[str]] = {}
     control_edges: list[dict[str, Any]] = []
     covered_edges = 0
     for (c_mod, c_sym, t_mod, t_sym), sites in sorted(edge_sites.items()):
@@ -585,7 +683,16 @@ def run_coupling_analysis(
                 scnt = None
                 unknown_site_count += 1
             else:
-                scnt = _lookup_call_site_count(region_index, s_file, s_line, s_col)
+                scnt = _lookup_call_site_count(
+                    region_index,
+                    expansion_index,
+                    s_file,
+                    s_line,
+                    s_col,
+                    callee_name=dem[t_sym],
+                    root=manifest.root,
+                    src_cache=src_cache,
+                )
                 if scnt is None:
                     unknown_site_count += 1
                 elif scnt > 0:
@@ -648,7 +755,15 @@ def run_coupling_analysis(
             dyn = "UNKNOWN"
             cnt = None
         else:
-            cnt = _lookup_call_site_count(region_index, s_file, s_line, s_col)
+            cnt = _lookup_call_site_count(
+                region_index,
+                expansion_index,
+                s_file,
+                s_line,
+                s_col,
+                root=manifest.root,
+                src_cache=src_cache,
+            )
             if cnt is None:
                 dyn = "UNKNOWN"
                 if cfg.require_all_controls_covered:
@@ -679,10 +794,13 @@ def run_coupling_analysis(
     mutable_rows: list[dict[str, Any]] = []
     seen_mg: set[tuple[str, str]] = set()
     global_def_module: dict[str, str] = {}
+    raw_sym_by_key: dict[str, str] = {}
     for g in sorted(all_mutable_globals, key=lambda x: (x["file"], x["symbol"])):
+        gkey = g.get("key", g["symbol"])
+        raw_sym_by_key[gkey] = g["symbol"]
         if not g["is_external_decl"]:
-            global_def_module.setdefault(g["symbol"], g["file"])
-        k = (g["file"], g["symbol"])
+            global_def_module.setdefault(gkey, g["file"])
+        k = (g["file"], gkey)
         if k in seen_mg:
             continue
         seen_mg.add(k)
@@ -691,20 +809,22 @@ def run_coupling_analysis(
         if cfg.forbid_mutable_globals:
             violations.append(f"Mutable global variable forbidden: {g['file']} `{dem[g['symbol']]}` ({g['linkage']})")
 
-    # Build global read/write data-coupling matrix from all_global_accesses (T2).
-    readers_by_sym: dict[str, set[tuple[str, str]]] = {}
-    writers_by_sym: dict[str, set[tuple[str, str]]] = {}
-    for fn_file, fn_sym, gsym, kind in all_global_accesses:
+    # Build global read/write data-coupling matrix keyed by linkage-qualified global key (T2, N19).
+    readers_by_key: dict[str, set[tuple[str, str]]] = {}
+    writers_by_key: dict[str, set[tuple[str, str]]] = {}
+    for fn_file, fn_sym, gkey, gsym, kind in all_global_accesses:
+        raw_sym_by_key.setdefault(gkey, gsym)
         if kind == "write":
-            writers_by_sym.setdefault(gsym, set()).add((fn_file, fn_sym))
+            writers_by_key.setdefault(gkey, set()).add((fn_file, fn_sym))
         else:
-            readers_by_sym.setdefault(gsym, set()).add((fn_file, fn_sym))
+            readers_by_key.setdefault(gkey, set()).add((fn_file, fn_sym))
 
     data_couplings: list[dict[str, Any]] = []
     total_dc_pairs = 0
-    for gsym in sorted(set(readers_by_sym) | set(writers_by_sym)):
-        writers = sorted(writers_by_sym.get(gsym, set()))
-        readers = sorted(readers_by_sym.get(gsym, set()))
+    for gkey in sorted(set(readers_by_key) | set(writers_by_key)):
+        raw_sym = raw_sym_by_key.get(gkey, gkey)
+        writers = sorted(writers_by_key.get(gkey, set()))
+        readers = sorted(readers_by_key.get(gkey, set()))
         cross_pairs = [
             {
                 "writer_module": wm,
@@ -721,9 +841,10 @@ def run_coupling_analysis(
         total_dc_pairs += len(cross_pairs)
         data_couplings.append(
             {
-                "symbol": gsym,
-                "demangled": dem.get(gsym, gsym),
-                "defining_module": global_def_module.get(gsym),
+                "key": gkey,
+                "symbol": raw_sym,
+                "demangled": dem.get(raw_sym, raw_sym),
+                "defining_module": global_def_module.get(gkey),
                 "writers": [{"module": m, "symbol": s, "demangled": dem.get(s, s)} for m, s in writers],
                 "readers": [{"module": m, "symbol": s, "demangled": dem.get(s, s)} for m, s in readers],
                 "cross_module_pairs": cross_pairs,
@@ -732,8 +853,10 @@ def run_coupling_analysis(
 
     report: dict[str, Any] = {
         "schema_version": 2,
+        "status": "PASS" if not violations else "FAIL",
         "project": manifest.project.name,
         "git_commit": head_commit,
+        "git_dirty": is_git_dirty(manifest.root),
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "modules": sorted(analyzed_modules),
         "summary": {

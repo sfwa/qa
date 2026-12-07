@@ -14,7 +14,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .coverage import _discover_ctest_binaries, commits_match, get_git_commit, probe_tool_version
+from .coverage import (
+    _discover_ctest_binaries,
+    _resolve_ctest_executable,
+    commits_match,
+    get_git_commit,
+    probe_tool_version,
+)
 from .manifest import Manifest
 
 
@@ -27,13 +33,47 @@ def sha256_file(path: Path) -> str:
 
 
 def is_git_dirty(root: Path) -> bool | None:
+    """Return True if tracked files have uncommitted changes (ignores untracked build dirs, N17)."""
     try:
-        res = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True)
+        res = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+        )
     except OSError:
         return None
     if res.returncode != 0:
         return None
     return bool(res.stdout.strip())
+
+
+def _discover_ctest_test_to_binary(ctest_bin: str, build_dir: Path, ctest_regex: str | None) -> dict[str, str]:
+    """Map CTest test name -> resolved test binary stem using `ctest --show-only=json-v1` (N8)."""
+    cmd = [ctest_bin, "--test-dir", str(build_dir), "--show-only=json-v1"]
+    if ctest_regex:
+        cmd.extend(["-R", ctest_regex])
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0 or not res.stdout.strip():
+        return {}
+    try:
+        data = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return {}
+    mapping: dict[str, str] = {}
+    for test in data.get("tests") or []:
+        tname = str(test.get("name") or "").strip()
+        command = test.get("command") or []
+        if not tname or not command:
+            continue
+        work_dir = build_dir
+        for prop in test.get("properties") or []:
+            if prop.get("name") == "WORKING_DIRECTORY" and isinstance(prop.get("value"), str):
+                work_dir = Path(prop["value"])
+                break
+        exe = _resolve_ctest_executable(command, work_dir, build_dir)
+        if exe is not None:
+            mapping[tname] = exe.stem
+    return mapping
 
 
 def parse_junit_xml(xml_path: Path) -> list[dict[str, Any]]:
@@ -164,7 +204,8 @@ def run_test_report(
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     host_plat = f"{platform.system()} {platform.release()} ({platform.machine()})"
 
-    binaries_info: list[dict[str, str]] = []
+    binaries_info: list[dict[str, Any]] = []
+    test_to_bin: dict[str, str] = {}
     used_cmake_args = [*manifest.build_cmake_args, *(extra_cmake_args or [])]
     provenance_errors: list[str] = []
     provenance_mode = "executed"
@@ -209,6 +250,9 @@ def run_test_report(
                 eff_build_type = str(prov.get("build_type") or build_type)
                 used_cmake_args = list(prov.get("cmake_args") or [])
                 binaries_info = list(prov.get("test_binaries") or [])
+                raw_t2b = prov.get("test_to_binary")
+                if isinstance(raw_t2b, dict):
+                    test_to_bin = {str(k): str(v) for k, v in raw_t2b.items()}
 
                 if current_commit is not None and not commits_match(current_commit, tested_commit):
                     if reuse_justification:
@@ -276,6 +320,7 @@ def run_test_report(
         res = subprocess.run(ctest_cmd)
         test_rc = res.returncode
 
+        test_to_bin = _discover_ctest_test_to_binary(ctest_bin, bdir, ctest_regex)
         for b in _discover_ctest_binaries(ctest_bin, bdir, ctest_regex):
             binaries_info.append({"name": b.name, "sha256": sha256_file(b)})
         compiler_ver = probe_tool_version(cxx_bin or cc_bin) or "unknown"
@@ -293,6 +338,7 @@ def run_test_report(
                 "build_type": eff_build_type,
                 "cmake_args": used_cmake_args,
                 "test_binaries": binaries_info,
+                "test_to_binary": test_to_bin,
                 "junit_file": junit_path.name,
                 "junit_sha256": junit_sha256,
             }
@@ -301,6 +347,33 @@ def run_test_report(
             )
 
     cases = parse_junit_xml(junit_path) if junit_path.is_file() else []
+    if test_to_bin:
+        for c in cases:
+            b_stem = test_to_bin.get(c["name"])
+            if not b_stem and c["classname"] and c["classname"] != c["name"]:
+                b_stem = test_to_bin.get(f"{c['classname']}.{c['name']}")
+            if b_stem:
+                c["binary"] = b_stem
+
+    # Compute per-binary pass/fail/skip counts so trace.py only credits binaries that actually executed & passed (N8).
+    bin_stats: dict[str, dict[str, int]] = {}
+    for c in cases:
+        b_stem = c.get("binary")
+        if b_stem:
+            st = bin_stats.setdefault(str(b_stem), {"passed": 0, "failed": 0, "errors": 0, "skipped": 0})
+            if c["status"] == "passed":
+                st["passed"] += 1
+            elif c["status"] == "failed":
+                st["failed"] += 1
+            elif c["status"] == "error":
+                st["errors"] += 1
+            elif c["status"] == "skipped":
+                st["skipped"] += 1
+    for b in binaries_info:
+        stem = Path(b["name"]).stem
+        if stem in bin_stats:
+            b.update(bin_stats[stem])
+
     passed = sum(1 for c in cases if c["status"] == "passed")
     failed = sum(1 for c in cases if c["status"] == "failed")
     errors = sum(1 for c in cases if c["status"] == "error")

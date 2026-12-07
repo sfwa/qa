@@ -16,6 +16,7 @@ from .coverage import (
     _header_has_executable_code,
     commits_match,
     get_git_commit,
+    is_git_dirty,
 )
 from .manifest import Manifest, ManifestError, resolve_project_files
 
@@ -211,44 +212,111 @@ def _scan_file_anchors(path: Path, root_res: Path, *, scan_kind: str) -> list[Tr
     return links
 
 
-def _build_passed_svr_index(svr: dict[str, Any]) -> tuple[set[str], set[str]]:
-    """Return (exact_passed_ids, passed_binary_stems) from an SVR JSON payload."""
-    passed_ids: set[str] = set()
+@dataclass(frozen=True)
+class SvrPassIndex:
+    """Exact index of executed test results from svr.json (N8).
+
+    Never splits `Suite.Case` across suites and never credits a binary stem unless
+    cases belonging to that binary actually executed and passed with zero skips/failures.
+    """
+
+    exact_suite_case: frozenset[tuple[str, str]]
+    exact_full_names: frozenset[str]
+    passed_case_names: frozenset[str]
+    non_passed_names: frozenset[str]
+    passed_binary_stems: frozenset[str]
+
+
+def _build_passed_svr_index(svr: dict[str, Any]) -> SvrPassIndex:
+    """Build exact pass/non-pass indices by (suite, case), full name, and binary from svr.json (N8)."""
+    exact_suite_case: set[tuple[str, str]] = set()
+    exact_full_names: set[str] = set()
+    passed_case_names: set[str] = set()
+    non_passed_names: set[str] = set()
+
+    # Track per-binary execution stats when test cases carry `binary` attribution.
+    bin_passed: dict[str, int] = {}
+    bin_non_passed: dict[str, int] = {}
+
     for tc in svr.get("test_cases") or []:
-        if not isinstance(tc, dict) or tc.get("status") != "passed":
+        if not isinstance(tc, dict):
             continue
+        status = str(tc.get("status") or "").strip().lower()
         name = str(tc.get("name") or "").strip()
         cls = str(tc.get("classname") or "").strip()
-        if name:
-            passed_ids.add(name)
-        if cls and name:
-            passed_ids.add(f"{cls}.{name}")
-        if cls:
-            passed_ids.add(cls)
-    bin_stems: set[str] = set()
+        bin_stem = str(tc.get("binary") or "").strip()
+        if bin_stem:
+            bin_stem = Path(bin_stem).stem
+
+        if status == "passed":
+            if name:
+                passed_case_names.add(name)
+            if cls and name and cls != name:
+                exact_suite_case.add((cls, name))
+                exact_full_names.add(f"{cls}.{name}")
+            elif name:
+                exact_full_names.add(name)
+                if "." in name:
+                    s_part, c_part = name.split(".", 1)
+                    exact_suite_case.add((s_part, c_part))
+            if bin_stem:
+                bin_passed[bin_stem] = bin_passed.get(bin_stem, 0) + 1
+        else:
+            if cls and name and cls != name:
+                non_passed_names.add(f"{cls}.{name}")
+            if name:
+                non_passed_names.add(name)
+            if bin_stem:
+                bin_non_passed[bin_stem] = bin_non_passed.get(bin_stem, 0) + 1
+
+    # A binary stem is verified ONLY if cases attributed to THAT binary executed and passed
+    # (with 0 failed/error/skipped cases for that binary) OR a CTest case with that exact stem passed.
+    passed_binary_stems: set[str] = set()
+    for stem, p_cnt in bin_passed.items():
+        if p_cnt > 0 and bin_non_passed.get(stem, 0) == 0:
+            passed_binary_stems.add(stem)
+
     for b in svr.get("test_binaries") or []:
-        if isinstance(b, dict) and isinstance(b.get("name"), str):
-            bin_stems.add(Path(b["name"]).stem)
-    return passed_ids, bin_stems
+        if not isinstance(b, dict) or not isinstance(b.get("name"), str):
+            continue
+        stem = Path(b["name"]).stem
+        if "passed" in b:
+            b_pass = int(b.get("passed") or 0)
+            b_bad = int(b.get("failed") or 0) + int(b.get("errors") or 0) + int(b.get("skipped") or 0)
+            if b_pass > 0 and b_bad == 0:
+                passed_binary_stems.add(stem)
+        elif stem in exact_full_names and stem not in non_passed_names:
+            passed_binary_stems.add(stem)
+
+    return SvrPassIndex(
+        exact_suite_case=frozenset(exact_suite_case),
+        exact_full_names=frozenset(exact_full_names),
+        passed_case_names=frozenset(passed_case_names),
+        non_passed_names=frozenset(non_passed_names),
+        passed_binary_stems=frozenset(passed_binary_stems),
+    )
 
 
-def _link_matches_passed_svr(lk: TraceLink, passed_ids: set[str], bin_stems: set[str]) -> bool:
-    """Check whether a `@verifies` TraceLink maps to a passing test execution in svr.json (T1)."""
+def _link_matches_passed_svr(lk: TraceLink, svr_index: SvrPassIndex) -> bool:
+    """Check whether a `@verifies` TraceLink maps to an exact passing execution in svr.json (T1, N8)."""
     if lk.test_case:
         tc = lk.test_case.strip()
-        if tc in passed_ids:
-            return True
+        if not tc or tc in svr_index.non_passed_names:
+            return False
         if "." in tc:
             suite, case = tc.split(".", 1)
-            if case in passed_ids and (suite in passed_ids or f"{suite}.{case}" in passed_ids):
-                return True
-        # Match standalone CTest binary registered with test_case == file stem (e.g. main() in test_math.c).
-        if tc == Path(lk.file).stem and (tc in passed_ids or (tc in bin_stems and bool(passed_ids))):
+            return (suite, case) in svr_index.exact_suite_case or tc in svr_index.exact_full_names
+        if tc in svr_index.exact_full_names or tc in svr_index.passed_case_names:
+            return True
+        if tc == Path(lk.file).stem and tc in svr_index.passed_binary_stems:
             return True
         return False
-    # File-level link without explicit test_case: match file stem to a passed CTest case or binary.
+
+    # File-level link without explicit test_case: require that binary/test itself to have executed and passed.
     stem = Path(lk.file).stem
-    return stem in passed_ids or (stem in bin_stems and bool(passed_ids))
+    if stem in svr_index.non_passed_names:
+        return False
+    return stem in svr_index.exact_full_names or stem in svr_index.passed_binary_stems
 
 
 def render_rtm_markdown(rtm: dict[str, Any]) -> str:
@@ -349,10 +417,9 @@ def run_trace_check(
     req_by_id = {r.id: r for r in reqs}
     violations: list[str] = []
 
-    # Optional SVR linkage (T1): verify requirement -> test case -> passing execution result.
+    # Optional SVR linkage (T1, N8): verify requirement -> test case -> passing execution result.
     svr_data: dict[str, Any] | None = None
-    passed_ids: set[str] = set()
-    passed_bin_stems: set[str] = set()
+    svr_index: SvrPassIndex | None = None
     if svr_dir is not None:
         svr_path = (svr_dir / "svr.json") if svr_dir.is_dir() else svr_dir
         if not svr_path.is_file():
@@ -371,7 +438,7 @@ def run_trace_check(
                 violations.append(
                     f"SVR overall_status is '{svr_data.get('summary', {}).get('overall_status')}' (expected PASS)"
                 )
-            passed_ids, passed_bin_stems = _build_passed_svr_index(svr_data)
+            svr_index = _build_passed_svr_index(svr_data)
 
     # Check parent references, cycles, and DO-178C A-4.6 (every LLR must trace to an HLR).
     for r in reqs:
@@ -527,8 +594,8 @@ def run_trace_check(
                         msg = f"Requirement {r.id} missing '{req_tt}' test verification tag"
                         violations.append(msg)
                         r_violations.append(msg)
-                if svr_data is not None:
-                    matched_pass = any(_link_matches_passed_svr(lk, passed_ids, passed_bin_stems) for lk in r_tests)
+                if svr_index is not None:
+                    matched_pass = any(_link_matches_passed_svr(lk, svr_index) for lk in r_tests)
                     svr_passed = matched_pass
                     if matched_pass:
                         total_svr_verified += 1
@@ -587,7 +654,9 @@ def run_trace_check(
     rtm: dict[str, Any] = {
         "schema_version": 2,
         "project": manifest.project.name,
+        "status": "PASS" if not violations else "FAIL",
         "git_commit": head_commit,
+        "git_dirty": is_git_dirty(manifest.root),
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": {
             "total_requirements": len(reqs),

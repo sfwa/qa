@@ -7,10 +7,20 @@ FROM ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d150
 
 ARG TARGETARCH
 ARG DEBIAN_FRONTEND=noninteractive
+# Pin Ubuntu 24.04 (noble / noble-updates / noble-security) to an immutable
+# snapshot.ubuntu.com timestamp so exact apt version pins stay installable
+# across future Ubuntu security updates on both amd64 and arm64 (N12).
+ARG UBUNTU_SNAPSHOT=20261207T000000Z
 
-# Pinned Ubuntu 24.04 (noble / noble-updates) package versions verified across amd64 and arm64.
-# Refresh via `apt-cache madison` when upgrading base image or security patches.
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
+    && printf '%s\n' \
+        'Types: deb' \
+        "URIs: https://snapshot.ubuntu.com/ubuntu/${UBUNTU_SNAPSHOT}/" \
+        'Suites: noble noble-updates noble-security' \
+        'Components: main universe restricted multiverse' \
+        'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
+        > /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update && apt-get install -y --no-install-recommends --allow-downgrades \
         ca-certificates=20261130ubuntu0.24.04.1 \
         clang-20=1:20.1.2-0ubuntu1~24.04.3 \
         clang-tidy-20=1:20.1.2-0ubuntu1~24.04.3 \
@@ -21,10 +31,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         gcc-14=14.2.0-4ubuntu2~24.04.1 \
         git=1:2.43.0-1ubuntu7.5 \
         libclang-rt-20-dev=1:20.1.2-0ubuntu1~24.04.3 \
+        libclang1-20=1:20.1.2-0ubuntu1~24.04.3 \
         llvm-20=1:20.1.2-0ubuntu1~24.04.3 \
         make=4.3-4.1build2 \
         ninja-build=1.11.1-2 \
         python3=3.12.3-0ubuntu2.1 \
+        python3-clang-20=1:20.1.2-0ubuntu1~24.04.3 \
         qemu-system-arm=1:8.2.2+ds-0ubuntu1.20 \
         xz-utils=5.6.1+really5.4.5-1ubuntu0.4 \
     && rm -rf /var/lib/apt/lists/* \
@@ -75,10 +87,12 @@ RUN printf '#!/bin/sh\nexec python3 -m sfwa_qa "$@"\n' > /usr/local/bin/sfwa-qa 
     && git config --system --add safe.directory '*' \
     && arm-none-eabi-gcc --version \
     && gcc --version \
+    && gcov --version \
     && clang --version \
     && clang-tidy --version \
     && cppcheck --version \
     && qemu-system-arm --version \
+    && python3 -c "from sfwa_qa.clang_ast import load_libclang; load_libclang().Index.create()" \
     && sfwa-qa --version
 
 ARG BUILD_CONTEXT_SHA256=unknown

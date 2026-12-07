@@ -28,7 +28,9 @@
 ## Memory & Resource Guarantees
 
 - Heap allocation policy (e.g. zero dynamic allocation, verified via `zero-heap`).
-- Static memory layout, worst-case per-function stack usage (`-fstack-usage`),
+- Static memory layout, worst-case per-function and call-path stack usage
+  (`-fstack-usage -fcallgraph-info=su`), declared bounds for any indirect or
+  external calls (`[resources.indirect_call_targets]`, `[resources.external_stack_bounds]`),
   and pointer to the captured `resources.json` / `resources.md` report.
 
 ## Input Validation & Defensive Preconditions
@@ -41,6 +43,13 @@
 
 - Reference `docs/misra_deviations.toml` (approved deviations) and
   `docs/misra_baseline.json` (if in ratchet mode).
+- Coding-standard scope: open-source `cppcheck` (MISRA C:2012 subset) and
+  `clang-tidy-safety` (C++ safety profile) cap DO-178C `A-5.4` at `PARTIAL`;
+  full `A-5.4` pre-qualification requires a dedicated MISRA checker emitting
+  SARIF 2.1.0 / JSON (`external-c2012` / `external-cpp2023`) or manual rule audit.
+- Structural coverage policy: C++ template MC/DC is evaluated **per instantiation**
+  (every template instantiation must independently satisfy MC/DC in both the gate
+  and the report; uninstantiated template members are rejected).
 - Reference Open Problem Reports (`OPR.json` / GitHub Issues) and any known
   numerical or protocol limitations.
 

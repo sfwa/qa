@@ -190,25 +190,50 @@ def _generate_compile_commands(
     return ccdb
 
 
-def _extract_c_flags(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
-    """Extract -I/-isystem and -D flags from a compile_commands entry for cppcheck."""
+_CPPCHECK_CROSS_TU_RULES: frozenset[str] = frozenset(
+    {
+        "misra-c2012-5.1",
+        "misra-c2012-5.2",
+        "misra-c2012-5.3",
+        "misra-c2012-5.4",
+        "misra-c2012-5.5",
+        "misra-c2012-5.6",
+        "misra-c2012-5.7",
+        "misra-c2012-5.8",
+        "misra-c2012-5.9",
+        "misra-c2012-8.3",
+        "misra-c2012-8.5",
+        "misra-c2012-8.6",
+        "misra-c2012-8.7",
+    }
+)
+
+
+def _extract_tu_flags(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
+    """Extract -I/-isystem (resolved against entry directory) and -D flags from a compile_commands entry."""
     if "arguments" in entry and isinstance(entry["arguments"], list):
         tokens = [str(x) for x in entry["arguments"]]
     else:
         tokens = shlex.split(str(entry.get("command", "")))
+    work_dir = Path(str(entry.get("directory") or "."))
+
+    def _abs_inc(raw: str) -> str:
+        p = Path(raw)
+        return str(p if p.is_absolute() else (work_dir / p).resolve())
+
     includes: list[str] = []
     defines: list[str] = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         if tok in ("-I", "-isystem") and i + 1 < len(tokens):
-            includes.append(f"-I{tokens[i + 1]}")
+            includes.append(f"-I{_abs_inc(tokens[i + 1])}")
             i += 2
             continue
         if tok.startswith("-I") and len(tok) > 2:
-            includes.append(tok)
+            includes.append(f"-I{_abs_inc(tok[2:])}")
         elif tok.startswith("-isystem") and len(tok) > 8:
-            includes.append(f"-I{tok[8:]}")
+            includes.append(f"-I{_abs_inc(tok[8:])}")
         elif tok == "-D" and i + 1 < len(tokens):
             defines.append(f"-D{tokens[i + 1]}")
             i += 2
@@ -217,6 +242,111 @@ def _extract_c_flags(entry: dict[str, Any]) -> tuple[list[str], list[str]]:
             defines.append(tok)
         i += 1
     return includes, defines
+
+
+def _common_defines(entries: list[dict[str, Any]]) -> list[str]:
+    """Return ONLY -D flags that appear identically in EVERY compile_commands entry (N5)."""
+    if not entries:
+        return []
+    per_entry_sets: list[set[str]] = []
+    ordered_first: list[str] = []
+    for idx, entry in enumerate(entries):
+        _, defs = _extract_tu_flags(entry)
+        per_entry_sets.append(set(defs))
+        if idx == 0:
+            ordered_first = list(dict.fromkeys(defs))
+    common = set.intersection(*per_entry_sets) if per_entry_sets else set()
+    return [d for d in ordered_first if d in common]
+
+
+def _collect_included_owned_headers(
+    entries: list[dict[str, Any]],
+    *,
+    root: Path,
+    allowed_files: set[str],
+) -> set[str]:
+    """Query the compiler with `-M` on each TU to list every owned header actually included (N6)."""
+    included: set[str] = set()
+    for entry in entries:
+        if "arguments" in entry and isinstance(entry["arguments"], list):
+            tokens = [str(x) for x in entry["arguments"]]
+        else:
+            tokens = shlex.split(str(entry.get("command", "")))
+        if not tokens:
+            continue
+        cwd = str(entry.get("directory") or root)
+        cmd: list[str] = [tokens[0]]
+        i = 1
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok in ("-o", "-MF", "-MT", "-MQ", "-MJ"):
+                i += 2
+                continue
+            if tok in ("-c", "-MD", "-MMD", "-MP", "-M", "-MM", "-MG"):
+                i += 1
+                continue
+            cmd.append(tok)
+            i += 1
+        cmd.extend(["-M", "-MG"])
+        try:
+            res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+        except OSError:
+            continue
+        if res.returncode != 0 or not res.stdout:
+            continue
+        joined = res.stdout.replace("\\\n", " ")
+        body = joined.split(":", 1)[1] if ":" in joined else joined
+        for dep in shlex.split(body):
+            p = Path(dep)
+            if not p.is_absolute():
+                p = (Path(cwd) / p).resolve()
+            rel = _normalize_rel(str(p), root)
+            if rel is not None and rel in allowed_files:
+                included.add(rel)
+    return included
+
+
+def _parse_cppcheck_output(
+    stderr_text: str,
+    *,
+    root: Path,
+    allowed_files: set[str],
+    only_rules: frozenset[str] | None = None,
+) -> list[Finding]:
+    findings: list[Finding] = []
+    for raw_line in stderr_text.splitlines():
+        parts = raw_line.split("|", 5)
+        if len(parts) != 6:
+            continue
+        f_raw, ln_s, col_s, sev, rule_id, msg = parts
+        f_rel = _normalize_rel(f_raw, root)
+        if f_rel is None or f_rel not in allowed_files:
+            continue
+        if only_rules is not None:
+            if rule_id not in only_rules:
+                continue
+        elif not rule_id.startswith("misra-") and sev not in ("error", "warning"):
+            continue
+        try:
+            ln = int(ln_s)
+            col = int(col_s)
+        except ValueError:
+            ln, col = 0, 0
+        clean_msg = msg.strip()
+        if "use --rule-texts=" in clean_msg and rule_id in MISRA_C_RULE_SUMMARIES:
+            clean_msg = MISRA_C_RULE_SUMMARIES[rule_id]
+        findings.append(
+            Finding(
+                tool="cppcheck",
+                file=f_rel,
+                line=ln,
+                column=col,
+                severity=sev,
+                rule=rule_id,
+                message=clean_msg,
+            )
+        )
+    return findings
 
 
 def run_cppcheck_misra(
@@ -229,8 +359,11 @@ def run_cppcheck_misra(
     rule_texts: Path | None = None,
     analyzed_files_out: set[str] | None = None,
 ) -> list[Finding]:
-    """Run whole-program cppcheck MISRA C:2012 analysis across all allowed C TUs (R5, M6)."""
-    if manifest.misra.c_standard == "none":
+    """Run two-pass cppcheck MISRA C:2012 analysis: Pass 1 `--project` keeps per-TU flags (N5),
+    Pass 2 file-list with common-only defines checks cross-TU rules 5.x/8.3/8.5/8.6/8.7 (R5, N5),
+    plus synthetic probes for any unincluded owned `.h` headers (N6).
+    """
+    if manifest.misra.c_standard != "c2012":
         return []
 
     c_entries: list[tuple[str, Path, dict[str, Any]]] = []
@@ -248,17 +381,21 @@ def run_cppcheck_misra(
     if analyzed_files_out is not None:
         analyzed_files_out.update(seen_c)
 
-    if not c_entries:
+    # Detect owned `.h` headers not included by any C TU and generate probe `.c` TUs for them (N6).
+    c_raw_entries = [e for _, _, e in c_entries]
+    included_headers = _collect_included_owned_headers(c_raw_entries, root=manifest.root, allowed_files=allowed_files)
+    if analyzed_files_out is not None:
+        analyzed_files_out.update(included_headers)
+
+    owned_c_headers = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() == ".h")
+    unincluded_c_headers = [rel for rel in owned_c_headers if rel not in included_headers]
+
+    if not c_entries and not unincluded_c_headers:
         return []
 
     cppcheck_bin = _resolve_tool(cppcheck)
     if cppcheck_bin is None:
         raise RuntimeError(f"cppcheck executable not found: {cppcheck!r}")
-
-    cc_build_dir = work_dir / "cppcheck-cache"
-    if cc_build_dir.exists():
-        shutil.rmtree(cc_build_dir)
-    cc_build_dir.mkdir(parents=True, exist_ok=True)
 
     addon_path = CONFIGS_DIR / "cppcheck-misra.json"
     if rule_texts is not None:
@@ -269,28 +406,55 @@ def run_cppcheck_misra(
         )
         addon_path = custom_addon
 
-    # Merge unique include paths and non-conflicting defines across all C TUs so a single
-    # whole-program cppcheck invocation checks cross-TU rules (5.x, 8.3, 8.5, 8.6, 8.7).
+    # Collect unique include paths across C TUs and ONLY common defines (never leaking per-TU -D flags, N5).
     merged_includes: list[str] = []
     seen_inc: set[str] = set()
-    merged_defines: list[str] = []
-    seen_def_names: dict[str, str] = {}
     for _, _, entry in c_entries:
-        incs, defs = _extract_c_flags(entry)
+        incs, _ = _extract_tu_flags(entry)
         for inc in incs:
             if inc not in seen_inc:
                 seen_inc.add(inc)
                 merged_includes.append(inc)
-        for d in defs:
-            dname = d[2:].split("=", 1)[0]
-            if dname not in seen_def_names:
-                seen_def_names[dname] = d
-                merged_defines.append(d)
+    for extra_inc in (manifest.root / "include", manifest.root):
+        if extra_inc.is_dir():
+            flag = f"-I{extra_inc.resolve()}"
+            if flag not in seen_inc:
+                seen_inc.add(flag)
+                merged_includes.append(flag)
+    common_defs = _common_defines(c_raw_entries)
 
     c_std = manifest.project.c_std or "c99"
     platform = _resolve_cppcheck_platform(manifest)
 
-    cmd = [
+    # Pass 1: filtered compile_commands.json preserving each C TU's exact -D and -I flags (+ unincluded .h probes).
+    project_ccdb_entries: list[dict[str, Any]] = [e for _, _, e in sorted(c_entries, key=lambda item: item[0])]
+    if unincluded_c_headers:
+        probe_dir = work_dir / "hdr_probes_c"
+        if probe_dir.exists():
+            shutil.rmtree(probe_dir)
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        for idx, rel_h in enumerate(unincluded_c_headers):
+            hdr_abs = (manifest.root / rel_h).resolve()
+            probe_src = probe_dir / f"probe_{idx}_{hdr_abs.stem}.c"
+            probe_src.write_text(f'#include "{hdr_abs}"\n', encoding="utf-8")
+            project_ccdb_entries.append(
+                {
+                    "directory": str(probe_dir),
+                    "file": str(probe_src),
+                    "arguments": ["cc", f"-std={c_std}", *merged_includes, *common_defs, "-c", str(probe_src)],
+                }
+            )
+            if analyzed_files_out is not None:
+                analyzed_files_out.add(rel_h)
+
+    p1_ccdb = work_dir / "cppcheck-c-compile-commands.json"
+    p1_ccdb.write_text(json.dumps(project_ccdb_entries, indent=2) + "\n", encoding="utf-8")
+    p1_cache = work_dir / "cppcheck-cache-p1"
+    if p1_cache.exists():
+        shutil.rmtree(p1_cache)
+    p1_cache.mkdir(parents=True, exist_ok=True)
+
+    base_flags = [
         cppcheck_bin,
         f"--addon={addon_path}",
         f"--std={c_std}",
@@ -298,52 +462,49 @@ def run_cppcheck_misra(
         "--enable=all",
         "--suppress=missingIncludeSystem",
         "--suppress=unmatchedSuppression",
-        f"--cppcheck-build-dir={cc_build_dir}",
         "--template={file}|{line}|{column}|{severity}|{id}|{message}",
-        *merged_includes,
-        *merged_defines,
-        *[str(p) for _, p, _ in sorted(c_entries, key=lambda item: item[0])],
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        raise RuntimeError(f"cppcheck whole-program analysis failed (exit {res.returncode}):\n{res.stderr}")
+
+    p1_cmd = [*base_flags, f"--project={p1_ccdb}", f"--cppcheck-build-dir={p1_cache}"]
+    p1_res = subprocess.run(p1_cmd, capture_output=True, text=True)
+    if p1_res.returncode != 0:
+        raise RuntimeError(f"cppcheck per-TU project analysis failed (exit {p1_res.returncode}):\n{p1_res.stderr}")
+
+    all_parsed = _parse_cppcheck_output(p1_res.stderr, root=manifest.root, allowed_files=allowed_files)
+
+    # Pass 2: whole-program file-list pass with ONLY common defines for cross-TU rules (5.x, 8.3, 8.5, 8.6, 8.7).
+    if c_entries:
+        p2_cache = work_dir / "cppcheck-cache-p2"
+        if p2_cache.exists():
+            shutil.rmtree(p2_cache)
+        p2_cache.mkdir(parents=True, exist_ok=True)
+        p2_cmd = [
+            *base_flags,
+            f"--cppcheck-build-dir={p2_cache}",
+            *merged_includes,
+            *common_defs,
+            *[str(p) for _, p, _ in sorted(c_entries, key=lambda item: item[0])],
+        ]
+        p2_res = subprocess.run(p2_cmd, capture_output=True, text=True)
+        if p2_res.returncode != 0:
+            raise RuntimeError(f"cppcheck cross-TU analysis failed (exit {p2_res.returncode}):\n{p2_res.stderr}")
+        all_parsed.extend(
+            _parse_cppcheck_output(
+                p2_res.stderr,
+                root=manifest.root,
+                allowed_files=allowed_files,
+                only_rules=_CPPCHECK_CROSS_TU_RULES,
+            )
+        )
 
     findings: list[Finding] = []
     seen_keys: set[tuple[str, int, int, str, str]] = set()
-    for raw_line in res.stderr.splitlines():
-        parts = raw_line.split("|", 5)
-        if len(parts) != 6:
-            continue
-        f_raw, ln_s, col_s, sev, rule_id, msg = parts
-        f_rel = _normalize_rel(f_raw, manifest.root)
-        if f_rel is None or f_rel not in allowed_files:
-            continue
-        # Keep all MISRA addon findings plus genuine error/warning diagnostics.
-        if not rule_id.startswith("misra-") and sev not in ("error", "warning"):
-            continue
-        try:
-            ln = int(ln_s)
-            col = int(col_s)
-        except ValueError:
-            ln, col = 0, 0
-        clean_msg = msg.strip()
-        if "use --rule-texts=" in clean_msg and rule_id in MISRA_C_RULE_SUMMARIES:
-            clean_msg = MISRA_C_RULE_SUMMARIES[rule_id]
-        key = (f_rel, ln, col, rule_id, clean_msg)
+    for f in all_parsed:
+        key = (f.file, f.line, f.column, f.rule, f.message)
         if key in seen_keys:
             continue
         seen_keys.add(key)
-        findings.append(
-            Finding(
-                tool="cppcheck",
-                file=f_rel,
-                line=ln,
-                column=col,
-                severity=sev,
-                rule=rule_id,
-                message=clean_msg,
-            )
-        )
+        findings.append(f)
     return findings
 
 
@@ -356,16 +517,17 @@ def run_clang_tidy_misra(
     deviations: tuple[Deviation, ...],
     work_dir: Path,
     clang_tidy: str = "clang-tidy-20",
+    cxx: str = "clang++-20",
     analyzed_files_out: set[str] | None = None,
 ) -> list[Finding]:
-    """Run clang-tidy safety checks across owned C++ TUs; fail on ANY non-zero exit (M6)."""
+    """Run clang-tidy safety checks across owned C++ TUs and any unincluded owned headers (M6, N6)."""
     if manifest.misra.cpp_standard != "clang-tidy-safety":
         return []
 
     # Collect C++ TUs owned by the project; if header-only (no owned .cpp files),
     # analyze repo C++ TUs (e.g. unit tests) while filtering diagnostics strictly to `allowed_files`.
-    owned_cpp: list[Path] = []
-    fallback_cpp: list[Path] = []
+    owned_cpp: list[tuple[Path, dict[str, Any]]] = []
+    fallback_cpp: list[tuple[Path, dict[str, Any]]] = []
     seen_tu: set[Path] = set()
     for entry in ccdb_entries:
         raw_file = str(entry.get("file", ""))
@@ -381,22 +543,35 @@ def run_clang_tidy_misra(
         if rel is None:
             continue
         if rel in allowed_files:
-            owned_cpp.append(p)
+            owned_cpp.append((p, entry))
             if analyzed_files_out is not None:
                 analyzed_files_out.add(rel)
         else:
-            fallback_cpp.append(p)
+            fallback_cpp.append((p, entry))
 
-    target_tus = owned_cpp if owned_cpp else fallback_cpp
-    if not target_tus:
-        return []
+    target_pairs = owned_cpp if owned_cpp else fallback_cpp
+    target_tus = [p for p, _ in target_pairs]
+    target_entries = [e for _, e in target_pairs]
 
     if analyzed_files_out is not None and not owned_cpp:
-        # Mark fallback TUs analyzed so caller knows header-only C++ analysis actually ran.
-        for p in fallback_cpp:
+        for p in target_tus:
             rel = _normalize_rel(str(p), manifest.root)
             if rel:
                 analyzed_files_out.add(rel)
+
+    # Identify owned C++ headers not included by any analyzed TU and synthesize self-contained probes (N6).
+    included_headers = _collect_included_owned_headers(target_entries, root=manifest.root, allowed_files=allowed_files)
+    if analyzed_files_out is not None:
+        analyzed_files_out.update(included_headers)
+
+    cpp_hdr_exts = {".hpp", ".hh", ".hxx"}
+    if manifest.misra.c_standard == "none":
+        cpp_hdr_exts.add(".h")
+    owned_cpp_headers = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() in cpp_hdr_exts)
+    unincluded_cpp_headers = [rel for rel in owned_cpp_headers if rel not in included_headers]
+
+    if not target_tus and not unincluded_cpp_headers:
+        return []
 
     tidy_bin = _resolve_tool(clang_tidy, ("clang-tidy-20", "clang-tidy"))
     if tidy_bin is None:
@@ -412,73 +587,305 @@ def run_clang_tidy_misra(
 
     findings: list[Finding] = []
     seen_keys: set[tuple[str, int, int, str, str]] = set()
-    compiler_errors: list[str] = []
 
-    cmd = [
-        tidy_bin,
-        "-p",
-        str(ccdb_path.parent),
-        f"--config-file={cfg_file}",
-        f"--header-filter={header_filter}",
-        *[str(p) for p in sorted(target_tus)],
-    ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    for raw_line in res.stdout.splitlines():
-        m = diag_re.match(raw_line)
-        if not m:
-            continue
-        f_raw, ln_s, col_s, sev, msg, rule_id = m.groups()
-        primary_rule = rule_id.split(",")[0].strip()
-        if sev == "error" or primary_rule == "clang-diagnostic-error":
-            compiler_errors.append(raw_line)
-        f_rel = _normalize_rel(f_raw, manifest.root)
-        if f_rel is None or f_rel not in allowed_files:
-            continue
-        key = (f_rel, int(ln_s), int(col_s), primary_rule, msg.strip())
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        findings.append(
-            Finding(
-                tool="clang-tidy",
-                file=f_rel,
-                line=int(ln_s),
-                column=int(col_s),
-                severity=sev,
-                rule=primary_rule,
-                message=msg.strip(),
+    def _run_tidy_batch(p_dir: Path, files: list[Path]) -> None:
+        if not files:
+            return
+        compiler_errors: list[str] = []
+        cmd = [
+            tidy_bin,
+            "-p",
+            str(p_dir),
+            f"--config-file={cfg_file}",
+            f"--header-filter={header_filter}",
+            *[str(p) for p in sorted(files)],
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        for raw_line in res.stdout.splitlines():
+            m = diag_re.match(raw_line)
+            if not m:
+                continue
+            f_raw, ln_s, col_s, sev, msg, rule_id = m.groups()
+            primary_rule = rule_id.split(",")[0].strip()
+            if sev == "error" or primary_rule == "clang-diagnostic-error":
+                compiler_errors.append(raw_line)
+            f_rel = _normalize_rel(f_raw, manifest.root)
+            if f_rel is None or f_rel not in allowed_files:
+                continue
+            key = (f_rel, int(ln_s), int(col_s), primary_rule, msg.strip())
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            findings.append(
+                Finding(
+                    tool="clang-tidy",
+                    file=f_rel,
+                    line=int(ln_s),
+                    column=int(col_s),
+                    severity=sev,
+                    rule=primary_rule,
+                    message=msg.strip(),
+                )
             )
-        )
 
-    # With warnings_as_errors=False, ANY non-zero exit code indicates a parse/compiler/tool failure (M6).
-    if res.returncode != 0 or compiler_errors:
-        err_preview = "\n".join(compiler_errors[:10]) if compiler_errors else res.stderr.strip() or res.stdout.strip()
-        raise RuntimeError(
-            f"clang-tidy failed to complete cleanly (exit {res.returncode}, "
-            f"{len(compiler_errors)} compiler error(s)):\n{err_preview}"
-        )
+        # With warnings_as_errors=False, ANY non-zero exit code indicates a parse/compiler/tool failure (M6).
+        if res.returncode != 0 or compiler_errors:
+            err_preview = "\n".join(compiler_errors[:10]) if compiler_errors else res.stderr.strip() or res.stdout.strip()
+            raise RuntimeError(
+                f"clang-tidy failed to complete cleanly (exit {res.returncode}, "
+                f"{len(compiler_errors)} compiler error(s)):\n{err_preview}"
+            )
+
+    _run_tidy_batch(ccdb_path.parent, target_tus)
+
+    if unincluded_cpp_headers:
+        cxx_bin = _resolve_tool(cxx, ("clang++-20", "clang++", "g++")) or "clang++"
+        cpp_std = manifest.project.cpp_std or "c++17"
+        probe_incs: list[str] = []
+        seen_inc: set[str] = set()
+        for entry in target_entries or ccdb_entries:
+            incs, _ = _extract_tu_flags(entry)
+            for inc in incs:
+                if inc not in seen_inc:
+                    seen_inc.add(inc)
+                    probe_incs.append(inc)
+        for extra_inc in (manifest.root / "include", manifest.root):
+            if extra_inc.is_dir():
+                flag = f"-I{extra_inc.resolve()}"
+                if flag not in seen_inc:
+                    seen_inc.add(flag)
+                    probe_incs.append(flag)
+        common_defs = _common_defines(target_entries)
+
+        probe_dir = work_dir / "hdr_probes_cpp"
+        if probe_dir.exists():
+            shutil.rmtree(probe_dir)
+        probe_dir.mkdir(parents=True, exist_ok=True)
+        probe_ccdb: list[dict[str, Any]] = []
+        probe_files: list[Path] = []
+        for idx, rel_h in enumerate(unincluded_cpp_headers):
+            hdr_abs = (manifest.root / rel_h).resolve()
+            probe_src = probe_dir / f"probe_{idx}_{hdr_abs.stem}.cpp"
+            probe_src.write_text(f'#include "{hdr_abs}"\n', encoding="utf-8")
+            probe_files.append(probe_src)
+            probe_ccdb.append(
+                {
+                    "directory": str(probe_dir),
+                    "file": str(probe_src),
+                    "arguments": [cxx_bin, f"-std={cpp_std}", *probe_incs, *common_defs, "-c", str(probe_src)],
+                }
+            )
+            if analyzed_files_out is not None:
+                analyzed_files_out.add(rel_h)
+        (probe_dir / "compile_commands.json").write_text(json.dumps(probe_ccdb, indent=2) + "\n", encoding="utf-8")
+        _run_tidy_batch(probe_dir, probe_files)
+
     return findings
 
 
-def _run_external_cpp_checker(
+def _parse_external_checker_payload(
+    payload: Any,
+    *,
+    root: Path,
+    allowed_files: set[str],
+    tool_label: str,
+) -> tuple[str, str, list[Finding]]:
+    """Parse SARIF 2.1.0 or SFWA JSON output from an external MISRA checker (N7).
+
+    Requires explicit tool name and version; returns (tool_name, tool_version, findings).
+    """
+    if not isinstance(payload, dict):
+        raise RuntimeError(f"{tool_label}: report must be a SARIF 2.1.0 or JSON object")
+
+    findings: list[Finding] = []
+    seen_keys: set[tuple[str, int, int, str, str]] = set()
+
+    # Format A: SARIF 2.1.0 (`runs[].tool.driver` + `runs[].results[]`)
+    if isinstance(payload.get("runs"), list):
+        runs = payload["runs"]
+        if not runs:
+            raise RuntimeError(f"{tool_label}: SARIF report contains no runs[] entries")
+        tool_name = ""
+        tool_version = ""
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            driver = (run.get("tool") or {}).get("driver") or {}
+            if isinstance(driver, dict):
+                if not tool_name and isinstance(driver.get("name"), str) and driver["name"].strip():
+                    tool_name = driver["name"].strip()
+                ver_cand = driver.get("version") or driver.get("semanticVersion") or driver.get("fullName")
+                if not tool_version and isinstance(ver_cand, str) and ver_cand.strip():
+                    tool_version = ver_cand.strip()
+            for res in run.get("results") or []:
+                if not isinstance(res, dict):
+                    continue
+                if res.get("kind") in ("pass", "notApplicable", "informational"):
+                    continue
+                rule_id = str(res.get("ruleId") or "").strip()
+                if not rule_id:
+                    continue
+                msg_obj = res.get("message") or {}
+                msg_text = str(msg_obj.get("text") or msg_obj.get("markdown") or rule_id).strip()
+                sev = str(res.get("level") or "warning").strip().lower()
+                locs = res.get("locations") or []
+                f_rel: str | None = None
+                ln = 0
+                col = 0
+                if locs and isinstance(locs[0], dict):
+                    pl = locs[0].get("physicalLocation") or {}
+                    uri = str((pl.get("artifactLocation") or {}).get("uri") or "").strip()
+                    if uri.startswith("file://"):
+                        uri = uri[len("file://") :]
+                    if uri:
+                        f_rel = _normalize_rel(uri, root)
+                    reg = pl.get("region") or {}
+                    ln = int(reg.get("startLine") or 0)
+                    col = int(reg.get("startColumn") or 0)
+                if f_rel is None or f_rel not in allowed_files:
+                    continue
+                key = (f_rel, ln, col, rule_id, msg_text)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                findings.append(
+                    Finding(
+                        tool=tool_label,
+                        file=f_rel,
+                        line=ln,
+                        column=col,
+                        severity=sev,
+                        rule=rule_id,
+                        message=msg_text,
+                    )
+                )
+        if not tool_name or not tool_version:
+            raise RuntimeError(
+                f"{tool_label}: SARIF report must record non-empty tool.driver.name and tool.driver.version"
+            )
+        return tool_name, tool_version, findings
+
+    # Format B: SFWA structured JSON (`tool: {name, version}, findings: [...]`)
+    if isinstance(payload.get("tool"), dict) and isinstance(payload.get("findings"), list):
+        tool_name = str(payload["tool"].get("name") or "").strip()
+        tool_version = str(payload["tool"].get("version") or "").strip()
+        if not tool_name or not tool_version:
+            raise RuntimeError(f"{tool_label}: JSON report must record non-empty tool.name and tool.version")
+        for item in payload["findings"]:
+            if not isinstance(item, dict):
+                continue
+            raw_f = str(item.get("file") or "").strip()
+            rule_id = str(item.get("rule") or "").strip()
+            if not raw_f or not rule_id:
+                continue
+            f_rel = _normalize_rel(raw_f, root)
+            if f_rel is None or f_rel not in allowed_files:
+                continue
+            ln = int(item.get("line") or 0)
+            col = int(item.get("column") or 0)
+            sev = str(item.get("severity") or "warning").strip().lower()
+            msg_text = str(item.get("message") or rule_id).strip()
+            key = (f_rel, ln, col, rule_id, msg_text)
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            findings.append(
+                Finding(
+                    tool=tool_label,
+                    file=f_rel,
+                    line=ln,
+                    column=col,
+                    severity=sev,
+                    rule=rule_id,
+                    message=msg_text,
+                )
+            )
+        return tool_name, tool_version, findings
+
+    raise RuntimeError(
+        f"{tool_label}: unrecognized report format (expected SARIF 2.1.0 with 'runs' or JSON with 'tool' + 'findings')"
+    )
+
+
+def _run_external_checker(
     manifest: Manifest,
     *,
+    raw_cmd: tuple[str, ...],
+    sarif_cfg_path: str | None,
+    default_sarif_path: Path,
     build_dir: Path,
     ccdb_path: Path,
-) -> tuple[bool, int, str]:
-    """Execute user-configured external MISRA C++:2023 checker command."""
-    raw_cmd = manifest.misra.external_cpp_checker
+    allowed_files: set[str],
+    tool_label: str,
+) -> tuple[bool, int, str, str | None, str | None, list[Finding]]:
+    """Execute external MISRA checker and require parseable SARIF 2.1.0 / JSON output with tool & version (N7)."""
     if not raw_cmd:
-        return False, 1, "external_cpp_checker command not configured"
+        return False, 1, f"{tool_label}: command not configured", None, None, []
+
+    if sarif_cfg_path:
+        sarif_path = Path(sarif_cfg_path)
+        if not sarif_path.is_absolute():
+            sarif_path = (manifest.root / sarif_path).resolve()
+    else:
+        sarif_path = default_sarif_path.resolve()
+
+    if sarif_path.exists():
+        try:
+            sarif_path.unlink()
+        except OSError:
+            pass
+
     subs = {
         "root": str(manifest.root.resolve()),
         "build_dir": str(build_dir.resolve()),
         "compile_commands": str(ccdb_path.resolve()),
+        "sarif_out": str(sarif_path),
     }
     cmd = [tok.format(**subs) for tok in raw_cmd]
     res = subprocess.run(cmd, cwd=str(manifest.root), capture_output=True, text=True)
-    output = (res.stdout + "\n" + res.stderr).strip()
-    return res.returncode == 0, res.returncode, output
+    raw_out = (res.stdout + "\n" + res.stderr).strip()
+
+    # Load SARIF/JSON either from configured/default output path or from stdout.
+    payload: Any = None
+    if sarif_path.is_file():
+        try:
+            payload = json.loads(sarif_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return False, res.returncode or 1, f"{tool_label}: failed to parse {sarif_path}: {exc}", None, None, []
+    elif res.stdout.strip().startswith("{"):
+        try:
+            payload = json.loads(res.stdout)
+        except json.JSONDecodeError as exc:
+            return False, res.returncode or 1, f"{tool_label}: invalid JSON on stdout: {exc}", None, None, []
+    else:
+        return (
+            False,
+            res.returncode or 1,
+            f"{tool_label}: external checker produced no SARIF/JSON report at '{sarif_path}' or stdout "
+            f"(exit {res.returncode}; pass '{{sarif_out}}' or emit SARIF 2.1.0 to stdout). Output: {raw_out[:300]}",
+            None,
+            None,
+            [],
+        )
+
+    try:
+        t_name, t_ver, findings = _parse_external_checker_payload(
+            payload, root=manifest.root, allowed_files=allowed_files, tool_label=tool_label
+        )
+    except RuntimeError as exc:
+        return False, res.returncode or 1, str(exc), None, None, []
+
+    # Fail closed if the tool returned non-zero with 0 findings parsed (crashed after partial/empty report).
+    if res.returncode != 0 and not findings:
+        return (
+            False,
+            res.returncode,
+            f"{tool_label}: external checker exited {res.returncode} with 0 parsed findings: {raw_out[:300]}",
+            t_name,
+            t_ver,
+            [],
+        )
+    return True, res.returncode, raw_out, t_name, t_ver, findings
 
 
 def _strip_comments_preserve_lines(text: str) -> str:
@@ -801,6 +1208,7 @@ def _build_compliance_summary(
     *,
     all_findings: list[Finding],
     undeviated: list[Finding],
+    analyzers: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
     def _tally(items: list[Finding]) -> dict[str, int]:
         counts = {
@@ -809,9 +1217,17 @@ def _build_compliance_summary(
             "misra_c_advisory": 0,
             "clang_tidy_safety": 0,
             "structural_cpp": 0,
+            "external_c": 0,
+            "external_cpp": 0,
             "other": 0,
         }
         for f in items:
+            if f.tool == "external-c2012":
+                counts["external_c"] += 1
+                continue
+            if f.tool == "external-cpp2023":
+                counts["external_cpp"] += 1
+                continue
             cat = classify_misra_c_category(f.rule)
             if cat == "mandatory":
                 counts["misra_c_mandatory"] += 1
@@ -827,10 +1243,23 @@ def _build_compliance_summary(
                 counts["other"] += 1
         return counts
 
+    ext_c = analyzers.get("external_c") or {}
+    ext_cpp = analyzers.get("external_cpp") or {}
     return {
         "standard_c": manifest.misra.c_standard,
         "standard_cpp": manifest.misra.cpp_standard,
-        "cpp_full_misra_claim": manifest.misra.cpp_standard == "external-cpp2023",
+        "c_full_misra_claim": (
+            manifest.misra.c_standard == "external-c2012"
+            and bool(ext_c.get("sarif_parsed"))
+            and bool(ext_c.get("tool_name"))
+            and bool(ext_c.get("tool_version"))
+        ),
+        "cpp_full_misra_claim": (
+            manifest.misra.cpp_standard == "external-cpp2023"
+            and bool(ext_cpp.get("sarif_parsed"))
+            and bool(ext_cpp.get("tool_name"))
+            and bool(ext_cpp.get("tool_version"))
+        ),
         "total": _tally(all_findings),
         "undeviated": _tally(undeviated),
     }
@@ -851,13 +1280,18 @@ def _render_misra_md(report: dict[str, Any]) -> str:
         "",
         "## Analyzer Completion",
         "",
-        "| Analyzer | Enabled | Completed | Return Code | Files Analyzed | Findings |",
-        "| :--- | :---: | :---: | ---: | ---: | ---: |",
+        "| Analyzer | Enabled | Completed | Tool / Version | Return Code | Files Analyzed | Findings |",
+        "| :--- | :---: | :---: | :--- | ---: | ---: | ---: |",
     ]
     for name, info in report["analyzers"].items():
+        tinfo = (
+            f"`{info['tool_name']} {info['tool_version']}`"
+            if info.get("tool_name") and info.get("tool_version")
+            else "—"
+        )
         lines.append(
             f"| `{name}` | {'yes' if info['enabled'] else 'no'} | "
-            f"{'yes' if info['completed'] else 'NO'} | {info['returncode']} | "
+            f"{'yes' if info['completed'] else 'NO'} | {tinfo} | {info['returncode']} | "
             f"{info['files_analyzed']} | {info['findings_count']} |"
         )
     lines.extend(
@@ -870,7 +1304,9 @@ def _render_misra_md(report: dict[str, Any]) -> str:
             f"| MISRA C:2012 Mandatory (non-deviable) | {und['misra_c_mandatory']} |",
             f"| MISRA C:2012 Required | {und['misra_c_required']} |",
             f"| MISRA C:2012 Advisory | {und['misra_c_advisory']} |",
+            f"| External MISRA C:2012 checker (SARIF/JSON) | {und.get('external_c', 0)} |",
             f"| clang-tidy-safety (C++ proxy checks — NOT full MISRA C++:2023) | {und['clang_tidy_safety']} |",
+            f"| External MISRA C++:2023 checker (SARIF/JSON) | {und.get('external_cpp', 0)} |",
             f"| C++ Preprocessor Structural Rules (19.0.2 / 19.2.1 / 19.3.1 / 19.6.1) | {und['structural_cpp']} |",
             f"| Other diagnostics | {und['other']} |",
             "",
@@ -949,11 +1385,21 @@ def run_misra_check(
     resolved_platform = _resolve_cppcheck_platform(manifest)
     analyzers: dict[str, dict[str, Any]] = {
         "cppcheck": {
-            "enabled": manifest.misra.c_standard != "none",
+            "enabled": manifest.misra.c_standard == "c2012",
             "completed": False,
             "returncode": 0,
             "files_analyzed": 0,
             "findings_count": 0,
+        },
+        "external_c": {
+            "enabled": manifest.misra.c_standard == "external-c2012",
+            "completed": False,
+            "returncode": 0,
+            "files_analyzed": 0,
+            "findings_count": 0,
+            "sarif_parsed": False,
+            "tool_name": None,
+            "tool_version": None,
         },
         "clang_tidy": {
             "enabled": manifest.misra.cpp_standard == "clang-tidy-safety",
@@ -975,6 +1421,9 @@ def run_misra_check(
             "returncode": 0,
             "files_analyzed": 0,
             "findings_count": 0,
+            "sarif_parsed": False,
+            "tool_name": None,
+            "tool_version": None,
         },
     }
 
@@ -1003,6 +1452,31 @@ def run_misra_check(
             analyzers["cppcheck"]["returncode"] = 1
             errors.append(str(exc))
 
+    if analyzers["external_c"]["enabled"]:
+        ext_ok, ext_rc, ext_out, t_name, t_ver, ext_findings = _run_external_checker(
+            manifest,
+            raw_cmd=manifest.misra.external_c_checker,
+            sarif_cfg_path=manifest.misra.external_c_sarif,
+            default_sarif_path=odir / "external_c.sarif.json",
+            build_dir=bdir,
+            ccdb_path=ccdb_path,
+            allowed_files=allowed_files,
+            tool_label="external-c2012",
+        )
+        analyzers["external_c"]["completed"] = ext_ok
+        analyzers["external_c"]["returncode"] = ext_rc
+        analyzers["external_c"]["sarif_parsed"] = ext_ok
+        analyzers["external_c"]["tool_name"] = t_name
+        analyzers["external_c"]["tool_version"] = t_ver
+        analyzers["external_c"]["findings_count"] = len(ext_findings)
+        if ext_ok:
+            all_findings.extend(ext_findings)
+            c_files = {rel for rel in allowed_files if Path(rel).suffix.lower() in (".c", ".h")}
+            c_analyzed.update(c_files)
+            analyzers["external_c"]["files_analyzed"] = len(c_files)
+        else:
+            errors.append(f"External MISRA C:2012 checker failed: {ext_out}")
+
     if analyzers["clang_tidy"]["enabled"]:
         try:
             ct_findings = run_clang_tidy_misra(
@@ -1013,6 +1487,7 @@ def run_misra_check(
                 deviations=deviations,
                 work_dir=bdir,
                 clang_tidy=clang_tidy,
+                cxx=cxx,
                 analyzed_files_out=cpp_analyzed,
             )
             all_findings.extend(ct_findings)
@@ -1025,11 +1500,29 @@ def run_misra_check(
             errors.append(str(exc))
 
     if analyzers["external_cpp"]["enabled"]:
-        ext_ok, ext_rc, ext_out = _run_external_cpp_checker(manifest, build_dir=bdir, ccdb_path=ccdb_path)
+        ext_ok, ext_rc, ext_out, t_name, t_ver, ext_findings = _run_external_checker(
+            manifest,
+            raw_cmd=manifest.misra.external_cpp_checker,
+            sarif_cfg_path=manifest.misra.external_cpp_sarif,
+            default_sarif_path=odir / "external_cpp.sarif.json",
+            build_dir=bdir,
+            ccdb_path=ccdb_path,
+            allowed_files=allowed_files,
+            tool_label="external-cpp2023",
+        )
         analyzers["external_cpp"]["completed"] = ext_ok
         analyzers["external_cpp"]["returncode"] = ext_rc
-        if not ext_ok:
-            errors.append(f"External MISRA C++:2023 checker failed (exit {ext_rc}): {ext_out}")
+        analyzers["external_cpp"]["sarif_parsed"] = ext_ok
+        analyzers["external_cpp"]["tool_name"] = t_name
+        analyzers["external_cpp"]["tool_version"] = t_ver
+        analyzers["external_cpp"]["findings_count"] = len(ext_findings)
+        if ext_ok:
+            all_findings.extend(ext_findings)
+            cpp_files = {rel for rel in allowed_files if Path(rel).suffix.lower() not in C_SOURCE_EXTS}
+            cpp_analyzed.update(cpp_files)
+            analyzers["external_cpp"]["files_analyzed"] = len(cpp_files)
+        else:
+            errors.append(f"External MISRA C++:2023 checker failed: {ext_out}")
 
     if analyzers["structural"]["enabled"]:
         st_findings = run_structural_checks(manifest, project_files)
@@ -1042,24 +1535,24 @@ def run_misra_check(
 
     all_findings.sort(key=lambda f: (f.file, f.line, f.column, f.rule, f.tool))
 
-    # Mapped-sources completeness check (M4).
+    # Mapped-sources completeness check (M4, N6).
     mapped_missing: list[str] = []
     if manifest.misra.require_all_sources_analyzed:
         if manifest.misra.c_standard != "none":
-            expected_c = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() in C_SOURCE_EXTS)
+            expected_c = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() in (".c", ".h"))
             for rel in expected_c:
                 if rel not in c_analyzed:
                     mapped_missing.append(rel)
         if manifest.misra.cpp_standard == "clang-tidy-safety":
-            expected_cpp = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() in CPP_SOURCE_EXTS)
+            cpp_exts = {".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"}
+            if manifest.misra.c_standard == "none":
+                cpp_exts.add(".h")
+            expected_cpp = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() in cpp_exts)
             for rel in expected_cpp:
                 if rel not in cpp_analyzed:
                     mapped_missing.append(rel)
-            if not expected_cpp and any(Path(rel).suffix.lower() in HEADER_EXTS for rel in allowed_files):
-                if not cpp_analyzed:
-                    mapped_missing.append("<no C++ translation unit in compile_commands.json to analyze headers>")
     if mapped_missing:
-        errors.append(f"Project source file(s) missing from MISRA analysis (compile_commands.json): {mapped_missing}")
+        errors.append(f"Project source/header file(s) missing from MISRA analysis: {mapped_missing}")
 
     # Apply documented deviations and track hit counts for stale-deviation detection.
     dev_hits: dict[str, int] = {d.id: 0 for d in deviations}
@@ -1191,7 +1684,7 @@ def run_misra_check(
             for d in deviations
         ],
         "compliance_summary": _build_compliance_summary(
-            manifest, all_findings=all_findings, undeviated=undeviated
+            manifest, all_findings=all_findings, undeviated=undeviated, analyzers=analyzers
         ),
         "errors": errors,
         "findings": [

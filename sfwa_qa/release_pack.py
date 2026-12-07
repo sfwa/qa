@@ -15,9 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from . import QA_ROOT, __version__
-from .coverage import commits_match, get_git_commit, probe_tool_version
+from .coverage import commits_match, get_git_commit, is_git_dirty, probe_tool_version
 from .manifest import Manifest, ManifestError, resolve_project_files
-from .test_report import is_git_dirty, sha256_file
+from .test_report import sha256_file
 
 _QDP_MARKER = ".sfwa-qdp-manifest"
 
@@ -42,10 +42,15 @@ def _validate_bundled_evidence(
     evidence_dir: Path,
     *,
     expected_commit: str | None,
+    require_git_commit: bool = False,
 ) -> list[str]:
-    """Validate revision provenance and pass status of every bundled JSON evidence file."""
+    """Validate revision provenance, cleanliness, and pass status of every bundled JSON evidence file (N17, N18)."""
     errors: list[str] = []
     observed_commits: dict[str, str] = {}
+    missing_commits: list[str] = []
+
+    if require_git_commit and expected_commit is None:
+        errors.append("SCI git_commit is unknown (--require-git-commit requires a valid git HEAD revision)")
 
     for jf in sorted(evidence_dir.rglob("*.json")):
         rel = jf.relative_to(evidence_dir).as_posix()
@@ -59,31 +64,54 @@ def _validate_bundled_evidence(
         if not isinstance(doc, dict):
             continue
 
-        # Check revision provenance
+        # Check revision provenance and cleanliness (N17)
         is_reused_svr = rel == "svr/svr.json" and doc.get("provenance_mode") == "imported_reused_with_justification"
+        if not is_reused_svr and doc.get("git_dirty") is True:
+            errors.append(f"Bundled evidence '{rel}' was generated from a dirty working tree (git_dirty=true)")
         if "git_commit" in doc and not is_reused_svr:
             ev_commit = doc.get("git_commit")
             if expected_commit is not None and not commits_match(expected_commit, ev_commit):
                 errors.append(
                     f"Bundled evidence '{rel}' has git_commit={ev_commit!r}, which does not match SCI git_commit={expected_commit!r}"
                 )
+            elif require_git_commit and not (isinstance(ev_commit, str) and ev_commit.strip()):
+                errors.append(f"Bundled evidence '{rel}' has no git_commit (required by --require-git-commit)")
             if isinstance(ev_commit, str) and ev_commit.strip():
                 observed_commits[rel] = ev_commit.strip()
+            else:
+                missing_commits.append(rel)
 
-        # Reject failed live verification evidence from entering a QDP
+        # Reject failed live verification evidence across all report schemas (N18)
         if doc.get("status") == "FAIL":
             errors.append(f"Bundled evidence '{rel}' recorded status=FAIL")
-        if isinstance(doc.get("summary"), dict) and doc["summary"].get("overall_status") == "FAIL":
-            errors.append(f"Bundled evidence '{rel}' recorded overall_status=FAIL")
+        summary_obj = doc.get("summary")
+        if isinstance(summary_obj, dict):
+            if summary_obj.get("overall_status") == "FAIL":
+                errors.append(f"Bundled evidence '{rel}' recorded overall_status=FAIL")
+            if int(summary_obj.get("violation_count") or 0) > 0:
+                errors.append(
+                    f"Bundled evidence '{rel}' recorded summary.violation_count={summary_obj['violation_count']}"
+                )
+        if isinstance(doc.get("violations"), list) and doc["violations"]:
+            errors.append(f"Bundled evidence '{rel}' recorded {len(doc['violations'])} violation(s)")
+        if isinstance(doc.get("budget_violations"), list) and doc["budget_violations"]:
+            errors.append(f"Bundled evidence '{rel}' recorded {len(doc['budget_violations'])} budget violation(s)")
         if doc.get("provenance_violations"):
             errors.append(f"Bundled evidence '{rel}' recorded provenance_violations={doc['provenance_violations']}")
+        if doc.get("provenance_errors"):
+            errors.append(f"Bundled evidence '{rel}' recorded provenance_errors={doc['provenance_errors']}")
 
-    if expected_commit is None and len(observed_commits) >= 2:
-        items = list(observed_commits.items())
-        ref_rel, ref_c = items[0]
-        for other_rel, other_c in items[1:]:
-            if not commits_match(ref_c, other_c):
-                errors.append(f"Cross-artifact commit mismatch: '{ref_rel}' ({ref_c}) vs '{other_rel}' ({other_c})")
+    if expected_commit is None and observed_commits:
+        if missing_commits:
+            errors.append(
+                f"Cross-artifact provenance gap: {missing_commits} lacked git_commit while {sorted(observed_commits)} recorded revisions"
+            )
+        if len(observed_commits) >= 2:
+            items = list(observed_commits.items())
+            ref_rel, ref_c = items[0]
+            for other_rel, other_c in items[1:]:
+                if not commits_match(ref_c, other_c):
+                    errors.append(f"Cross-artifact commit mismatch: '{ref_rel}' ({ref_c}) vs '{other_rel}' ({other_c})")
 
     return errors
 
@@ -410,6 +438,7 @@ def run_release_pack(
     do332_dir: Path | None = None,
     scorecard_dir: Path | None = None,
     require_clean_git: bool = False,
+    require_git_commit: bool = False,
 ) -> int:
     import tempfile
     from .manifest import validate_safety_manual
@@ -450,7 +479,7 @@ def run_release_pack(
 
         toolchains = {
             "clang": probe_tool_version("clang-20") or probe_tool_version("clang"),
-            "gcc": probe_tool_version("gcc"),
+            "gcc": probe_tool_version("gcc-14") or probe_tool_version("gcc"),
             "arm_none_eabi_gcc": probe_tool_version(manifest.embedded.c_compiler) if manifest.embedded.enabled else None,
             "qemu_system_arm": probe_tool_version(manifest.target_test.qemu_bin) if manifest.target_test.enabled else None,
             "llvm_cov": probe_tool_version("llvm-cov-20") or probe_tool_version("llvm-cov"),
@@ -532,7 +561,11 @@ def run_release_pack(
                     shutil.copy2(src, dst_sub / src.name)
 
         # Verify revision provenance & pass status of all bundled evidence before publishing QDP.
-        ev_errors = _validate_bundled_evidence(evidence_dir, expected_commit=sci["git_commit"])
+        ev_errors = _validate_bundled_evidence(
+            evidence_dir,
+            expected_commit=sci["git_commit"],
+            require_git_commit=require_git_commit,
+        )
         if ev_errors:
             raise RuntimeError(
                 "QDP evidence validation failed (refusing to package inconsistent or failed evidence):\n  - "

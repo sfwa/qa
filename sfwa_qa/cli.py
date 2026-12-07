@@ -65,15 +65,16 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("check-sync", help="Fail if synced repo-local configs have drifted from central policy")
 
     # coverage
-    p_cov = sub.add_parser("coverage", help="Run Clang coverage + MC/DC and enforce baselines/thresholds")
+    p_cov = sub.add_parser("coverage", help="Run Clang or GCC 14 coverage + MC/DC and enforce baselines/thresholds")
     p_cov.add_argument("--config", action="append", default=None, help="Run specific coverage config(s) from manifest")
     p_cov.add_argument("--build-dir", type=Path, default=None, help="Override coverage build directory")
     p_cov.add_argument("--from-dir", type=Path, default=None, help="Analyze existing coverage output directory offline")
+    p_cov.add_argument("--toolchain", choices=["clang", "gcc"], default=None, help="Coverage toolchain: clang (llvm-cov) or gcc (GCC 14 -fcondition-coverage)")
     p_cov.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
     p_cov.add_argument("--ctest", default=os.environ.get("CTEST", "ctest"))
     p_cov.add_argument("--cc", default=os.environ.get("CC", "clang-20"))
     p_cov.add_argument("--cxx", default=os.environ.get("CXX", "clang++-20"))
-    p_cov.add_argument("--no-mcdc", action="store_true", help="Disable -fcoverage-mcdc")
+    p_cov.add_argument("--no-mcdc", action="store_true", help="Disable MC/DC instrumentation (-fcoverage-mcdc / -fcondition-coverage)")
     p_cov.add_argument("--no-html", action="store_true", help="Skip HTML report generation")
     p_cov.add_argument("--cmake-arg", action="append", default=[], help="Extra CMake configure arg (repeatable)")
     p_cov.add_argument(
@@ -195,6 +196,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qdp.add_argument("--do332-dir", type=Path, default=None, help="Include do332.json/do332.md from directory")
     p_qdp.add_argument("--scorecard-dir", type=Path, default=None, help="Include scorecard_dal_*.{json,md} from directory")
     p_qdp.add_argument("--require-clean-git", action="store_true", help="Fail if working tree has uncommitted changes")
+    p_qdp.add_argument(
+        "--require-git-commit",
+        action="store_true",
+        help="Fail if repository HEAD commit or any bundled evidence git_commit is missing",
+    )
 
     # trace (Phase 2: Requirements-as-Code & Bidirectional RTM)
     p_tr = sub.add_parser(
@@ -265,6 +271,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--fail-on-missing",
         action="store_true",
         help="Exit non-zero if any pre-qualifiable DO-178C objective is MISSING",
+    )
+    p_sc.add_argument(
+        "--require-git-commit",
+        action="store_true",
+        help="Fail if repository HEAD commit or any evidence artifact git_commit is unknown",
     )
 
     # symbols (standalone)
@@ -379,6 +390,7 @@ def main(argv: list[str] | None = None) -> int:
                 ctest=args.ctest,
                 cc=args.cc,
                 cxx=args.cxx,
+                toolchain=args.toolchain,
                 no_mcdc=args.no_mcdc,
                 no_html=args.no_html,
                 extra_cmake_args=args.cmake_arg,
@@ -475,6 +487,7 @@ def main(argv: list[str] | None = None) -> int:
                 do332_dir=args.do332_dir,
                 scorecard_dir=args.scorecard_dir,
                 require_clean_git=args.require_clean_git,
+                require_git_commit=args.require_git_commit,
             )
 
         if args.command == "trace":
@@ -527,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
                 do332_dir=args.do332_dir,
                 qdp_dir=args.qdp_dir,
                 fail_on_missing=args.fail_on_missing,
+                require_git_commit=args.require_git_commit,
             )
 
     except (ManifestError, RuntimeError, subprocess.CalledProcessError) as exc:
