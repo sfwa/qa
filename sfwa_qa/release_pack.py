@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import fnmatch
+import hashlib
 import json
 import os
 import shutil
@@ -16,6 +18,68 @@ from . import QA_ROOT, __version__
 from .coverage import get_git_commit, probe_tool_version
 from .manifest import Manifest, ManifestError, resolve_project_files
 from .test_report import is_git_dirty, sha256_file
+
+
+def _is_dockerignored(rel_posix: str, patterns: list[str]) -> bool:
+    """Evaluate .dockerignore patterns (supporting directory prefixes, globs, and ! negations)."""
+    parts = rel_posix.split("/")
+    ignored = False
+    for raw in patterns:
+        neg = raw.startswith("!")
+        pat = raw[1:].strip() if neg else raw
+        pat = pat.removeprefix("./").rstrip("/")
+        if not pat:
+            continue
+        matched = False
+        if pat.startswith("**/"):
+            sub = pat[3:]
+            matched = any(
+                fnmatch.fnmatchcase("/".join(parts[i : j + 1]), sub)
+                for i in range(len(parts))
+                for j in range(i, len(parts))
+            )
+        else:
+            prefixes = ["/".join(parts[: i + 1]) for i in range(len(parts))]
+            matched = any(fnmatch.fnmatchcase(pref, pat) for pref in prefixes)
+        if matched:
+            ignored = not neg
+    return ignored
+
+
+def compute_docker_context_sha256(root: Path) -> str:
+    """Compute a deterministic SHA-256 over all tracked Docker build inputs not excluded by .dockerignore."""
+    root_res = root.resolve()
+    ignore_file = root_res / ".dockerignore"
+    patterns: list[str] = []
+    if ignore_file.is_file():
+        for line in ignore_file.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#"):
+                patterns.append(s)
+
+    git_res = subprocess.run(
+        ["git", "-C", str(root_res), "ls-files", "-z"],
+        capture_output=True,
+    )
+    if git_res.returncode == 0 and git_res.stdout:
+        rel_files = sorted(p.decode("utf-8") for p in git_res.stdout.split(b"\0") if p)
+    else:
+        rel_files = sorted(
+            p.relative_to(root_res).as_posix()
+            for p in root_res.rglob("*")
+            if p.is_file() and ".git" not in p.parts
+        )
+
+    h = hashlib.sha256()
+    for rel in rel_files:
+        if rel != ".dockerignore" and _is_dockerignored(rel, patterns):
+            continue
+        fpath = root_res / rel
+        if not fpath.is_file():
+            continue
+        is_exec = "1" if os.access(fpath, os.X_OK) else "0"
+        h.update(f"{rel}\0{is_exec}\0{sha256_file(fpath)}\n".encode("utf-8"))
+    return h.hexdigest()
 
 
 def _git_output(root: Path, *args: str) -> str | None:
