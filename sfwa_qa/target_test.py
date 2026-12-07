@@ -37,6 +37,7 @@ def _render_target_svr_markdown(report: dict[str, Any]) -> str:
         f"- **Target machine / CPU:** `{report['machine']}` / `{report['cpu']}`",
         f"- **Emulator / runner:** `{report['emulator_version']}`",
         f"- **Compiler:** `{report['compiler']}`",
+        f"- **DIV_0_TRP enabled:** `{report.get('trap_div_zero', True)}`",
         f"- **UNALIGN_TRP enabled:** `{report['trap_unaligned']}`",
         f"- **Git commit:** `{report.get('git_commit') or 'unknown'}` (dirty: `{report.get('git_dirty')}`)",
         f"- **Timestamp (UTC):** `{report['timestamp_utc']}`",
@@ -121,7 +122,12 @@ def _run_qemu_cortex_m(
         build_cmd.extend(["--target", t])
     subprocess.run(build_cmd, check=True)
 
-    archives = sorted(p.resolve() for p in lib_dir.glob("*.a") if p.is_file())
+    # Discover built static libraries recursively across subdirectories (T4).
+    archives = sorted(
+        p.resolve()
+        for p in lib_dir.rglob("*.a")
+        if p.is_file() and not any(part in ("CMakeFiles", "_deps") for part in p.relative_to(lib_dir).parts)
+    )
     if not archives and not manifest.project.has_c and not manifest.project.has_cpp:
         raise RuntimeError(f"No static archives found in {lib_dir}")
 
@@ -147,6 +153,8 @@ def _run_qemu_cortex_m(
     startup_defs: list[str] = []
     if tt.trap_unaligned:
         startup_defs.append("-DSFWA_QA_QEMU_TRAP_UNALIGNED")
+    if tt.trap_div_zero:
+        startup_defs.append("-DSFWA_QA_QEMU_TRAP_DIV_ZERO")
     if tt.use_rdimon:
         startup_defs.append("-DSFWA_QA_QEMU_RDIMON")
     assert cc_bin is not None
@@ -256,15 +264,23 @@ def _run_qemu_cortex_m(
         "-kernel",
         str(elf_path),
     ]
-    print(f"[TARGET-TEST] Running on QEMU ({tt.machine} / {tt.cpu}, UNALIGN_TRP={tt.trap_unaligned})...")
+    print(
+        f"[TARGET-TEST] Running on QEMU ({tt.machine} / {tt.cpu}, "
+        f"DIV_0_TRP={tt.trap_div_zero}, UNALIGN_TRP={tt.trap_unaligned})..."
+    )
     res = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=tt.timeout_seconds)
     combined = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
 
     violations: list[str] = []
     if "[SFWA-QEMU] FAULT" in combined:
-        violations.append("Cortex-M CPU Fault_Handler triggered during target execution (possible unaligned access or crash)")
+        violations.append(
+            "Cortex-M CPU Fault_Handler triggered during target execution "
+            "(possible divide-by-zero, unaligned access, or memory fault)"
+        )
     if "[SFWA-QEMU] UNEXPECTED_IRQ" in combined:
         violations.append("Unexpected Cortex-M interrupt triggered during target execution")
+    if "[SFWA-QEMU] STACK_OVERFLOW" in combined:
+        violations.append("Cortex-M stack overflow detected (bottom stack canary overwritten)")
 
     m = QEMU_MARKER_RE.search(combined)
     if not m:
@@ -283,14 +299,17 @@ def _run_qemu_cortex_m(
         violations.append(f"QEMU exited with code {res.returncode}")
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "project": manifest.project.name,
         "mode": tt.mode,
         "machine": tt.machine,
         "cpu": tt.cpu,
         "emulator_version": probe_tool_version(qemu_bin) or "unknown",
         "compiler": probe_tool_version(linker) or "unknown",
+        "c_flags": " ".join(c_flags_list),
+        "cxx_flags": " ".join(cxx_flags_list),
         "trap_unaligned": tt.trap_unaligned,
+        "trap_div_zero": tt.trap_div_zero,
         "git_commit": get_git_commit(manifest.root),
         "git_dirty": is_git_dirty(manifest.root),
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -319,14 +338,17 @@ def _run_custom_target_command(manifest: Manifest) -> dict[str, Any]:
     combined = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
     violations = [] if res.returncode == 0 else [f"Custom target test command exited with code {res.returncode}"]
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "project": manifest.project.name,
         "mode": tt.mode,
         "machine": tt.machine,
         "cpu": tt.cpu,
         "emulator_version": probe_tool_version(tt.qemu_bin) or "custom",
         "compiler": probe_tool_version(manifest.embedded.c_compiler) or "custom",
+        "c_flags": tt.c_flags,
+        "cxx_flags": tt.cxx_flags,
         "trap_unaligned": tt.trap_unaligned,
+        "trap_div_zero": tt.trap_div_zero,
         "git_commit": get_git_commit(manifest.root),
         "git_dirty": is_git_dirty(manifest.root),
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

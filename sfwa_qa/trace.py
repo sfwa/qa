@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import re
 import sys
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .coverage import get_git_commit
+from .coverage import (
+    HEADER_SOURCE_EXTS,
+    _header_has_executable_code,
+    commits_match,
+    get_git_commit,
+)
 from .manifest import Manifest, ManifestError, resolve_project_files
 
 VALID_LEVELS = frozenset({"HLR", "LLR", "CON"})
@@ -22,9 +26,15 @@ COMPILED_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})
 
 IMPLEMENTS_RE = re.compile(r"@implements\s+([A-Z][A-Z0-9_-]*(?:\s*,\s*[A-Z][A-Z0-9_-]*)*)")
 VERIFIES_RE = re.compile(
-    r"@verifies\s+([A-Z][A-Z0-9_-]*(?:\s*,\s*[A-Z][A-Z0-9_-]*)*)(?:\s*\[([^\]]+)\])?"
+    r"@verifies\s+([A-Z][A-Z0-9_-]*(?:\s*,\s*[A-Z][A-Z0-9_-]*)*)"
+    r"(?:\s*\[([^\]]+)\])?"
+    r"(?:\s*\(([^)]+)\))?"
 )
-INLINE_LINK_RE = re.compile(r"^([^\[\]]+?)(?:\s*\[([^\]]+)\])?$")
+INLINE_LINK_RE = re.compile(r"^([^\[\]()]+?)(?:\s*\[([^\]]+)\])?(?:\s*\(([^)]+)\))?$")
+GTEST_CASE_RE = re.compile(r"^\s*(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\(\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)\s*\)")
+C_FUNC_DEF_RE = re.compile(
+    r"^\s*(?:static\s+|inline\s+|extern\s+)*(?:void|int|bool)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:noexcept\s*)?\{?"
+)
 
 
 @dataclass(frozen=True)
@@ -50,6 +60,7 @@ class TraceLink:
     req_id: str
     kind: str  # "implements" | "verifies"
     test_types: tuple[str, ...] = ()
+    test_case: str | None = None
 
 
 def load_requirements(manifest: Manifest) -> tuple[Requirement, ...]:
@@ -104,7 +115,14 @@ def load_requirements(manifest: Manifest) -> tuple[Requirement, ...]:
                 )
 
             parent_raw = item.get("parent")
-            parent = str(parent_raw).strip() if isinstance(parent_raw, str) and parent_raw.strip() else None
+            if parent_raw is None:
+                parent = None
+            elif isinstance(parent_raw, str) and parent_raw.strip():
+                parent = parent_raw.strip()
+            else:
+                raise ManifestError(
+                    f"{rel_spec}: requirement {req_id} invalid parent={parent_raw!r} (expected a non-empty string requirement ID)"
+                )
             spec_ref_raw = item.get("spec_ref")
             spec_ref = str(spec_ref_raw).strip() if isinstance(spec_ref_raw, str) and spec_ref_raw.strip() else None
 
@@ -131,10 +149,41 @@ def load_requirements(manifest: Manifest) -> tuple[Requirement, ...]:
     return tuple(reqs)
 
 
+def _infer_enclosing_test_case(lines: list[str], anchor_idx: int, rel_file: str) -> str | None:
+    """Associate a `@verifies` comment with its following TEST(...)/function or enclosing test function (T1)."""
+    # Scan forward across adjacent comments / blank lines up to 8 lines to find TEST(...) or function def.
+    for j in range(anchor_idx + 1, min(len(lines), anchor_idx + 9)):
+        s = lines[j].strip()
+        if not s or s.startswith(("//", "/*", "*", "*/")):
+            continue
+        gm = GTEST_CASE_RE.match(s)
+        if gm:
+            return f"{gm.group(1)}.{gm.group(2)}"
+        fm = C_FUNC_DEF_RE.match(s)
+        if fm:
+            fname = fm.group(1)
+            return Path(rel_file).stem if fname == "main" else fname
+        break
+
+    # Otherwise scan backward to see if the comment sits inside a TEST(...) or test function body.
+    for j in range(anchor_idx - 1, max(-1, anchor_idx - 40), -1):
+        s = lines[j].strip()
+        gm = GTEST_CASE_RE.match(s)
+        if gm:
+            return f"{gm.group(1)}.{gm.group(2)}"
+        fm = C_FUNC_DEF_RE.match(s)
+        if fm and not s.endswith(";"):
+            fname = fm.group(1)
+            return Path(rel_file).stem if fname == "main" else fname
+    return None
+
+
 def _scan_file_anchors(path: Path, root_res: Path, *, scan_kind: str) -> list[TraceLink]:
     rel = path.relative_to(root_res).as_posix()
+    raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     links: list[TraceLink] = []
-    for lineno, raw_line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
+    for idx, raw_line in enumerate(raw_lines):
+        lineno = idx + 1
         if scan_kind == "implements":
             for m in IMPLEMENTS_RE.finditer(raw_line):
                 for rid in [x.strip() for x in m.group(1).split(",") if x.strip()]:
@@ -146,9 +195,60 @@ def _scan_file_anchors(path: Path, root_res: Path, *, scan_kind: str) -> list[Tr
                     ttypes = tuple(t.strip().lower() for t in raw_types.split(",") if t.strip())
                 else:
                     ttypes = ("normal",)
+                explicit_case = m.group(3).strip() if m.group(3) and m.group(3).strip() else None
+                test_case = explicit_case or _infer_enclosing_test_case(raw_lines, idx, rel)
                 for rid in [x.strip() for x in m.group(1).split(",") if x.strip()]:
-                    links.append(TraceLink(file=rel, line=lineno, req_id=rid, kind="verifies", test_types=ttypes))
+                    links.append(
+                        TraceLink(
+                            file=rel,
+                            line=lineno,
+                            req_id=rid,
+                            kind="verifies",
+                            test_types=ttypes,
+                            test_case=test_case,
+                        )
+                    )
     return links
+
+
+def _build_passed_svr_index(svr: dict[str, Any]) -> tuple[set[str], set[str]]:
+    """Return (exact_passed_ids, passed_binary_stems) from an SVR JSON payload."""
+    passed_ids: set[str] = set()
+    for tc in svr.get("test_cases") or []:
+        if not isinstance(tc, dict) or tc.get("status") != "passed":
+            continue
+        name = str(tc.get("name") or "").strip()
+        cls = str(tc.get("classname") or "").strip()
+        if name:
+            passed_ids.add(name)
+        if cls and name:
+            passed_ids.add(f"{cls}.{name}")
+        if cls:
+            passed_ids.add(cls)
+    bin_stems: set[str] = set()
+    for b in svr.get("test_binaries") or []:
+        if isinstance(b, dict) and isinstance(b.get("name"), str):
+            bin_stems.add(Path(b["name"]).stem)
+    return passed_ids, bin_stems
+
+
+def _link_matches_passed_svr(lk: TraceLink, passed_ids: set[str], bin_stems: set[str]) -> bool:
+    """Check whether a `@verifies` TraceLink maps to a passing test execution in svr.json (T1)."""
+    if lk.test_case:
+        tc = lk.test_case.strip()
+        if tc in passed_ids:
+            return True
+        if "." in tc:
+            suite, case = tc.split(".", 1)
+            if case in passed_ids and (suite in passed_ids or f"{suite}.{case}" in passed_ids):
+                return True
+        # Match standalone CTest binary registered with test_case == file stem (e.g. main() in test_math.c).
+        if tc == Path(lk.file).stem and (tc in passed_ids or (tc in bin_stems and bool(passed_ids))):
+            return True
+        return False
+    # File-level link without explicit test_case: match file stem to a passed CTest case or binary.
+    stem = Path(lk.file).stem
+    return stem in passed_ids or (stem in bin_stems and bool(passed_ids))
 
 
 def render_rtm_markdown(rtm: dict[str, Any]) -> str:
@@ -161,21 +261,33 @@ def render_rtm_markdown(rtm: dict[str, Any]) -> str:
         f"- **Git commit:** `{rtm.get('git_commit') or 'unknown'}`",
         f"- **Generated (UTC):** `{rtm['generated_utc']}`",
         f"- **Requirements:** {s['total_requirements']} total ({s['hlr_count']} HLR, {s['llr_count']} LLR, {s['con_count']} CON)",
-        f"- **Implementation links:** {s['total_impl_links']} across {s['traced_source_files']}/{s['compiled_source_files']} compiled source file(s)",
+        f"- **Implementation links:** {s['total_impl_links']} across {s['traced_source_files']}/{s['tracked_source_files']} source/header file(s) ({s['compiled_source_files']} compiled, {s['header_source_files']} header)",
         f"- **Verification links:** {s['total_test_links']} across {s['traced_test_files']}/{s['total_test_files']} test file(s)",
-        f"- **Status:** **{'PASS' if not rtm['violations'] else 'FAIL'}** ({len(rtm['violations'])} violation(s))",
-        "",
-        "## Forward Traceability (Requirements → Implementation & Tests)",
-        "",
-        "| ID | Level | Parent | Title | Implementation | Tests (Types) | Status |",
-        "| :--- | :---: | :--- | :--- | :--- | :--- | :---: |",
     ]
+    if s.get("svr_attached"):
+        lines.append(
+            f"- **SVR test execution linkage (T1):** HLR {s['hlr_svr_verified']}/{s['hlr_test_required']} passed, "
+            f"LLR {s['llr_svr_verified']}/{s['llr_test_required']} passed"
+        )
+    lines.extend(
+        [
+            f"- **Status:** **{'PASS' if not rtm['violations'] else 'FAIL'}** ({len(rtm['violations'])} violation(s))",
+            "",
+            "## Forward Traceability (Requirements → Implementation & Tests)",
+            "",
+            "| ID | Level | Parent | Title | Implementation | Tests (Types / Case) | Status |",
+            "| :--- | :---: | :--- | :--- | :--- | :--- | :---: |",
+        ]
+    )
     for req in rtm["requirements"]:
         impls = ", ".join(f"`{x['file']}:{x['line']}`" if x["line"] else f"`{x['file']}`" for x in req["implements"]) or "—"
         tests = ", ".join(
-            f"`{x['file']}:{x['line']}` [{','.join(x['test_types'])}]"
-            if x["line"]
-            else f"`{x['file']}` [{','.join(x['test_types'])}]"
+            (
+                f"`{x['file']}:{x['line']}` [{','.join(x['test_types'])}]"
+                if x["line"]
+                else f"`{x['file']}` [{','.join(x['test_types'])}]"
+            )
+            + (f" (`{x['test_case']}`)" if x.get("test_case") else "")
             for x in req["verifies"]
         ) or "—"
         title = req["title"].replace("|", "\\|")
@@ -188,7 +300,7 @@ def render_rtm_markdown(rtm: dict[str, Any]) -> str:
             "",
             "## Backward Traceability (Sources → Requirements)",
             "",
-            "| Source File | Implemented Requirements |",
+            "| Source / Header File | Implemented Requirements |",
             "| :--- | :--- |",
         ]
     )
@@ -221,6 +333,7 @@ def run_trace_check(
     manifest: Manifest,
     *,
     out_dir: Path | None = None,
+    svr_dir: Path | None = None,
 ) -> int:
     tr = manifest.trace
     if not tr.enabled:
@@ -230,28 +343,86 @@ def run_trace_check(
     odir = (out_dir or (manifest.root / "build-trace")).resolve()
     odir.mkdir(parents=True, exist_ok=True)
     root_res = manifest.root.resolve()
+    head_commit = get_git_commit(manifest.root)
 
     reqs = load_requirements(manifest)
     req_by_id = {r.id: r for r in reqs}
     violations: list[str] = []
 
-    # Check parent references and cycles
+    # Optional SVR linkage (T1): verify requirement -> test case -> passing execution result.
+    svr_data: dict[str, Any] | None = None
+    passed_ids: set[str] = set()
+    passed_bin_stems: set[str] = set()
+    if svr_dir is not None:
+        svr_path = (svr_dir / "svr.json") if svr_dir.is_dir() else svr_dir
+        if not svr_path.is_file():
+            violations.append(f"SVR report not found at '{svr_path}' (required by --svr-dir)")
+        else:
+            svr_data = json.loads(svr_path.read_text(encoding="utf-8"))
+            if (
+                head_commit is not None
+                and svr_data.get("provenance_mode") != "imported_reused_with_justification"
+                and not commits_match(head_commit, svr_data.get("git_commit"))
+            ):
+                violations.append(
+                    f"SVR commit '{svr_data.get('git_commit')}' does not match HEAD '{head_commit}'"
+                )
+            if svr_data.get("summary", {}).get("overall_status") != "PASS":
+                violations.append(
+                    f"SVR overall_status is '{svr_data.get('summary', {}).get('overall_status')}' (expected PASS)"
+                )
+            passed_ids, passed_bin_stems = _build_passed_svr_index(svr_data)
+
+    # Check parent references, cycles, and DO-178C A-4.6 (every LLR must trace to an HLR).
     for r in reqs:
+        has_cycle = False
+        reaches_hlr = False
         if r.parent:
             if r.parent not in req_by_id:
                 violations.append(f"Requirement {r.id} references unknown parent '{r.parent}'")
             else:
                 seen_chain = {r.id}
-                cur = r.parent
+                cur: str | None = r.parent
                 while cur is not None:
                     if cur in seen_chain:
                         violations.append(f"Requirement hierarchy cycle detected involving '{r.id}'")
+                        has_cycle = True
                         break
                     seen_chain.add(cur)
-                    cur = req_by_id[cur].parent if cur in req_by_id else None
+                    parent_req = req_by_id.get(cur)
+                    if parent_req is None:
+                        break
+                    if parent_req.level == "HLR":
+                        reaches_hlr = True
+                    cur = parent_req.parent
+        if r.level == "LLR":
+            if not r.parent:
+                violations.append(
+                    f"LLR requirement {r.id} has no parent (DO-178C A-4.6 requires every LLR to trace to an HLR)"
+                )
+            elif r.parent in req_by_id and not has_cycle and not reaches_hlr:
+                violations.append(
+                    f"LLR requirement {r.id} parent chain does not trace to any HLR (DO-178C A-4.6)"
+                )
 
     source_files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
     test_files = resolve_project_files(manifest.root, tr.test_files, tr.test_exclude)
+
+    # R4: Include compiled sources AND executable headers (or all headers in header-only repos); reject 0/0.
+    compiled_src_rels = [
+        p.relative_to(root_res).as_posix() for p in source_files if p.suffix.lower() in COMPILED_EXTS
+    ]
+    header_src_rels = [
+        p.relative_to(root_res).as_posix()
+        for p in source_files
+        if p.suffix.lower() in HEADER_SOURCE_EXTS
+        and (not compiled_src_rels or _header_has_executable_code(p))
+    ]
+    tracked_src_rels = sorted(set(compiled_src_rels) | set(header_src_rels))
+    if not tracked_src_rels:
+        violations.append(
+            f"No traceable source or header files matched project.sources={list(manifest.project.sources)}"
+        )
 
     impl_links: list[TraceLink] = []
     for sp in source_files:
@@ -274,10 +445,13 @@ def run_trace_check(
                 continue
             rel = m.group(1).strip()
             ttypes = tuple(t.strip().lower() for t in m.group(2).split(",") if t.strip()) if m.group(2) else ("normal",)
+            tcase = m.group(3).strip() if m.group(3) and m.group(3).strip() else None
             if not (manifest.root / rel).is_file():
                 violations.append(f"Requirement {r.id} explicit verifies path not found: '{rel}'")
             else:
-                test_links.append(TraceLink(file=rel, line=0, req_id=r.id, kind="verifies", test_types=ttypes))
+                test_links.append(
+                    TraceLink(file=rel, line=0, req_id=r.id, kind="verifies", test_types=ttypes, test_case=tcase)
+                )
 
     # Validate zero dangling anchors & valid test types
     for lk in impl_links:
@@ -292,11 +466,7 @@ def run_trace_check(
 
     impl_by_req: dict[str, list[TraceLink]] = {r.id: [] for r in reqs}
     test_by_req: dict[str, list[TraceLink]] = {r.id: [] for r in reqs}
-    backward_sources: dict[str, set[str]] = {
-        p.relative_to(root_res).as_posix(): set()
-        for p in source_files
-        if p.suffix.lower() in COMPILED_EXTS
-    }
+    backward_sources: dict[str, set[str]] = {rel: set() for rel in tracked_src_rels}
     backward_tests: dict[str, set[str]] = {p.relative_to(root_res).as_posix(): set() for p in test_files}
 
     for lk in impl_links:
@@ -310,17 +480,40 @@ def run_trace_check(
         backward_tests.setdefault(lk.file, set()).add(lk.req_id)
 
     req_rows: list[dict[str, Any]] = []
+    hlr_test_required = 0
+    hlr_svr_verified = 0
+    llr_test_required = 0
+    llr_svr_verified = 0
+    total_svr_verified = 0
+
+    children_by_parent: dict[str, list[Requirement]] = {}
+    for r in reqs:
+        if r.parent:
+            children_by_parent.setdefault(r.parent, []).append(r)
+
     for r in reqs:
         r_impls = impl_by_req[r.id]
         r_tests = test_by_req[r.id]
         r_violations: list[str] = []
+        svr_passed: bool | None = None
 
-        if r.level in ("HLR", "LLR") and not r_impls:
+        has_impl_child_llr = (
+            r.level == "HLR"
+            and any(
+                c.level == "LLR" and bool(impl_by_req.get(c.id))
+                for c in children_by_parent.get(r.id, [])
+            )
+        )
+        if r.level in ("HLR", "LLR") and not r_impls and not has_impl_child_llr:
             msg = f"Requirement {r.id} ({r.level}) has no @implements implementation link"
             violations.append(msg)
             r_violations.append(msg)
 
         if "test" in r.verification:
+            if r.level == "HLR":
+                hlr_test_required += 1
+            elif r.level == "LLR":
+                llr_test_required += 1
             if not r_tests:
                 msg = f"Requirement {r.id} requires verification='test' but has no @verifies test link"
                 violations.append(msg)
@@ -332,6 +525,22 @@ def run_trace_check(
                         continue
                     if req_tt not in covered_types:
                         msg = f"Requirement {r.id} missing '{req_tt}' test verification tag"
+                        violations.append(msg)
+                        r_violations.append(msg)
+                if svr_data is not None:
+                    matched_pass = any(_link_matches_passed_svr(lk, passed_ids, passed_bin_stems) for lk in r_tests)
+                    svr_passed = matched_pass
+                    if matched_pass:
+                        total_svr_verified += 1
+                        if r.level == "HLR":
+                            hlr_svr_verified += 1
+                        elif r.level == "LLR":
+                            llr_svr_verified += 1
+                    else:
+                        msg = (
+                            f"Requirement {r.id} has no linked passing test case execution in SVR "
+                            f"(linked cases: {[lk.test_case or lk.file for lk in r_tests]})"
+                        )
                         violations.append(msg)
                         r_violations.append(msg)
 
@@ -349,20 +558,24 @@ def run_trace_check(
                 "spec_file": r.source_spec_file,
                 "implements": [{"file": lk.file, "line": lk.line} for lk in r_impls],
                 "verifies": [
-                    {"file": lk.file, "line": lk.line, "test_types": list(lk.test_types)} for lk in r_tests
+                    {
+                        "file": lk.file,
+                        "line": lk.line,
+                        "test_types": list(lk.test_types),
+                        "test_case": lk.test_case,
+                    }
+                    for lk in r_tests
                 ],
+                "svr_verified": svr_passed,
                 "status": "OK" if not r_violations else "GAP",
             }
         )
 
-    compiled_src_rels = [
-        p.relative_to(root_res).as_posix() for p in source_files if p.suffix.lower() in COMPILED_EXTS
-    ]
-    traced_compiled = [s for s in compiled_src_rels if backward_sources.get(s)]
+    traced_sources = [s for s in tracked_src_rels if backward_sources.get(s)]
     if tr.require_all_sources_traced:
-        for s in compiled_src_rels:
+        for s in tracked_src_rels:
             if not backward_sources.get(s):
-                violations.append(f"Compiled source file '{s}' has no @implements requirement trace anchor")
+                violations.append(f"Source/header file '{s}' has no @implements requirement trace anchor")
 
     test_rels = [p.relative_to(root_res).as_posix() for p in test_files]
     traced_tests = [t for t in test_rels if backward_tests.get(t)]
@@ -372,9 +585,9 @@ def run_trace_check(
                 violations.append(f"Test file '{t}' has no @verifies requirement trace anchor")
 
     rtm: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "project": manifest.project.name,
-        "git_commit": get_git_commit(manifest.root),
+        "git_commit": head_commit,
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": {
             "total_requirements": len(reqs),
@@ -383,10 +596,18 @@ def run_trace_check(
             "con_count": sum(1 for r in reqs if r.level == "CON"),
             "total_impl_links": len(impl_links),
             "total_test_links": len(test_links),
+            "tracked_source_files": len(tracked_src_rels),
             "compiled_source_files": len(compiled_src_rels),
-            "traced_source_files": len(traced_compiled),
+            "header_source_files": len(header_src_rels),
+            "traced_source_files": len(traced_sources),
             "total_test_files": len(test_rels),
             "traced_test_files": len(traced_tests),
+            "svr_attached": svr_data is not None,
+            "svr_verified_requirements": total_svr_verified,
+            "hlr_test_required": hlr_test_required,
+            "hlr_svr_verified": hlr_svr_verified,
+            "llr_test_required": llr_test_required,
+            "llr_svr_verified": llr_svr_verified,
             "violation_count": len(violations),
         },
         "requirements": req_rows,
@@ -401,7 +622,7 @@ def run_trace_check(
     print(
         f"[TRACE] {manifest.project.name}: {len(reqs)} reqs "
         f"(HLR={rtm['summary']['hlr_count']}, LLR={rtm['summary']['llr_count']}, CON={rtm['summary']['con_count']}) | "
-        f"sources={len(traced_compiled)}/{len(compiled_src_rels)} | "
+        f"sources={len(traced_sources)}/{len(tracked_src_rels)} | "
         f"tests={len(traced_tests)}/{len(test_rels)} | "
         f"violations={len(violations)}"
     )

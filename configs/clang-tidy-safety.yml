@@ -1,12 +1,18 @@
-# SFWA Organization Baseline: MISRA C++:2023-Aligned clang-tidy Profile
+# SFWA Organization Baseline: C++17/C++20 Safety-Oriented clang-tidy Profile
 #
 # Single source of truth for all SFWA on-device C++17/C++20 repositories.
 # Consumer repos should NOT hand-edit `.clang-tidy`; run `sfwa-qa sync` to
 # materialize a repo-local `.clang-tidy` and enforce zero drift via
 # `sfwa-qa check-sync` in CI.
 #
+# IMPORTANT: This profile is a safety-oriented clang-tidy baseline (bugprone,
+# cert, performance, clang-analyzer, selected hicpp and cppcoreguidelines
+# checks) supplemented by sfwa/qa's deterministic preprocessor and DO-332 AST
+# checks. It is NOT a certified MISRA C++:2023 checker. See
+# `configs/misra-cpp2023-coverage-matrix.md` for rule-by-rule coverage and gaps.
+#
 # Intentional per-repo deviations belong in `docs/misra_deviations.toml` with
-# documented rationale and mitigation (MISRA Compliance:2020).
+# documented rationale, mitigation, and reviewer approval (MISRA Compliance:2020).
 ---
 Checks: >
   -*,

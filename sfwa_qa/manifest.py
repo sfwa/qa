@@ -11,9 +11,41 @@ from typing import Any
 VALID_LANGUAGES = frozenset({"c99", "c11", "c17", "c++17", "c++20"})
 VALID_MODES = frozenset({"strict", "ratchet"})
 VALID_COVERAGE_RUNNERS = frozenset({"ctest", "executable_target", "cmake_target"})
-VALID_C_STANDARDS = frozenset({"none", "c2012", "c2023"})
-VALID_CPP_STANDARDS = frozenset({"none", "cpp2023"})
+VALID_C_STANDARDS = frozenset({"none", "c2012"})
+VALID_CPP_STANDARDS = frozenset({"none", "clang-tidy-safety", "external-cpp2023"})
 VALID_HOST_COMPILERS = frozenset({"gcc", "clang"})
+
+# Official MISRA C:2012 (+ Amendment 1/2) Mandatory rules — cannot be deviated
+# under MISRA Compliance:2020.
+MISRA_C_2012_MANDATORY_RULES: frozenset[str] = frozenset(
+    {
+        "9.1",
+        "12.5",
+        "13.6",
+        "17.3",
+        "17.4",
+        "17.6",
+        "19.1",
+        "21.13",
+        "21.17",
+        "21.18",
+        "21.19",
+        "21.20",
+        "22.2",
+        "22.4",
+        "22.5",
+        "22.6",
+    }
+)
+
+
+def is_mandatory_misra_rule(rule_id: str) -> bool:
+    """Return True if `rule_id` refers to a Mandatory MISRA C:2012 rule."""
+    norm = rule_id.strip().lower()
+    for prefix in ("misra-c2012-", "misra-c2023-", "misra-c-"):
+        if norm.startswith(prefix):
+            return norm[len(prefix) :] in MISRA_C_2012_MANDATORY_RULES
+    return False
 
 
 class ManifestError(ValueError):
@@ -70,6 +102,7 @@ class CoverageConfig:
     objects: tuple[str, ...] = ()
     ctest_regex: str | None = None
     mcdc: bool = True
+    min_region: float | None = 100.0
     min_line: float | None = 100.0
     min_branch: float | None = 100.0
     min_mcdc: float | None = 100.0
@@ -77,6 +110,7 @@ class CoverageConfig:
     baseline_md: str | None = "docs/coverage_baseline.md"
     cmake_args: tuple[str, ...] = ()
     require_all_sources_mapped: bool = True
+    check_uninstantiated_templates: bool = True
     configs: tuple[CoverageMatrixEntry, ...] = (CoverageMatrixEntry(name="default"),)
 
 
@@ -92,6 +126,10 @@ class MisraConfig:
     cmake_args: tuple[str, ...] = ()
     header_filter_extra: tuple[str, ...] = ()
     fail_on_stale_deviations: bool = True
+    require_all_sources_analyzed: bool = True
+    cppcheck_platform: str = "auto"
+    fail_on_loose_baseline: bool = False
+    external_cpp_checker: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -133,8 +171,11 @@ class EmbeddedConfig:
 class ResourcesConfig:
     enabled: bool = False
     size_tool: str = "arm-none-eabi-size"
+    readelf_tool: str = "arm-none-eabi-readelf"
     forbid_dynamic_stack: bool = True
+    forbid_recursion: bool = True
     max_function_stack_bytes: int | None = None
+    max_call_path_stack_bytes: int | None = None
     max_text_bytes: int | None = None
     max_rodata_bytes: int | None = None
     max_data_bytes: int | None = None
@@ -188,7 +229,8 @@ class TargetTestConfig:
     test_sources: tuple[str, ...] = ()
     library_targets: tuple[str, ...] = ()
     include_dirs: tuple[str, ...] = ("include",)
-    trap_unaligned: bool = True
+    trap_unaligned: bool = False
+    trap_div_zero: bool = True
     use_rdimon: bool = True
     max_stack_hwm_bytes: int | None = None
     timeout_seconds: int = 60
@@ -249,14 +291,13 @@ class Deviation:
     files: tuple[str, ...]
     rationale: str
     mitigation: str
-    approved_by: str = ""
+    approved_by: str
     lines: tuple[int, ...] = ()
     message_contains: str | None = None
     allow_unused: bool = False
-    global_clang_tidy_disable: bool = False
 
     def matches(self, rel_file: str, rule_id: str, line: int | None, message: str) -> bool:
-        if not fnmatch.fnmatchcase(rule_id, self.rule):
+        if rule_id != self.rule:
             return False
         if not any(fnmatch.fnmatchcase(rel_file, pat) for pat in self.files):
             return False
@@ -382,6 +423,9 @@ def load_manifest(manifest_path: Path) -> Manifest:
         objects=_as_str_tuple(cov_raw.get("objects"), "coverage.objects"),
         ctest_regex=_as_opt_str(cov_raw.get("ctest_regex"), "coverage.ctest_regex"),
         mcdc=bool(cov_raw.get("mcdc", True)),
+        min_region=_as_opt_float(
+            cov_raw.get("min_region", 100.0 if cov_mode == "strict" else None), "coverage.min_region"
+        ),
         min_line=_as_opt_float(cov_raw.get("min_line", 100.0 if cov_mode == "strict" else None), "coverage.min_line"),
         min_branch=_as_opt_float(
             cov_raw.get("min_branch", 100.0 if cov_mode == "strict" else None), "coverage.min_branch"
@@ -391,6 +435,7 @@ def load_manifest(manifest_path: Path) -> Manifest:
         baseline_md=_as_opt_str(cov_raw.get("baseline_md", "docs/coverage_baseline.md"), "coverage.baseline_md"),
         cmake_args=_as_str_tuple(cov_raw.get("cmake_args"), "coverage.cmake_args"),
         require_all_sources_mapped=bool(cov_raw.get("require_all_sources_mapped", True)),
+        check_uninstantiated_templates=bool(cov_raw.get("check_uninstantiated_templates", True)),
         configs=tuple(cov_configs),
     )
 
@@ -401,11 +446,23 @@ def load_manifest(manifest_path: Path) -> Manifest:
     if misra_mode not in VALID_MODES:
         raise ManifestError(f"Invalid misra.mode {misra_mode!r} (valid: {sorted(VALID_MODES)})")
     c_std = misra_raw.get("c_standard", "c2012" if project.has_c else "none")
-    cpp_std = misra_raw.get("cpp_standard", "cpp2023" if project.has_cpp else "none")
+    cpp_std = misra_raw.get("cpp_standard", "clang-tidy-safety" if project.has_cpp else "none")
+    if c_std == "c2023":
+        raise ManifestError(
+            "misra.c_standard='c2023' is not supported by open-source cppcheck (which checks MISRA C:2012 only). "
+            "Use 'c2012' or 'none'."
+        )
     if c_std not in VALID_C_STANDARDS:
         raise ManifestError(f"Invalid misra.c_standard {c_std!r} (valid: {sorted(VALID_C_STANDARDS)})")
+    if cpp_std == "cpp2023":
+        raise ManifestError(
+            "misra.cpp_standard='cpp2023' has been renamed because the built-in clang-tidy baseline is not a "
+            "certified MISRA C++:2023 checker. Use 'clang-tidy-safety' (DO-178C A-5.4 capped at PARTIAL; see "
+            "configs/misra-cpp2023-coverage-matrix.md) or 'external-cpp2023' with misra.external_cpp_checker."
+        )
     if cpp_std not in VALID_CPP_STANDARDS:
         raise ManifestError(f"Invalid misra.cpp_standard {cpp_std!r} (valid: {sorted(VALID_CPP_STANDARDS)})")
+    external_cpp_checker = _as_str_tuple(misra_raw.get("external_cpp_checker"), "misra.external_cpp_checker")
     misra = MisraConfig(
         enabled=bool(misra_raw.get("enabled", True)),
         mode=misra_mode,
@@ -417,9 +474,17 @@ def load_manifest(manifest_path: Path) -> Manifest:
         cmake_args=_as_str_tuple(misra_raw.get("cmake_args"), "misra.cmake_args"),
         header_filter_extra=_as_str_tuple(misra_raw.get("header_filter_extra"), "misra.header_filter_extra"),
         fail_on_stale_deviations=bool(misra_raw.get("fail_on_stale_deviations", True)),
+        require_all_sources_analyzed=bool(misra_raw.get("require_all_sources_analyzed", True)),
+        cppcheck_platform=_as_opt_str(misra_raw.get("cppcheck_platform"), "misra.cppcheck_platform") or "auto",
+        fail_on_loose_baseline=bool(misra_raw.get("fail_on_loose_baseline", False)),
+        external_cpp_checker=external_cpp_checker,
     )
     if misra.enabled and misra.mode == "ratchet" and not misra.baseline:
         raise ManifestError("misra.mode='ratchet' requires 'misra.baseline' path")
+    if misra.enabled and misra.cpp_standard == "external-cpp2023" and not misra.external_cpp_checker:
+        raise ManifestError(
+            "misra.cpp_standard='external-cpp2023' requires non-empty 'misra.external_cpp_checker' command"
+        )
 
     host_raw = data.get("host_tests", {})
     if not isinstance(host_raw, dict):
@@ -500,9 +565,14 @@ def load_manifest(manifest_path: Path) -> Manifest:
     resources = ResourcesConfig(
         enabled=bool(res_raw.get("enabled", embedded.enabled)),
         size_tool=_as_opt_str(res_raw.get("size_tool"), "resources.size_tool") or "arm-none-eabi-size",
+        readelf_tool=_as_opt_str(res_raw.get("readelf_tool"), "resources.readelf_tool") or "arm-none-eabi-readelf",
         forbid_dynamic_stack=bool(res_raw.get("forbid_dynamic_stack", True)),
+        forbid_recursion=bool(res_raw.get("forbid_recursion", True)),
         max_function_stack_bytes=_opt_nonneg_int(
             res_raw.get("max_function_stack_bytes"), "resources.max_function_stack_bytes"
+        ),
+        max_call_path_stack_bytes=_opt_nonneg_int(
+            res_raw.get("max_call_path_stack_bytes"), "resources.max_call_path_stack_bytes"
         ),
         max_text_bytes=_opt_nonneg_int(res_raw.get("max_text_bytes"), "resources.max_text_bytes"),
         max_rodata_bytes=_opt_nonneg_int(res_raw.get("max_rodata_bytes"), "resources.max_rodata_bytes"),
@@ -557,7 +627,8 @@ def load_manifest(manifest_path: Path) -> Manifest:
         test_sources=_as_str_tuple(tt_raw.get("test_sources"), "target_test.test_sources"),
         library_targets=_as_str_tuple(tt_raw.get("library_targets"), "target_test.library_targets"),
         include_dirs=_as_str_tuple(tt_raw.get("include_dirs"), "target_test.include_dirs") or ("include",),
-        trap_unaligned=bool(tt_raw.get("trap_unaligned", True)),
+        trap_unaligned=bool(tt_raw.get("trap_unaligned", False)),
+        trap_div_zero=bool(tt_raw.get("trap_div_zero", True)),
         use_rdimon=bool(tt_raw.get("use_rdimon", True)),
         max_stack_hwm_bytes=_opt_nonneg_int(tt_raw.get("max_stack_hwm_bytes"), "target_test.max_stack_hwm_bytes"),
         timeout_seconds=int(tt_raw.get("timeout_seconds", 60)),
@@ -637,6 +708,17 @@ def validate_safety_manual(path: Path) -> None:
         )
 
 
+def _is_repo_wide_file_pattern(pattern: str) -> bool:
+    norm = pattern.strip().lstrip("./")
+    if not norm:
+        return True
+    if norm in ("*", "**", "**/*", "*/*", "*.*"):
+        return True
+    if norm.startswith("**/") or norm.startswith("*/"):
+        return True
+    return all(ch in "*?/.[]" for ch in norm)
+
+
 def load_deviations(path: Path) -> tuple[Deviation, ...]:
     if not path.is_file():
         raise ManifestError(f"MISRA deviation manifest not found: {path}")
@@ -657,15 +739,37 @@ def load_deviations(path: Path) -> tuple[Deviation, ...]:
     for idx, item in enumerate(raw_list):
         if not isinstance(item, dict):
             raise ManifestError(f"{path}: deviation[{idx}] must be a table")
+        if item.get("global_clang_tidy_disable"):
+            raise ManifestError(
+                f"{path}: deviation[{idx}] sets forbidden 'global_clang_tidy_disable = true'; "
+                "deviations must scope to specific files and rules rather than disabling checks repo-wide"
+            )
         dev_id = _as_opt_str(item.get("id"), f"deviation[{idx}].id")
         rule = _as_opt_str(item.get("rule"), f"deviation[{idx}].rule")
         rationale = _as_opt_str(item.get("rationale"), f"deviation[{idx}].rationale")
         mitigation = _as_opt_str(item.get("mitigation"), f"deviation[{idx}].mitigation")
+        approved_by = _as_opt_str(item.get("approved_by"), f"deviation[{idx}].approved_by")
         files = _as_str_tuple(item.get("files"), f"deviation[{idx}].files", required=True)
-        if not dev_id or not rule or not rationale or not mitigation:
+        if not dev_id or not rule or not rationale or not mitigation or not approved_by:
             raise ManifestError(
-                f"{path}: deviation[{idx}] requires non-empty id, rule, files, rationale, and mitigation"
+                f"{path}: deviation[{idx}] requires non-empty id, rule, files, rationale, mitigation, and approved_by"
             )
+        if any(ch in rule for ch in "*?[]"):
+            raise ManifestError(
+                f"{path}: deviation[{idx}] ({dev_id}) rule {rule!r} must be an exact rule identifier "
+                "(wildcards are forbidden)"
+            )
+        if is_mandatory_misra_rule(rule):
+            raise ManifestError(
+                f"{path}: deviation[{idx}] ({dev_id}) attempts to deviate Mandatory MISRA rule {rule!r}, "
+                "which is forbidden under MISRA Compliance:2020"
+            )
+        for fpat in files:
+            if _is_repo_wide_file_pattern(fpat):
+                raise ManifestError(
+                    f"{path}: deviation[{idx}] ({dev_id}) uses forbidden repo-wide file pattern {fpat!r}; "
+                    "scope deviations to specific source files or subdirectories"
+                )
         if dev_id in seen_ids:
             raise ManifestError(f"{path}: duplicate deviation id {dev_id!r}")
         seen_ids.add(dev_id)
@@ -686,11 +790,10 @@ def load_deviations(path: Path) -> tuple[Deviation, ...]:
                 files=files,
                 rationale=rationale,
                 mitigation=mitigation,
-                approved_by=_as_opt_str(item.get("approved_by"), f"deviation[{idx}].approved_by") or "",
+                approved_by=approved_by,
                 lines=lines,
                 message_contains=_as_opt_str(item.get("message_contains"), f"deviation[{idx}].message_contains"),
                 allow_unused=bool(item.get("allow_unused", False)),
-                global_clang_tidy_disable=bool(item.get("global_clang_tidy_disable", False)),
             )
         )
     return tuple(out)

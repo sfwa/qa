@@ -12,6 +12,7 @@ on:
         description: "Pinned multi-arch SFWA QA toolchain container image (with @sha256 digest)"
         type: string
         required: false
+        # Updated to the 0.2.0 multi-arch image digest when release-toolchain.yml publishes 0.2.0.
         default: "ghcr.io/sfwa/qa-toolchain@sha256:795674b4f8840ee33b678b54f9aaad021076b9505477d720489366c83c4384bb"
       run_sync_check:
         description: "Validate manifest, safety manual, and synced IDE configs"
@@ -19,12 +20,12 @@ on:
         required: false
         default: true
       run_coverage:
-        description: "Run Clang source-based coverage + MC/DC gate"
+        description: "Run Clang source-based coverage (region/line/branch/MC/DC) and coupling gates"
         type: boolean
         required: false
         default: true
       run_misra:
-        description: "Run MISRA-C (cppcheck), MISRA-C++ (clang-tidy), and structural verification"
+        description: "Run MISRA-C:2012 (cppcheck), C++ safety (clang-tidy / external), and structural checks"
         type: boolean
         required: false
         default: true
@@ -34,12 +35,17 @@ on:
         required: false
         default: true
       run_embedded:
-        description: "Run bare-metal cross-compile, forbidden-symbol verification, and -fstack-usage resource bounds"
+        description: "Run bare-metal cross-compile, forbidden-symbol, stack/call-graph resource, QEMU target-test, and DO-332 gates"
         type: boolean
         required: false
         default: true
       run_release_pack:
-        description: "Assemble and upload Pre-Qualification Data Package (QDP: SCI, VDD, OPR, evidence, SHA256SUMS)"
+        description: "Assemble and upload Pre-Qualification Data Package (QDP: SCI, VDD, OPR, evidence, scorecard, SHA256SUMS)"
+        type: boolean
+        required: false
+        default: true
+      scorecard_fail_on_missing:
+        description: "Fail CI if any pre-qualifiable DO-178C Annex A objective is MISSING in the scorecard"
         type: boolean
         required: false
         default: true
@@ -64,7 +70,7 @@ on:
         required: false
         default: '[{"label":"x86_64","runner":"ubuntu-24.04"},{"label":"arm64","runner":"ubuntu-24.04-arm"}]'
       embedded_runner:
-        description: "Runner label for bare-metal cross-compile and resource analysis job"
+        description: "Runner label for bare-metal cross-compile, resource, QEMU, and DO-332 analysis job"
         type: string
         required: false
         default: "ubuntu-24.04"
@@ -79,35 +85,43 @@ jobs:
     name: Policy, safety manual & config sync check
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      trace_enabled: ${{ steps.gates.outputs.trace_enabled }}
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Inspect enabled gates in manifest
+        id: gates
+        env:
+          SFWA_QA_MANIFEST: ${{ inputs.manifest }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from pathlib import Path
+          from sfwa_qa.manifest import load_manifest
+          m = load_manifest(Path(os.environ["SFWA_QA_MANIFEST"]))
+          print(f"trace_enabled={'true' if m.trace.enabled else 'false'}")
+          PY
+
       - name: Validate manifest, deviation schemas, and AC 20-148 safety manual
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: validate
-          manifest: ${{ inputs.manifest }}
-          install-tools: never
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" validate
+
       - name: Verify synced IDE configs have not drifted
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: check-sync
-          manifest: ${{ inputs.manifest }}
-          install-tools: never
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" check-sync
+
       - name: Verify bidirectional requirements traceability (RTM)
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: trace
-          manifest: ${{ inputs.manifest }}
-          install-tools: never
-          args: "--out-dir build-trace/trace"
+        if: ${{ steps.gates.outputs.trace_enabled == 'true' }}
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" trace --out-dir build-trace/trace
+
       - name: Upload RTM artifacts
-        uses: actions/upload-artifact@v4
+        if: ${{ steps.gates.outputs.trace_enabled == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-trace
           path: build-trace/trace/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
 
   coverage:
@@ -115,6 +129,8 @@ jobs:
     name: Coverage & MC/DC gate (${{ matrix.platform.label }}, ${{ matrix.config }})
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 20
+    outputs:
+      coupling_enabled: ${{ steps.gates.outputs.coupling_enabled }}
     strategy:
       fail-fast: false
       matrix:
@@ -123,17 +139,27 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Run Clang coverage & MC/DC gate
-        id: cov
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: coverage
-          manifest: ${{ inputs.manifest }}
-          toolchain: coverage
-          install-tools: never
-          args: "--config ${{ matrix.config }} --build-dir build-coverage-${{ matrix.config }} --no-html"
+      - name: Inspect enabled gates in manifest
+        id: gates
+        env:
+          SFWA_QA_MANIFEST: ${{ inputs.manifest }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from pathlib import Path
+          from sfwa_qa.manifest import load_manifest
+          m = load_manifest(Path(os.environ["SFWA_QA_MANIFEST"]))
+          print(f"coupling_enabled={'true' if m.coupling.enabled else 'false'}")
+          PY
+
+      - name: Run Clang coverage (region/line/branch/MC/DC) gate
+        run: |
+          sfwa-qa --manifest "${{ inputs.manifest }}" coverage \
+            --config "${{ matrix.config }}" \
+            --build-dir "build-coverage-${{ matrix.config }}" \
+            --no-html
 
       - name: Verify offline --from-dir analysis without toolchain
         if: ${{ inputs.verify_offline_from_dir }}
@@ -144,42 +170,68 @@ jobs:
             --config "${{ matrix.config }}" \
             --from-dir "build-coverage-${{ matrix.config }}/coverage"
 
-      - name: Analyze cross-module Data & Control Coupling against dynamic coverage
-        if: ${{ matrix.platform.label == 'x86_64' && matrix.config == 'default' }}
-        uses: sfwa/qa@v0.1.1
+      - name: Upload live coverage artifacts
+        if: ${{ matrix.platform.label == fromJSON(inputs.coverage_runners)[0].label && matrix.config == fromJSON(inputs.coverage_configs)[0] }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          command: coupling
-          manifest: ${{ inputs.manifest }}
-          toolchain: coupling
-          install-tools: never
-          args: "--coverage-dir build-coverage-${{ matrix.config }}/coverage --out-dir build-coupling/coupling"
+          name: prequal-coverage
+          path: build-coverage-${{ matrix.config }}/coverage/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Analyze cross-module Data & Control Coupling against call-site dynamic coverage
+        if: ${{ steps.gates.outputs.coupling_enabled == 'true' && matrix.platform.label == fromJSON(inputs.coverage_runners)[0].label && matrix.config == fromJSON(inputs.coverage_configs)[0] }}
+        run: |
+          sfwa-qa --manifest "${{ inputs.manifest }}" coupling \
+            --coverage-dir "build-coverage-${{ matrix.config }}/coverage" \
+            --out-dir build-coupling/coupling
 
       - name: Upload Data & Control Coupling artifacts
-        if: ${{ matrix.platform.label == 'x86_64' && matrix.config == 'default' }}
-        uses: actions/upload-artifact@v4
+        if: ${{ steps.gates.outputs.coupling_enabled == 'true' && matrix.platform.label == fromJSON(inputs.coverage_runners)[0].label && matrix.config == fromJSON(inputs.coverage_configs)[0] }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-coupling
           path: build-coupling/coupling/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
 
   misra:
     if: ${{ inputs.run_misra }}
-    name: MISRA-C/C++ verification
+    name: MISRA-C:2012 & C++ safety verification
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      misra_enabled: ${{ steps.gates.outputs.misra_enabled }}
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Run MISRA-C, MISRA-C++, and structural checks
-        uses: sfwa/qa@v0.1.1
+      - name: Inspect enabled gates in manifest
+        id: gates
+        env:
+          SFWA_QA_MANIFEST: ${{ inputs.manifest }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from pathlib import Path
+          from sfwa_qa.manifest import load_manifest
+          m = load_manifest(Path(os.environ["SFWA_QA_MANIFEST"]))
+          print(f"misra_enabled={'true' if m.misra.enabled else 'false'}")
+          PY
+
+      - name: Run MISRA-C:2012, C++ safety, and structural checks
+        if: ${{ steps.gates.outputs.misra_enabled == 'true' }}
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" misra --out-dir build-misra/misra
+
+      - name: Upload MISRA & static-analysis artifacts
+        if: ${{ steps.gates.outputs.misra_enabled == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          command: misra
-          manifest: ${{ inputs.manifest }}
-          toolchain: misra
-          install-tools: never
+          name: prequal-misra
+          path: build-misra/misra/
+          if-no-files-found: error
+          retention-days: 30
 
   host-tests:
     if: ${{ inputs.run_host_tests }}
@@ -193,33 +245,22 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build and run host compiler matrix
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: host-tests
-          manifest: ${{ inputs.manifest }}
-          toolchain: host-tests
-          install-tools: never
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" host-tests
 
       - name: Generate structured Software Verification Results (SVR)
-        if: ${{ matrix.platform.label == 'x86_64' }}
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: test-report
-          manifest: ${{ inputs.manifest }}
-          toolchain: host-tests
-          install-tools: never
-          args: "--out-dir build-svr/svr"
+        if: ${{ matrix.platform.label == fromJSON(inputs.host_runners)[0].label }}
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" test-report --out-dir build-svr/svr
 
       - name: Upload SVR artifacts
-        if: ${{ matrix.platform.label == 'x86_64' }}
-        uses: actions/upload-artifact@v4
+        if: ${{ matrix.platform.label == fromJSON(inputs.host_runners)[0].label }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-svr
           path: build-svr/svr/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
 
   embedded:
@@ -227,73 +268,78 @@ jobs:
     name: Bare-metal cross-compile, QEMU target tests, resources & DO-332
     runs-on: ${{ inputs.embedded_runner }}
     timeout-minutes: 20
+    outputs:
+      embedded_enabled: ${{ steps.gates.outputs.embedded_enabled }}
+      resources_enabled: ${{ steps.gates.outputs.resources_enabled }}
+      target_test_enabled: ${{ steps.gates.outputs.target_test_enabled }}
+      do332_enabled: ${{ steps.gates.outputs.do332_enabled }}
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Inspect enabled gates in manifest
+        id: gates
+        env:
+          SFWA_QA_MANIFEST: ${{ inputs.manifest }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from pathlib import Path
+          from sfwa_qa.manifest import load_manifest
+          m = load_manifest(Path(os.environ["SFWA_QA_MANIFEST"]))
+          print(f"embedded_enabled={'true' if m.embedded.enabled else 'false'}")
+          print(f"resources_enabled={'true' if m.resources.enabled else 'false'}")
+          print(f"target_test_enabled={'true' if m.target_test.enabled else 'false'}")
+          print(f"do332_enabled={'true' if m.do332.enabled else 'false'}")
+          PY
 
       - name: Cross-compile and verify forbidden symbols
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: embedded
-          manifest: ${{ inputs.manifest }}
-          toolchain: embedded
-          install-tools: never
+        if: ${{ steps.gates.outputs.embedded_enabled == 'true' }}
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" embedded
 
-      - name: Measure static stack usage (-fstack-usage) and Flash/RAM footprint
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: resources
-          manifest: ${{ inputs.manifest }}
-          toolchain: embedded
-          install-tools: never
-          args: "--out-dir build-resources/resources"
+      - name: Measure call-graph stack depth (-fcallgraph-info=su) and Flash/RAM footprint
+        if: ${{ steps.gates.outputs.resources_enabled == 'true' }}
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" resources --out-dir build-resources/resources
 
       - name: Run bare-metal target tests (QEMU Cortex-M / custom target)
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: target-test
-          manifest: ${{ inputs.manifest }}
-          toolchain: target-test
-          install-tools: never
-          args: "--out-dir build-target-svr/target_svr"
+        if: ${{ steps.gates.outputs.target_test_enabled == 'true' }}
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" target-test --out-dir build-target-svr/target_svr
 
       - name: Run DO-332 OOT inventory and deactivated-code audit
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: do332
-          manifest: ${{ inputs.manifest }}
-          toolchain: do332
-          install-tools: never
-          args: "--out-dir build-do332/do332"
+        if: ${{ steps.gates.outputs.do332_enabled == 'true' }}
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" do332 --out-dir build-do332/do332
 
       - name: Upload static resource & stack usage artifacts
-        uses: actions/upload-artifact@v4
+        if: ${{ steps.gates.outputs.resources_enabled == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-resources
           path: build-resources/resources/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
 
       - name: Upload target execution SVR artifacts
-        uses: actions/upload-artifact@v4
+        if: ${{ steps.gates.outputs.target_test_enabled == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-target-svr
           path: build-target-svr/target_svr/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
 
       - name: Upload DO-332 & deactivated-code audit artifacts
-        uses: actions/upload-artifact@v4
+        if: ${{ steps.gates.outputs.do332_enabled == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-do332
           path: build-do332/do332/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
 
   release-pack:
-    if: ${{ !cancelled() && inputs.run_release_pack && !contains(needs.*.result, 'failure') }}
-    needs: [policy-sync, coverage, host-tests, embedded]
+    if: ${{ !cancelled() && inputs.run_release_pack && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+    needs: [policy-sync, coverage, misra, host-tests, embedded]
     name: Pre-Qualification Data Package (QDP) & DO-178C Scorecard
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -302,87 +348,122 @@ jobs:
     env:
       SFWA_QA_IMAGE_DIGEST: ${{ inputs.toolchain_image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Download RTM artifacts
-        if: ${{ inputs.run_sync_check }}
-        uses: actions/download-artifact@v4
+        if: ${{ inputs.run_sync_check && needs.policy-sync.outputs.trace_enabled == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: prequal-trace
           path: qdp-inputs/trace
-        continue-on-error: true
 
-      - name: Download SVR artifacts
-        if: ${{ inputs.run_host_tests }}
-        uses: actions/download-artifact@v4
+      - name: Download live coverage artifacts
+        if: ${{ inputs.run_coverage }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: prequal-svr
-          path: qdp-inputs/svr
-        continue-on-error: true
-
-      - name: Download target SVR artifacts
-        if: ${{ inputs.run_embedded }}
-        uses: actions/download-artifact@v4
-        with:
-          name: prequal-target-svr
-          path: qdp-inputs/target_svr
-        continue-on-error: true
-
-      - name: Download resource artifacts
-        if: ${{ inputs.run_embedded }}
-        uses: actions/download-artifact@v4
-        with:
-          name: prequal-resources
-          path: qdp-inputs/resources
-        continue-on-error: true
+          name: prequal-coverage
+          path: qdp-inputs/coverage
 
       - name: Download coupling artifacts
-        if: ${{ inputs.run_coverage }}
-        uses: actions/download-artifact@v4
+        if: ${{ inputs.run_coverage && needs.coverage.outputs.coupling_enabled == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: prequal-coupling
           path: qdp-inputs/coupling
-        continue-on-error: true
+
+      - name: Download MISRA artifacts
+        if: ${{ inputs.run_misra && needs.misra.outputs.misra_enabled == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prequal-misra
+          path: qdp-inputs/misra
+
+      - name: Download SVR artifacts
+        if: ${{ inputs.run_host_tests }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prequal-svr
+          path: qdp-inputs/svr
+
+      - name: Download resource artifacts
+        if: ${{ inputs.run_embedded && needs.embedded.outputs.resources_enabled == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prequal-resources
+          path: qdp-inputs/resources
+
+      - name: Download target SVR artifacts
+        if: ${{ inputs.run_embedded && needs.embedded.outputs.target_test_enabled == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prequal-target-svr
+          path: qdp-inputs/target_svr
 
       - name: Download DO-332 artifacts
-        if: ${{ inputs.run_embedded }}
-        uses: actions/download-artifact@v4
+        if: ${{ inputs.run_embedded && needs.embedded.outputs.do332_enabled == 'true' }}
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: prequal-do332
           path: qdp-inputs/do332
-        continue-on-error: true
+
+      - name: Verify requirement-to-SVR test-case execution linkage
+        if: ${{ inputs.run_sync_check && needs.policy-sync.outputs.trace_enabled == 'true' && inputs.run_host_tests }}
+        run: |
+          sfwa-qa --manifest "${{ inputs.manifest }}" trace \
+            --svr-dir qdp-inputs/svr \
+            --out-dir qdp-inputs/trace
 
       - name: Generate initial SCI for scorecard evaluation
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: release-pack
-          manifest: ${{ inputs.manifest }}
-          install-tools: never
-          args: "--out-dir build-qdp"
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" release-pack --out-dir build-qdp
 
-      - name: Generate DO-178C Annex A Pre-Qualification Scorecard
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: scorecard
-          manifest: ${{ inputs.manifest }}
-          install-tools: never
-          args: "--out-dir qdp-inputs/scorecard --trace-dir qdp-inputs/trace --svr-dir qdp-inputs/svr --target-svr-dir qdp-inputs/target_svr --resources-dir qdp-inputs/resources --coupling-dir qdp-inputs/coupling --do332-dir qdp-inputs/do332 --qdp-dir build-qdp"
+      - name: Generate DO-178C Annex A Pre-Qualification Scorecard (all 71 objectives)
+        env:
+          FAIL_ON_MISSING: ${{ inputs.scorecard_fail_on_missing }}
+        run: |
+          set -euo pipefail
+          args=(
+            --out-dir qdp-inputs/scorecard
+            --qdp-dir build-qdp
+          )
+          [ -d qdp-inputs/coverage ] && args+=(--coverage-dir qdp-inputs/coverage)
+          [ -d qdp-inputs/misra ] && args+=(--misra-dir qdp-inputs/misra)
+          [ -d qdp-inputs/trace ] && args+=(--trace-dir qdp-inputs/trace)
+          [ -d qdp-inputs/svr ] && args+=(--svr-dir qdp-inputs/svr)
+          [ -d qdp-inputs/target_svr ] && args+=(--target-svr-dir qdp-inputs/target_svr)
+          [ -d qdp-inputs/resources ] && args+=(--resources-dir qdp-inputs/resources)
+          [ -d qdp-inputs/coupling ] && args+=(--coupling-dir qdp-inputs/coupling)
+          [ -d qdp-inputs/do332 ] && args+=(--do332-dir qdp-inputs/do332)
+          if [ "$FAIL_ON_MISSING" = "true" ]; then
+            args+=(--fail-on-missing)
+          fi
+          sfwa-qa --manifest "${{ inputs.manifest }}" scorecard "${args[@]}"
 
       - name: Assemble final Pre-Qualification Data Package (SCI, VDD, OPR, evidence, scorecard, SHA256SUMS)
-        uses: sfwa/qa@v0.1.1
-        with:
-          command: release-pack
-          manifest: ${{ inputs.manifest }}
-          install-tools: never
-          args: "--out-dir build-qdp --tarball build-qdp.tar.gz --trace-dir qdp-inputs/trace --svr-dir qdp-inputs/svr --target-svr-dir qdp-inputs/target_svr --resources-dir qdp-inputs/resources --coupling-dir qdp-inputs/coupling --do332-dir qdp-inputs/do332 --scorecard-dir qdp-inputs/scorecard"
+        run: |
+          set -euo pipefail
+          args=(
+            --out-dir build-qdp
+            --tarball build-qdp.tar.gz
+            --scorecard-dir qdp-inputs/scorecard
+          )
+          [ -d qdp-inputs/coverage ] && args+=(--coverage-dir qdp-inputs/coverage)
+          [ -d qdp-inputs/misra ] && args+=(--misra-dir qdp-inputs/misra)
+          [ -d qdp-inputs/trace ] && args+=(--trace-dir qdp-inputs/trace)
+          [ -d qdp-inputs/svr ] && args+=(--svr-dir qdp-inputs/svr)
+          [ -d qdp-inputs/target_svr ] && args+=(--target-svr-dir qdp-inputs/target_svr)
+          [ -d qdp-inputs/resources ] && args+=(--resources-dir qdp-inputs/resources)
+          [ -d qdp-inputs/coupling ] && args+=(--coupling-dir qdp-inputs/coupling)
+          [ -d qdp-inputs/do332 ] && args+=(--do332-dir qdp-inputs/do332)
+          sfwa-qa --manifest "${{ inputs.manifest }}" release-pack "${args[@]}"
 
       - name: Upload Pre-Qualification Data Package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-data-package
           path: |
             build-qdp/
             build-qdp.tar.gz
+          if-no-files-found: error
           retention-days: 30

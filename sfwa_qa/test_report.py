@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .coverage import _discover_ctest_binaries, get_git_commit, probe_tool_version
+from .coverage import _discover_ctest_binaries, commits_match, get_git_commit, probe_tool_version
 from .manifest import Manifest
 
 
@@ -95,14 +95,24 @@ def render_svr_markdown(svr: dict[str, Any]) -> str:
         "## Execution Environment & Baseline",
         "",
         f"- **Overall result:** **{s['overall_status']}** ({s['passed']}/{s['total']} passed, {s['failed']} failed, {s['errors']} errors, {s['skipped']} skipped)",
-        f"- **Git commit:** `{svr.get('git_commit') or 'unknown'}` (dirty: `{svr.get('git_dirty')}`)",
+        f"- **Provenance mode:** `{svr.get('provenance_mode', 'executed')}`",
+        f"- **Git commit (tested):** `{svr.get('git_commit') or 'unknown'}` (dirty: `{svr.get('git_dirty')}`)",
         f"- **Timestamp (UTC):** `{svr['timestamp_utc']}`",
         f"- **Host platform:** `{svr['host_platform']}`",
         f"- **Compiler:** `{svr['compiler']}`",
         f"- **Build type:** `{svr['build_type']}`",
         f"- **CMake args:** `{ ' '.join(svr['cmake_args']) if svr['cmake_args'] else '(none)' }`",
-        "",
     ]
+    if svr.get("reuse_justification"):
+        lines.append(f"- **Reuse justification:** {svr['reuse_justification']}")
+    if svr.get("skip_disposition"):
+        lines.append(f"- **Skipped test disposition:** {svr['skip_disposition']}")
+    if svr.get("provenance_errors"):
+        lines.append("- **Provenance errors:**")
+        for err in svr["provenance_errors"]:
+            lines.append(f"  - {err}")
+    lines.append("")
+
     if svr["test_binaries"]:
         lines.append("## Verified Test Binaries (SHA-256)")
         lines.append("")
@@ -134,6 +144,9 @@ def run_test_report(
     build_dir: Path | None = None,
     out_dir: Path | None = None,
     from_junit: Path | None = None,
+    provenance: Path | None = None,
+    reuse_justification: str | None = None,
+    allow_skipped_reason: str | None = None,
     cmake: str = "cmake",
     ctest: str = "ctest",
     cc: str = "clang-20",
@@ -146,15 +159,81 @@ def run_test_report(
     odir = (out_dir or (bdir / "svr")).resolve()
     odir.mkdir(parents=True, exist_ok=True)
 
+    current_commit = get_git_commit(manifest.root)
+    current_dirty = is_git_dirty(manifest.root)
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    host_plat = f"{platform.system()} {platform.release()} ({platform.machine()})"
+
     binaries_info: list[dict[str, str]] = []
     used_cmake_args = [*manifest.build_cmake_args, *(extra_cmake_args or [])]
+    provenance_errors: list[str] = []
+    provenance_mode = "executed"
+    tested_commit: str | None = current_commit
+    tested_dirty: bool | None = current_dirty
+    exec_timestamp = now_utc
+    eff_build_type = build_type
+    junit_sha256: str | None = None
 
     if from_junit is not None:
         junit_path = from_junit.resolve()
         if not junit_path.is_file():
             raise RuntimeError(f"JUnit XML file not found: {junit_path}")
-        compiler_ver = probe_tool_version(cxx) or probe_tool_version(cc) or "unknown"
+        junit_sha256 = sha256_file(junit_path)
+        compiler_ver = "unknown"
         test_rc = 0
+
+        prov_path = provenance.resolve() if provenance is not None else junit_path.with_suffix(".provenance.json")
+        if provenance is not None and not prov_path.is_file():
+            provenance_errors.append(f"Specified provenance file not found: {prov_path}")
+            tested_commit = None
+            tested_dirty = None
+            provenance_mode = "imported_unverified"
+        elif prov_path.is_file():
+            try:
+                prov = json.loads(prov_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                provenance_errors.append(f"Failed to parse provenance sidecar {prov_path}: {exc}")
+                prov = None
+            if isinstance(prov, dict):
+                expected_sha = prov.get("junit_sha256")
+                if not expected_sha or expected_sha != junit_sha256:
+                    provenance_errors.append(
+                        f"JUnit XML SHA-256 mismatch against {prov_path.name} "
+                        f"(expected {expected_sha}, got {junit_sha256})"
+                    )
+                tested_commit = prov.get("git_commit")
+                tested_dirty = prov.get("git_dirty")
+                exec_timestamp = str(prov.get("timestamp_utc") or now_utc)
+                host_plat = str(prov.get("host_platform") or host_plat)
+                compiler_ver = str(prov.get("compiler") or "unknown")
+                eff_build_type = str(prov.get("build_type") or build_type)
+                used_cmake_args = list(prov.get("cmake_args") or [])
+                binaries_info = list(prov.get("test_binaries") or [])
+
+                if current_commit is not None and not commits_match(current_commit, tested_commit):
+                    if reuse_justification:
+                        provenance_mode = "imported_reused_with_justification"
+                    else:
+                        provenance_mode = "imported_revision_mismatch"
+                        provenance_errors.append(
+                            f"Imported JUnit XML was executed at commit '{tested_commit}', which does not match "
+                            f"current HEAD '{current_commit}'. Pass --reuse-justification to document formal "
+                            "verification credit reuse, or re-run tests on HEAD."
+                        )
+                elif not provenance_errors:
+                    provenance_mode = "imported_verified"
+        else:
+            tested_commit = None
+            tested_dirty = None
+            if reuse_justification:
+                provenance_mode = "imported_reused_with_justification"
+            else:
+                provenance_mode = "imported_unverified"
+                provenance_errors.append(
+                    f"Imported JUnit XML '{junit_path.name}' has no provenance sidecar "
+                    f"('{prov_path.name}'); cannot verify source revision or binary identity. "
+                    "Provide --provenance <file> or --reuse-justification <text>."
+                )
     else:
         cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
         ctest_bin = shutil.which(ctest) or (ctest if Path(ctest).is_file() else None)
@@ -181,11 +260,14 @@ def run_test_report(
         subprocess.run([cmake_bin, "--build", str(bdir), "--parallel", str(os.cpu_count() or 2)], check=True)
 
         junit_path = odir / "junit.xml"
+        if junit_path.exists():
+            junit_path.unlink()
         ctest_cmd = [
             ctest_bin,
             "--test-dir",
             str(bdir),
             "--output-on-failure",
+            "--no-tests=error",
             "--output-junit",
             str(junit_path),
         ]
@@ -198,22 +280,58 @@ def run_test_report(
             binaries_info.append({"name": b.name, "sha256": sha256_file(b)})
         compiler_ver = probe_tool_version(cxx_bin or cc_bin) or "unknown"
 
-    cases = parse_junit_xml(junit_path)
+        if junit_path.is_file():
+            junit_sha256 = sha256_file(junit_path)
+            prov_payload = {
+                "schema_version": 1,
+                "project": manifest.project.name,
+                "git_commit": tested_commit,
+                "git_dirty": tested_dirty,
+                "timestamp_utc": exec_timestamp,
+                "host_platform": host_plat,
+                "compiler": compiler_ver,
+                "build_type": eff_build_type,
+                "cmake_args": used_cmake_args,
+                "test_binaries": binaries_info,
+                "junit_file": junit_path.name,
+                "junit_sha256": junit_sha256,
+            }
+            junit_path.with_suffix(".provenance.json").write_text(
+                json.dumps(prov_payload, indent=2) + "\n", encoding="utf-8"
+            )
+
+    cases = parse_junit_xml(junit_path) if junit_path.is_file() else []
     passed = sum(1 for c in cases if c["status"] == "passed")
     failed = sum(1 for c in cases if c["status"] == "failed")
     errors = sum(1 for c in cases if c["status"] == "error")
     skipped = sum(1 for c in cases if c["status"] == "skipped")
-    overall_ok = test_rc == 0 and len(cases) > 0 and failed == 0 and errors == 0
+
+    skipped_ok = (skipped == 0) or bool(allow_skipped_reason)
+    overall_ok = (
+        not provenance_errors
+        and test_rc == 0
+        and len(cases) > 0
+        and passed > 0
+        and failed == 0
+        and errors == 0
+        and skipped_ok
+    )
 
     svr: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "project": manifest.project.name,
-        "git_commit": get_git_commit(manifest.root),
-        "git_dirty": is_git_dirty(manifest.root),
-        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "host_platform": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "provenance_mode": provenance_mode,
+        "git_commit": tested_commit,
+        "git_dirty": tested_dirty,
+        "imported_on_git_commit": current_commit if from_junit is not None else None,
+        "reuse_justification": reuse_justification,
+        "skip_disposition": allow_skipped_reason,
+        "provenance_errors": provenance_errors,
+        "junit_sha256": junit_sha256,
+        "timestamp_utc": exec_timestamp,
+        "host_platform": host_plat,
         "compiler": compiler_ver,
-        "build_type": build_type,
+        "build_type": eff_build_type,
         "cmake_args": used_cmake_args,
         "test_binaries": binaries_info,
         "summary": {
@@ -231,11 +349,23 @@ def run_test_report(
     (odir / "svr.md").write_text(render_svr_markdown(svr), encoding="utf-8")
     print(
         f"[SVR] {manifest.project.name}: {svr['summary']['overall_status']} "
-        f"({passed}/{len(cases)} passed, {failed} failed, {errors} errors, {skipped} skipped)"
+        f"({passed}/{len(cases)} passed, {failed} failed, {errors} errors, {skipped} skipped, "
+        f"provenance={provenance_mode})"
     )
     print(f"[SVR] Wrote {odir / 'svr.json'} and {odir / 'svr.md'}")
 
     if not overall_ok:
-        print("ERROR: Verification run failed or executed zero test cases.", file=sys.stderr)
+        if provenance_errors:
+            for err in provenance_errors:
+                print(f"ERROR: [SVR] {err}", file=sys.stderr)
+        if skipped > 0 and not allow_skipped_reason:
+            print(
+                f"ERROR: [SVR] {skipped} test case(s) were skipped/disabled without --allow-skipped-reason.",
+                file=sys.stderr,
+            )
+        if passed == 0 or len(cases) == 0:
+            print("ERROR: [SVR] Verification run executed zero passing test cases.", file=sys.stderr)
+        elif failed > 0 or errors > 0 or test_rc != 0:
+            print("ERROR: [SVR] Verification test suite failed.", file=sys.stderr)
         return 1
     return 0

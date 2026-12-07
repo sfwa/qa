@@ -107,18 +107,21 @@ def _render_manifest(
     lines.extend(
         [
             "mcdc = true",
+            "min_region = 100.0",
             "min_line = 100.0",
             "min_branch = 100.0",
             "min_mcdc = 100.0",
             'baseline = "docs/coverage_baseline.json"',
             'baseline_md = "docs/coverage_baseline.md"',
             "require_all_sources_mapped = true",
+            "check_uninstantiated_templates = true",
             "",
             "[misra]",
             f'mode = "{misra_mode}"',
             f'c_standard = "{"c2012" if has_c else "none"}"',
-            f'cpp_standard = "{"cpp2023" if has_cpp else "none"}"',
+            f'cpp_standard = "{"clang-tidy-safety" if has_cpp else "none"}"',
             'deviations = "docs/misra_deviations.toml"',
+            "require_all_sources_analyzed = true",
         ]
     )
     if misra_mode == "ratchet":
@@ -163,8 +166,11 @@ def _render_manifest(
                 "[resources]",
                 "enabled = true",
                 'size_tool = "arm-none-eabi-size"',
+                'readelf_tool = "arm-none-eabi-readelf"',
                 "forbid_dynamic_stack = true",
+                "forbid_recursion = true",
                 "max_function_stack_bytes = 2048",
+                "max_call_path_stack_bytes = 4096",
                 "max_flash_bytes = 65536",
                 "max_ram_bytes = 32768",
             ]
@@ -211,7 +217,8 @@ def _render_manifest(
                     'cpu = "cortex-m7"',
                     'include_dirs = ["include"]',
                     "test_sources = []",
-                    "trap_unaligned = true",
+                    "trap_div_zero = true",
+                    "trap_unaligned = false",
                     "use_rdimon = true",
                 ]
             )
@@ -267,7 +274,9 @@ def _render_ci_workflow(*, embedded: bool, ci_ref: str) -> str:
 
 def _render_deviations_stub() -> str:
     return (
-        "# Audited MISRA-C / MISRA-C++ deviations for this repository.\n"
+        "# Audited MISRA-C / C++ safety deviations for this repository.\n"
+        "# Every entry must specify an exact rule ID (no wildcards), scoped file path(s),\n"
+        "# rationale, mitigation, and approved_by. Mandatory MISRA C:2012 rules cannot be deviated.\n"
         "# Every entry must match at least one finding (CI fails on stale deviations).\n"
         "schema_version = 1\n\n"
         "# Example:\n"
@@ -277,6 +286,7 @@ def _render_deviations_stub() -> str:
         '# files = ["src/api.c"]\n'
         '# rationale = "Public library entry point called by external firmware."\n'
         '# mitigation = "Declared in include/api.h and covered by unit tests."\n'
+        '# approved_by = "Safety Engineer <name@example.org>"\n'
     )
 
 
@@ -315,6 +325,18 @@ def _render_req_stub(name: str) -> str:
         'title = "Integrator verification responsibility"\n'
         'text = "The certification applicant owns target-hardware execution and DO-330 tool qualification."\n'
         'verification = ["inspection"]\n'
+    )
+
+
+def _render_template_instantiation_stub(name: str) -> str:
+    return (
+        f"// Explicit template instantiation translation unit for {name}.\n"
+        "// Required so Clang coverage + MC/DC instruments every member of every public\n"
+        "// class template rather than silently omitting uninstantiated members (R1).\n"
+        "//\n"
+        "// Example:\n"
+        "//   #include \"my_lib/filter.hpp\"\n"
+        "//   template class my_lib::Filter<float>;\n"
     )
 
 
@@ -368,9 +390,10 @@ def run_init(
     _write_if_allowed(root_res / "docs" / "misra_deviations.toml", _render_deviations_stub(), force=force)
     if misra_mode == "ratchet":
         empty_baseline = {
-            "schema_version": 1,
+            "schema_version": 2,
             "project": eff_name,
             "findings": {},
+            "fingerprints": {},
         }
         _write_if_allowed(
             root_res / "docs" / "misra_baseline.json",
@@ -390,6 +413,13 @@ def run_init(
     if prequal:
         _write_if_allowed(root_res / "docs" / "deactivated_code.toml", _render_deactivated_stub(), force=force)
         _write_if_allowed(root_res / "spec" / "reqs" / "core.toml", _render_req_stub(eff_name), force=force)
+        has_cpp = any(l.startswith("c++") for l in eff_langs)
+        if has_cpp:
+            _write_if_allowed(
+                root_res / "tests" / "test_instantiations.cpp",
+                _render_template_instantiation_stub(eff_name),
+                force=force,
+            )
 
     manifest = load_manifest(mpath)
     if manifest.misra.sync_clang_tidy:

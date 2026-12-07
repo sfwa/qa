@@ -93,7 +93,7 @@ def run_host_tests(
             build_cmd.extend(["--target", target])
         subprocess.run(build_cmd, check=True)
 
-        test_cmd = [ctest_bin, "--test-dir", str(bdir), "--output-on-failure"]
+        test_cmd = [ctest_bin, "--test-dir", str(bdir), "--output-on-failure", "--no-tests=error"]
         if entry.ctest_regex:
             test_cmd.extend(["-R", entry.ctest_regex])
         subprocess.run(test_cmd, check=True)

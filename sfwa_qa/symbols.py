@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 import re
@@ -13,6 +14,8 @@ from typing import Any
 
 from . import CONFIGS_DIR
 from .manifest import Manifest, ManifestError
+
+_GLOB_CHARS = frozenset({"*", "?", "["})
 
 
 def load_symbol_profiles(path: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -28,7 +31,7 @@ def resolve_forbidden_symbols(
     profile_names: tuple[str, ...],
     extra_symbols: tuple[str, ...] = (),
 ) -> tuple[set[str], dict[str, str]]:
-    """Return (forbidden_symbol_set, symbol_to_profile_map)."""
+    """Return (forbidden_symbol_or_pattern_set, symbol_or_pattern_to_profile_map)."""
     profiles = load_symbol_profiles()
     forbidden: set[str] = set()
     origin: dict[str, str] = {}
@@ -44,6 +47,29 @@ def resolve_forbidden_symbols(
         forbidden.add(sym)
         origin.setdefault(sym, "repo-extra")
     return forbidden, origin
+
+
+def _match_forbidden_symbol(
+    sym: str,
+    exact_forbidden: set[str],
+    glob_patterns: list[str],
+) -> str | None:
+    """Return matching rule/pattern if `sym` is forbidden, else None."""
+    if sym in exact_forbidden:
+        return sym
+    for pat in glob_patterns:
+        if fnmatch.fnmatchcase(sym, pat):
+            return pat
+    # Handle Mach-O single-leading-underscore C ABI prefix (e.g. `_malloc` -> `malloc`)
+    # without stripping leading underscores from Itanium C++ / AEABI / reentrant symbols.
+    if sym.startswith("_") and not sym.startswith("__"):
+        unprefixed = sym[1:]
+        if unprefixed in exact_forbidden:
+            return unprefixed
+        for pat in glob_patterns:
+            if not pat.startswith("_") and fnmatch.fnmatchcase(unprefixed, pat):
+                return pat
+    return None
 
 
 def check_artifacts_symbols(
@@ -63,6 +89,8 @@ def check_artifacts_symbols(
         raise RuntimeError("No artifacts matched for symbol verification")
 
     forbidden, origin = resolve_forbidden_symbols(profiles, extra_symbols)
+    exact_forbidden = {s for s in forbidden if not any(ch in s for ch in _GLOB_CHARS)}
+    glob_patterns = sorted(s for s in forbidden if any(ch in s for ch in _GLOB_CHARS))
     allowed_set = set(allow_undefined)
     violations: list[dict[str, str]] = []
 
@@ -94,15 +122,15 @@ def check_artifacts_symbols(
                 sym = parts[0]
             else:
                 continue
-            # Strip leading underscore for Mach-O / C ABI portability if needed while checking exact match first.
-            matched_sym = sym if sym in forbidden else (sym[1:] if sym.startswith("_") and sym[1:] in forbidden else None)
-            if matched_sym is not None:
+            matched_rule = _match_forbidden_symbol(sym, exact_forbidden, glob_patterns)
+            if matched_rule is not None:
                 violations.append(
                     {
                         "artifact": str(artifact),
                         "member": current_member,
                         "symbol": sym,
-                        "profile": origin.get(matched_sym, "forbidden"),
+                        "pattern": matched_rule,
+                        "profile": origin.get(matched_rule, "forbidden"),
                     }
                 )
             elif forbid_all_undefined and sym not in allowed_set:
@@ -111,6 +139,7 @@ def check_artifacts_symbols(
                         "artifact": str(artifact),
                         "member": current_member,
                         "symbol": sym,
+                        "pattern": "*",
                         "profile": "no-undefined",
                     }
                 )
