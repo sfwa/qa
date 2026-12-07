@@ -47,6 +47,8 @@ if str(QA_ROOT) not in sys.path:
 
 from sfwa_qa.cli import main as cli_main
 from sfwa_qa.coverage import (
+    COVERAGE_COUNTING_RULES_VERSION,
+    _count_fn_lines_from_regions,
     _metric_meets_threshold,
     _metric_regressed,
     check_against_baseline,
@@ -160,6 +162,8 @@ class CoverageHardeningTests(unittest.TestCase):
 
     def test_c2_per_file_baseline_regression_caught_even_when_total_rises(self) -> None:
         baseline = {
+            "toolchain": "clang",
+            "counting_rules_version": COVERAGE_COUNTING_RULES_VERSION,
             "configs": {
                 "default": {
                     "totals": {
@@ -188,10 +192,12 @@ class CoverageHardeningTests(unittest.TestCase):
                         },
                     ],
                 }
-            }
+            },
         }
         # Total improves from 8/10 to 9/10, BUT src/a.cpp regressed from 4/4 to 3/4!
         current = {
+            "toolchain": "clang",
+            "counting_rules_version": COVERAGE_COUNTING_RULES_VERSION,
             "configs": {
                 "default": {
                     "totals": {
@@ -220,11 +226,12 @@ class CoverageHardeningTests(unittest.TestCase):
                         },
                     ],
                 }
-            }
+            },
         }
         with tempfile.TemporaryDirectory() as tmp:
             bpath = Path(tmp) / "baseline.json"
             bpath.write_text(json.dumps(baseline), encoding="utf-8")
+            self.assertTrue(check_against_baseline(baseline, bpath))
             self.assertFalse(check_against_baseline(current, bpath))
 
     def test_r1_unincluded_header_uninstantiated_template_r3_r6_c1_c3(self) -> None:
@@ -3730,6 +3737,721 @@ class PR6ReReviewRegressionTests(unittest.TestCase):
             rep_ok = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
             self.assertEqual(rep_ok["deviated_count"], 1)
             self.assertEqual(rep_ok["undeviated_count"], 0)
+
+
+class Round4ReReviewRegressionTests(unittest.TestCase):
+    """Regression tests for round-4 re-review findings N40-N45."""
+
+    def test_n40_static_inline_c_header_merged_across_tus_and_cpp_and_lambdas_distinct(self) -> None:
+        # Part 1: C `static inline` in header included by calling `.c`, non-calling `.c`,
+        # calling `.cpp` (partial branches), and non-calling `.cpp` (trical layout).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "include" / "util.h").write_text(
+                "#ifndef UTIL_H\n#define UTIL_H\n"
+                "static inline int clamp_pos(int x) {\n"
+                "    if (x < 0) {\n"
+                "        return 0;\n"
+                "    }\n"
+                "    return x;\n"
+                "}\n"
+                "static inline int inc_leaf(int x) {\n"
+                "    return x + 1;\n"
+                "}\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "a.c").write_text(
+                '#include "util.h"\n'
+                "int run_a(void) {\n"
+                "    return clamp_pos(5) + clamp_pos(-3) + inc_leaf(1);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "b.c").write_text(
+                '#include "util.h"\n'
+                "int run_b(void) {\n"
+                "    return 42;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_cpp1.cpp").write_text(
+                '#include "util.h"\n'
+                'extern "C" int run_a(void);\n'
+                'extern "C" int run_b(void);\n'
+                "int run_cpp2(void);\n"
+                "int main() {\n"
+                "    int v = run_a() + run_b() + run_cpp2() + clamp_pos(2);\n"
+                "    return v == 58 ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_cpp2.cpp").write_text(
+                '#include "util.h"\n'
+                "int run_cpp2(void) {\n"
+                "    return 7;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n40_p1 LANGUAGES C CXX)\n"
+                "enable_testing()\n"
+                "add_library(u STATIC src/a.c src/b.c)\n"
+                "target_include_directories(u PUBLIC include)\n"
+                "add_executable(test_u tests/test_cpp1.cpp tests/test_cpp2.cpp)\n"
+                "target_link_libraries(test_u PRIVATE u)\n"
+                "add_test(NAME test_u COMMAND test_u)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n40-p1"\nlanguages = ["c99"]\n'
+                'sources = ["include/**/*.h", "src/**/*.c"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 100\nmin_line = 100\nmin_branch = 100\nmin_mcdc = 100\n',
+                encoding="utf-8",
+            )
+            for tc, bname in (("clang", "b-clang"), ("gcc", "b-gcc")):
+                bdir = root / bname
+                rc = cli_main(
+                    ["--manifest", str(manifest), "coverage", "--toolchain", tc, "--build-dir", str(bdir), "--no-html"]
+                )
+                self.assertEqual(rc, 0, f"N40 part 1 failed under {tc}")
+                res = json.loads((bdir / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                totals = res["configs"]["default"]["totals"]
+                self.assertEqual(totals["lines"]["missed"], 0, f"{tc}: {totals}")
+                self.assertEqual(totals["branches"]["missed"], 0, f"{tc}: {totals}")
+                self.assertEqual(totals["functions"]["missed"], 0, f"{tc}: {totals}")
+                self.assertEqual(totals["instantiations"]["missed"], 0, f"{tc}: {totals}")
+                if tc == "clang":
+                    self.assertEqual(totals["regions"]["missed"], 0, f"{tc}: {totals}")
+                    # 2 functions in util.h + 2 in a.c/b.c = 4 functions & 4 instantiations (not 10!)
+                    self.assertEqual(totals["functions"]["count"], 4)
+                    self.assertEqual(totals["instantiations"]["count"], 4)
+
+            # Part 1b: A truly uncalled `static inline` function must STILL fail strict coverage!
+            (root / "include" / "util.h").write_text(
+                (root / "include" / "util.h").read_text(encoding="utf-8").replace(
+                    "#endif",
+                    "static inline int dead_inline(int x) {\n    return x * 2;\n}\n#endif",
+                ),
+                encoding="utf-8",
+            )
+            rc_dead = cli_main(
+                ["--manifest", str(manifest), "coverage", "--toolchain", "clang", "--build-dir", str(root / "b-dead"), "--no-html"]
+            )
+            self.assertEqual(rc_dead, 1, "Uncalled static inline function must still fail strict coverage")
+
+        # Part 2: Complementary `band()` calls across a.c and b.c (branches + MC/DC merged across TUs).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "include" / "util.h").write_text(
+                "#ifndef UTIL_H\n#define UTIL_H\n"
+                "static inline int band(int x, int lo, int hi) {\n"
+                "    return (x >= lo) && (x <= hi);\n"
+                "}\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "a.c").write_text(
+                '#include "util.h"\n'
+                "int call_a(void) {\n"
+                "    return band(5, 0, 10) + band(-1, 0, 10);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "b.c").write_text(
+                '#include "util.h"\n'
+                "int call_b(void) {\n"
+                "    return band(11, 0, 10);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "main.c").write_text(
+                "int call_a(void);\nint call_b(void);\n"
+                "int main(void) { return (call_a() + call_b()) == 1 ? 0 : 1; }\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n40_p2 LANGUAGES C)\n"
+                "enable_testing()\n"
+                "add_library(u STATIC src/a.c src/b.c)\n"
+                "target_include_directories(u PUBLIC include)\n"
+                "add_executable(test_u tests/main.c)\n"
+                "target_link_libraries(test_u PRIVATE u)\n"
+                "add_test(NAME test_u COMMAND test_u)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n40-p2"\nlanguages = ["c99"]\n'
+                'sources = ["include/**/*.h", "src/**/*.c"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 100\nmin_line = 100\nmin_branch = 100\nmin_mcdc = 100\n',
+                encoding="utf-8",
+            )
+            for tc, bname in (("clang", "b-clang"), ("gcc", "b-gcc")):
+                bdir = root / bname
+                rc = cli_main(
+                    ["--manifest", str(manifest), "coverage", "--toolchain", tc, "--build-dir", str(bdir), "--no-html"]
+                )
+                self.assertEqual(rc, 0, f"N40 complementary band() failed under {tc}")
+                res = json.loads((bdir / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                totals = res["configs"]["default"]["totals"]
+                self.assertEqual(totals["branches"]["missed"], 0, f"{tc}: {totals}")
+                self.assertEqual(totals["mcdc"]["missed"], 0, f"{tc}: {totals}")
+                self.assertEqual(totals["branches"]["count"], 4, f"{tc}: {totals}")
+                if tc == "clang":
+                    self.assertEqual(totals["mcdc"]["count"], 2)
+
+            # Removing the (T, F) vector from b.c must STILL fail MC/DC under Clang!
+            (root / "src" / "b.c").write_text(
+                '#include "util.h"\n'
+                "int call_b(void) {\n"
+                "    return band(6, 0, 10) - 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc_miss = cli_main(
+                ["--manifest", str(manifest), "coverage", "--toolchain", "clang", "--build-dir", str(root / "b-miss"), "--no-html"]
+            )
+            self.assertEqual(rc_miss, 1, "Missing (T, F) MC/DC pair must still fail strict coverage")
+
+        # Part 3: C++ template instantiated on TWO TU-local lambdas must stay DISTINCT under Clang (ukf case).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "tests").mkdir()
+            (root / "include" / "tpl.hpp").write_text(
+                "#ifndef TPL_HPP\n#define TPL_HPP\n"
+                "template <typename Fn>\n"
+                "int apply(Fn fn, int x) noexcept {\n"
+                "    if (x > 0) {\n"
+                "        return fn(x);\n"
+                "    }\n"
+                "    return 0;\n"
+                "}\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "ta.cpp").write_text(
+                '#include "tpl.hpp"\n'
+                "int run_ta() {\n"
+                "    auto fn = [](int v) { return v + 1; };\n"
+                "    return apply(fn, 5);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "tb.cpp").write_text(
+                '#include "tpl.hpp"\n'
+                "int run_ta();\n"
+                "int run_tb() {\n"
+                "    auto fn = [](int v) { return v + 2; };\n"
+                "    return apply(fn, -5);\n"
+                "}\n"
+                "int main() {\n"
+                "    return (run_ta() == 6 && run_tb() == 0) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n40_p3 LANGUAGES CXX)\n"
+                "enable_testing()\n"
+                "add_executable(test_tpl tests/ta.cpp tests/tb.cpp)\n"
+                "target_compile_features(test_tpl PRIVATE cxx_std_17)\n"
+                "target_include_directories(test_tpl PRIVATE include)\n"
+                "add_test(NAME test_tpl COMMAND test_tpl)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n40-p3"\nlanguages = ["c++17"]\n'
+                'sources = ["include/**/*.hpp"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\n'
+                'min_region = 100\nmin_line = 100\nmin_branch = 100\nmin_mcdc = 100\n',
+                encoding="utf-8",
+            )
+            bdir = root / "b-clang"
+            rc_fail = cli_main(
+                ["--manifest", str(manifest), "coverage", "--toolchain", "clang", "--build-dir", str(bdir), "--no-html"]
+            )
+            self.assertEqual(rc_fail, 1, "Distinct TU-local lambda instantiations must NOT be merged")
+            res = json.loads((bdir / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            totals = res["configs"]["default"]["totals"]
+            self.assertEqual(totals["instantiations"]["count"], 2)
+            self.assertGreater(totals["lines"]["missed"], 0)
+            self.assertGreater(totals["branches"]["missed"], 0)
+
+    def test_n41_clang_line_counter_matches_llvm_cov_on_if_constexpr_gap_and_fold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "torture.cpp"
+            src.write_text(
+                "#include <cstdint>\n"
+                "template <bool Flag>\n"
+                "int constexpr_branch(int x) {\n"
+                "    int acc = x;\n"
+                "    if constexpr (Flag) {\n"
+                "        acc += 10;\n"
+                "    } else {\n"
+                "        acc -= 10;\n"
+                "    }\n"
+                "    return acc;\n"
+                "}\n"
+                "template <bool Early>\n"
+                "int gap_after_if_constexpr(int x) {\n"
+                "    if constexpr (Early) {\n"
+                "        return x + 1;\n"
+                "    }\n"
+                "    int y = x * 2;\n"
+                "    return y + 3;\n"
+                "}\n"
+                "template <int... Ns>\n"
+                "int fold_sum(int x) {\n"
+                "    int acc = 0;\n"
+                "    ((x >= Ns ? (acc += Ns) : 0), ...);\n"
+                "    return acc;\n"
+                "}\n"
+                "int col1_test(int x) {\n"
+                "if (x > 0)\n"
+                "return x;\n"
+                "return -x;\n"
+                "}\n"
+                "int main() {\n"
+                "    int r = constexpr_branch<true>(5) + constexpr_branch<false>(5);\n"
+                "    r += gap_after_if_constexpr<true>(3) + gap_after_if_constexpr<false>(3);\n"
+                "    r += fold_sum<1, 2, 10, 3, 20>(5);\n"
+                "    r += col1_test(2);\n"
+                "    return r > 0 ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            exe = root / "torture"
+            profraw = root / "torture.profraw"
+            profdata = root / "torture.profdata"
+            subprocess.run(
+                ["clang++-20", "-std=c++17", "-O0", "-g", "-fprofile-instr-generate", "-fcoverage-mapping", str(src), "-o", str(exe)],
+                check=True,
+            )
+            subprocess.run([str(exe)], env={"LLVM_PROFILE_FILE": str(profraw)}, check=True)
+            subprocess.run(["llvm-profdata-20", "merge", "-sparse", str(profraw), "-o", str(profdata)], check=True)
+            cov_json = json.loads(
+                subprocess.run(
+                    ["llvm-cov-20", "export", "-format=text", f"-instr-profile={profdata}", str(exe), "--", str(src)],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout
+            )
+            fn_report = subprocess.run(
+                ["llvm-cov-20", "report", "--show-functions", f"-instr-profile={profdata}", str(exe), "--", str(src)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+
+            expected: dict[tuple[str, str], tuple[int, int]] = {}
+            cur_file = None
+            for line in fn_report.splitlines():
+                m_file = re.match(r"File '(.*)':", line)
+                if m_file:
+                    cur_file = m_file.group(1)
+                    continue
+                parts = line.split()
+                if len(parts) >= 10 and parts[0] not in ("Name", "TOTAL") and not parts[0].startswith("---"):
+                    try:
+                        expected.setdefault((cur_file or "", parts[0]), (int(parts[4]), int(parts[4]) - int(parts[5])))
+                    except ValueError:
+                        pass
+
+            checked = 0
+            diffs: list[str] = []
+            for fn in cov_json["data"][0]["functions"]:
+                regs = fn["regions"]
+                expanded = {int(r[6]) for r in regs if int(r[7]) == 1}
+                main_fid = next((k for k in range(len(fn["filenames"])) if k not in expanded), None)
+                if main_fid is None:
+                    continue
+                key = (fn["filenames"][main_fid], fn["name"])
+                if key not in expected:
+                    continue
+                counts = _count_fn_lines_from_regions(regs, main_fid)
+                got = (len(counts), sum(1 for v in counts.values() if v > 0))
+                checked += 1
+                if got != expected[key]:
+                    diffs.append(f"{fn['name']}: llvm-cov={expected[key]} got={got}")
+            self.assertGreaterEqual(checked, 6, f"Expected >= 6 functions checked, got {checked}")
+            self.assertEqual(diffs, [], f"Line counter disagreed with llvm-cov: {diffs}")
+
+    def test_n42_sarif_artifact_index_resolved_and_broken_physical_location_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "docs").mkdir()
+            (root / "src" / "a.c").write_text(
+                "#include <stdint.h>\n"
+                "int32_t f(int32_t x) {\n"
+                "    int32_t r = 0;\n"
+                "    if (x) { r = 1; }\n"
+                "    return r;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n42_demo LANGUAGES C)\n"
+                "add_library(a STATIC src/a.c)\n"
+                "target_compile_features(a PUBLIC c_std_99)\n",
+                encoding="utf-8",
+            )
+            sarif_out = root / "ext_c.sarif"
+            emit_py = root / "emit_sarif.py"
+            manifest = root / ".sfwa-qa.toml"
+            cmd = json.dumps([sys.executable, str(emit_py), str(sarif_out)])
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n42"\nlanguages = ["c99"]\nsources = ["src/**/*.c"]\n'
+                '[misra]\nenabled = true\nmode = "strict"\nc_standard = "external-c2012"\ncpp_standard = "none"\n'
+                f'external_c_checker = {cmd}\nexternal_c_sarif = "{sarif_out.name}"\n',
+                encoding="utf-8",
+            )
+            out_dir = root / "misra-out"
+
+            # Case 1: Result locates file SOLELY via `artifactLocation.index` into `run.artifacts` (with uriBaseId).
+            emit_py.write_text(
+                "import json, sys\n"
+                "sarif = {'version': '2.1.0', 'runs': [{\n"
+                "  'tool': {'driver': {'name': 'CertMISRA', 'version': '4.2.0'}},\n"
+                "  'originalUriBaseIds': {'SRCROOT': {'uri': 'src/'}},\n"
+                "  'artifacts': [{'location': {'uri': 'a.c', 'uriBaseId': 'SRCROOT'}}],\n"
+                "  'invocations': [{'executionSuccessful': True}],\n"
+                "  'results': [{'ruleId': 'MISRA-C-2012-14.4', 'level': 'error',\n"
+                "    'message': {'text': 'Condition is not essentially Boolean'},\n"
+                "    'locations': [{'physicalLocation': {'artifactLocation': {'index': 0}, 'region': {'startLine': 4, 'startColumn': 9}}}]}]\n"
+                "}]}\n"
+                "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(sarif))\n",
+                encoding="utf-8",
+            )
+            rc1 = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b1"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc1, 1)
+            rep1 = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep1["analyzers"]["external_c"]["completed"])
+            self.assertEqual(rep1["undeviated_count"], 1)
+            self.assertEqual(rep1["findings"][0]["file"], "src/a.c")
+            self.assertEqual(rep1["findings"][0]["line"], 4)
+            self.assertEqual(rep1["findings"][0]["column"], 9)
+
+            # Case 2: Result has `physicalLocation` with empty `artifactLocation` -> MUST fail closed (NOT `<project>`)!
+            emit_py.write_text(
+                "import json, sys\n"
+                "sarif = {'version': '2.1.0', 'runs': [{\n"
+                "  'tool': {'driver': {'name': 'CertMISRA', 'version': '4.2.0'}},\n"
+                "  'artifacts': [{'location': {'uri': 'src/a.c'}}],\n"
+                "  'invocations': [{'executionSuccessful': True}],\n"
+                "  'results': [{'ruleId': 'MISRA-C-2012-14.4', 'level': 'error',\n"
+                "    'message': {'text': 'Broken location'},\n"
+                "    'locations': [{'physicalLocation': {'artifactLocation': {}, 'region': {'startLine': 4}}}]}]\n"
+                "}]}\n"
+                "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(sarif))\n",
+                encoding="utf-8",
+            )
+            rc2 = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b1"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc2, 1)
+            rep2 = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertFalse(rep2["analyzers"]["external_c"]["completed"], "Empty physicalLocation.artifactLocation must fail closed")
+            self.assertIn("could not be mapped", "\n".join(rep2["errors"]))
+
+            # Case 3: Out-of-range `artifactLocation.index` -> MUST fail closed!
+            emit_py.write_text(
+                "import json, sys\n"
+                "sarif = {'version': '2.1.0', 'runs': [{\n"
+                "  'tool': {'driver': {'name': 'CertMISRA', 'version': '4.2.0'}},\n"
+                "  'artifacts': [{'location': {'uri': 'src/a.c'}}],\n"
+                "  'invocations': [{'executionSuccessful': True}],\n"
+                "  'results': [{'ruleId': 'MISRA-C-2012-14.4', 'level': 'error',\n"
+                "    'message': {'text': 'Bad artifact index'},\n"
+                "    'locations': [{'physicalLocation': {'artifactLocation': {'index': 99}, 'region': {'startLine': 4}}}]}]\n"
+                "}]}\n"
+                "open(sys.argv[1], 'w', encoding='utf-8').write(json.dumps(sarif))\n",
+                encoding="utf-8",
+            )
+            rc3 = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b1"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc3, 1)
+            rep3 = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertFalse(rep3["analyzers"]["external_c"]["completed"], "Out-of-range artifactLocation.index must fail closed")
+            self.assertIn("artifactIndex=99", "\n".join(rep3["errors"]))
+
+    def test_n43_c_library_tested_from_cpp_checks_cpp_only_included_h_header(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "include" / "lib.h").write_text(
+                "#ifndef LIB_H\n#define LIB_H\n"
+                "#include <stdint.h>\n"
+                "int32_t lib_add(int32_t a, int32_t b);\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "lib.c").write_text(
+                '#include "lib.h"\n'
+                "int32_t lib_add(int32_t a, int32_t b) {\n"
+                "    return a + b;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # Only included by C++ test file, contains MISRA C:2012 Rule 14.4 violation (`if (x)`).
+            (root / "include" / "inl.h").write_text(
+                "#ifndef INL_H\n#define INL_H\n"
+                "#include <stdint.h>\n"
+                "static inline int32_t bad_inline(int32_t x) {\n"
+                "    int32_t res = 0;\n"
+                "    if (x) {\n"
+                "        res = 1;\n"
+                "    }\n"
+                "    return res;\n"
+                "}\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_lib.cpp").write_text(
+                'extern "C" {\n#include "lib.h"\n#include "inl.h"\n}\n'
+                "int main() {\n"
+                "    return (lib_add(1, 2) == 3 && bad_inline(1) == 1) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n43_demo LANGUAGES C CXX)\n"
+                "add_library(clib STATIC src/lib.c)\n"
+                "target_compile_features(clib PUBLIC c_std_99)\n"
+                "target_include_directories(clib PUBLIC include)\n"
+                "add_executable(test_clib tests/test_lib.cpp)\n"
+                "target_link_libraries(test_clib PRIVATE clib)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n43"\nlanguages = ["c99"]\n'
+                'sources = ["include/**/*.h", "src/**/*.c"]\n'
+                '[misra]\nenabled = true\nmode = "strict"\nc_standard = "c2012"\ncpp_standard = "none"\n',
+                encoding="utf-8",
+            )
+            out_dir = root / "misra-out"
+            rc_bad = cli_main(
+                ["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n43"), "--out-dir", str(out_dir)]
+            )
+            self.assertEqual(rc_bad, 1, "C .h header included only by C++ tests must be MISRA-checked as C")
+            rep_bad = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_bad["analyzers"]["cppcheck"]["files_analyzed"], 3)
+            self.assertEqual(rep_bad["mapped_sources_missing"], [])
+            self.assertTrue(
+                any(f["file"] == "include/inl.h" and f["rule"] == "misra-c2012-14.4" for f in rep_bad["findings"]),
+                f"Expected misra-c2012-14.4 in include/inl.h, got: {rep_bad['findings']}",
+            )
+
+            # Fixing Rule 14.4 makes strict MISRA pass.
+            (root / "include" / "inl.h").write_text(
+                "#ifndef INL_H\n#define INL_H\n"
+                "#include <stdint.h>\n"
+                "static inline int32_t bad_inline(int32_t x) {\n"
+                "    int32_t res = 0;\n"
+                "    if (x != 0) {\n"
+                "        res = 1;\n"
+                "    }\n"
+                "    return res;\n"
+                "}\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            rc_ok = cli_main(
+                ["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n43"), "--out-dir", str(out_dir)]
+            )
+            self.assertEqual(rc_ok, 0, (out_dir / "misra.json").read_text(encoding="utf-8"))
+
+    def test_n44_default_misra_deviations_loaded_when_key_omitted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "docs").mkdir()
+            (root / "src" / "a.c").write_text(
+                "#include <stdint.h>\n"
+                "int32_t check_x(int32_t x);\n"
+                "int32_t check_x(int32_t x) {\n"
+                "    int32_t r = 0;\n"
+                "    if (x) {\n"
+                "        r = 1;\n"
+                "    }\n"
+                "    return r;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n44_demo LANGUAGES C)\n"
+                "add_library(a STATIC src/a.c)\n"
+                "target_compile_features(a PUBLIC c_std_99)\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "misra_deviations.toml").write_text(
+                "schema_version = 1\n\n"
+                "[[deviation]]\n"
+                'id = "DEV-14-4"\n'
+                'rule = "misra-c2012-14.4"\n'
+                'files = ["src/a.c"]\n'
+                'rationale = "Intentional regression fixture for default deviations path"\n'
+                'mitigation = "Covered by unit test"\n'
+                'approved_by = "Lead QA"\n',
+                encoding="utf-8",
+            )
+            # Notice `[misra]` intentionally OMITS `deviations = ...`!
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n44"\nlanguages = ["c99"]\nsources = ["src/**/*.c"]\n'
+                '[misra]\nenabled = true\nmode = "strict"\nc_standard = "c2012"\ncpp_standard = "none"\n',
+                encoding="utf-8",
+            )
+            parsed = load_manifest(manifest)
+            self.assertEqual(parsed.misra.deviations, "docs/misra_deviations.toml")
+
+            out_dir = root / "misra-out"
+            rc_ok = cli_main(
+                ["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n44"), "--out-dir", str(out_dir)]
+            )
+            self.assertEqual(rc_ok, 0, (out_dir / "misra.json").read_text(encoding="utf-8"))
+            rep = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["deviated_count"], 1)
+            self.assertEqual(rep["undeviated_count"], 0)
+
+            # Fixing src/a.c makes the default-loaded deviation stale -> strict mode must fail!
+            (root / "src" / "a.c").write_text(
+                "#include <stdint.h>\n"
+                "int32_t check_x(int32_t x);\n"
+                "int32_t check_x(int32_t x) {\n"
+                "    int32_t r = 0;\n"
+                "    if (x != 0) {\n"
+                "        r = 1;\n"
+                "    }\n"
+                "    return r;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc_stale = cli_main(
+                ["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n44"), "--out-dir", str(out_dir)]
+            )
+            self.assertEqual(rc_stale, 1, "Stale deviation in default docs/misra_deviations.toml must fail strict mode")
+
+            # Explicit `deviations = ""` opts out cleanly.
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8") + 'deviations = ""\n',
+                encoding="utf-8",
+            )
+            self.assertIsNone(load_manifest(manifest).misra.deviations)
+
+    def test_n45_coverage_baseline_rejects_toolchain_and_counting_rules_mismatch(self) -> None:
+        import contextlib
+        import io
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "src" / "calc.c").write_text(
+                "int abs_pos(int x) {\n"
+                "    if (x < 0) {\n"
+                "        return -x;\n"
+                "    }\n"
+                "    return x;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_calc.c").write_text(
+                "int abs_pos(int x);\n"
+                "int main(void) {\n"
+                "    return (abs_pos(3) == 3 && abs_pos(-4) == 4) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(n45_demo LANGUAGES C)\n"
+                "enable_testing()\n"
+                "add_library(calc STATIC src/calc.c)\n"
+                "add_executable(test_calc tests/test_calc.c)\n"
+                "target_link_libraries(test_calc PRIVATE calc)\n"
+                "add_test(NAME test_calc COMMAND test_calc)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n45"\nlanguages = ["c99"]\nsources = ["src/**/*.c"]\n'
+                '[coverage]\nmode = "ratchet"\nrunner = "ctest"\n'
+                'baseline = "docs/coverage_baseline.json"\n',
+                encoding="utf-8",
+            )
+            b_clang = root / "b-clang"
+            rc_write = cli_main(
+                ["--manifest", str(manifest), "coverage", "--toolchain", "clang", "--build-dir", str(b_clang), "--no-html", "--write-baseline"]
+            )
+            self.assertEqual(rc_write, 0)
+            base_path = root / "docs" / "coverage_baseline.json"
+            base = json.loads(base_path.read_text(encoding="utf-8"))
+            self.assertEqual(base["toolchain"], "clang")
+            self.assertEqual(base["counting_rules_version"], COVERAGE_COUNTING_RULES_VERSION)
+            self.assertEqual(base["counting_rules"], "per-instantiation-v2")
+            self.assertEqual(base["statement_policy"], "per-instantiation")
+            self.assertEqual(base["branch_policy"], "per-instantiation")
+
+            # Same toolchain + matching counting rules passes cleanly.
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "coverage", "--from-dir", str(b_clang / "coverage")]),
+                0,
+            )
+
+            # Legacy baseline missing `counting_rules_version` must be refused with rewrite guidance.
+            legacy = dict(base)
+            legacy.pop("counting_rules_version", None)
+            base_path.write_text(json.dumps(legacy, indent=2) + "\n", encoding="utf-8")
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                rc_legacy = cli_main(["--manifest", str(manifest), "coverage", "--from-dir", str(b_clang / "coverage")])
+            self.assertEqual(rc_legacy, 1)
+            self.assertIn("--write-baseline", err_buf.getvalue())
+            self.assertIn("counting_rules_version", err_buf.getvalue())
+
+            # Version 1 baseline must also be refused.
+            v1 = dict(base, counting_rules_version=1)
+            base_path.write_text(json.dumps(v1, indent=2) + "\n", encoding="utf-8")
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "coverage", "--from-dir", str(b_clang / "coverage")]),
+                1,
+            )
+
+            # Restore v2 Clang baseline; comparing a GCC run against the Clang baseline must be refused!
+            base_path.write_text(json.dumps(base, indent=2) + "\n", encoding="utf-8")
+            err_tc = io.StringIO()
+            with contextlib.redirect_stderr(err_tc):
+                rc_gcc_vs_clang = cli_main(
+                    ["--manifest", str(manifest), "coverage", "--toolchain", "gcc", "--build-dir", str(root / "b-gcc"), "--no-html"]
+                )
+            self.assertEqual(rc_gcc_vs_clang, 1)
+            self.assertIn("toolchain", err_tc.getvalue())
+            self.assertIn("--write-baseline", err_tc.getvalue())
 
 
 if __name__ == "__main__":

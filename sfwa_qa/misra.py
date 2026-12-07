@@ -409,6 +409,28 @@ def _classify_project_headers(
                 expected_c_headers.add(rel)
             if in_cpp:
                 expected_cpp_headers.add(rel)
+            # In a C-only library (cpp_standard == "none") tested from C++, a `.h` header
+            # included only by C++ tests would otherwise bypass all MISRA checks (N43).
+            if (
+                suf == ".h"
+                and in_cpp
+                and not in_c
+                and manifest.misra.cpp_standard == "none"
+                and manifest.misra.c_standard != "none"
+                and h_policy != "cpp"
+            ):
+                unincluded_c.append(rel)
+                expected_c_headers.add(rel)
+            elif (
+                suf == ".h"
+                and in_c
+                and not in_cpp
+                and manifest.misra.c_standard == "none"
+                and manifest.misra.cpp_standard != "none"
+                and h_policy != "c"
+            ):
+                unincluded_cpp.append(rel)
+                expected_cpp_headers.add(rel)
             continue
         # Truly unincluded header: classify by extension (and manifest setting for `.h`).
         if suf in (".hpp", ".hh", ".hxx"):
@@ -470,7 +492,7 @@ def run_cppcheck_misra(
     target_c = owned_c if owned_c else fallback_c
     target_raw_entries = [e for _, _, e in target_c]
 
-    # Detect owned C `.h` headers not included by any analyzed C TU and generate probe `.c` TUs (N6, N24, N37).
+    # Detect owned C `.h` headers not included by any analyzed C TU and generate probe `.c` TUs (N6, N24, N37, N43).
     if included_headers_override is not None:
         included_headers = set(included_headers_override)
     else:
@@ -516,7 +538,10 @@ def run_cppcheck_misra(
             if inc not in seen_inc:
                 seen_inc.add(inc)
                 merged_includes.append(inc)
-    for extra_inc in (manifest.root / "include", manifest.root):
+    extra_inc_dirs: list[Path] = [manifest.root / "include", manifest.root]
+    for rel_h in unincluded_c_headers:
+        extra_inc_dirs.append((manifest.root / rel_h).parent)
+    for extra_inc in extra_inc_dirs:
         if extra_inc.is_dir():
             flag = f"-I{extra_inc.resolve()}"
             if flag not in seen_inc:
@@ -886,7 +911,8 @@ def _parse_external_checker_payload(
                     tool_version = ver_cand.strip()
 
             # Count analyzed files strictly from SARIF `runs[].artifacts` (N25).
-            for art in run.get("artifacts") or []:
+            run_artifacts = run.get("artifacts") if isinstance(run.get("artifacts"), list) else []
+            for art in run_artifacts:
                 if not isinstance(art, dict):
                     continue
                 loc = art.get("location") or {}
@@ -916,34 +942,50 @@ def _parse_external_checker_payload(
                 msg_obj = res.get("message") or {}
                 msg_text = str(msg_obj.get("text") or msg_obj.get("markdown") or rule_id).strip()
                 locs = res.get("locations") or []
-                raw_uri = ""
-                f_rel: str | None = None
-                ln = 0
-                col = 0
-                if locs and isinstance(locs[0], dict):
-                    pl = locs[0].get("physicalLocation") or {}
-                    art_loc = pl.get("artifactLocation") or {}
-                    raw_uri = str(art_loc.get("uri") or "").strip()
-                    u_bid = art_loc.get("uriBaseId") if isinstance(art_loc.get("uriBaseId"), str) else None
-                    if raw_uri:
-                        f_rel = _resolve_external_uri(
-                            raw_uri, root=root, prefix_map=prefix_map, uri_base_ids=uri_base_ids, uri_base_id=u_bid
-                        )
-                    reg = pl.get("region") or {}
-                    ln = int(reg.get("startLine") or 0)
-                    col = int(reg.get("startColumn") or 0)
-                if not raw_uri:
-                    # Project-level or directive finding with no physical file location (N39):
-                    # retain as a `<project>` finding (deviable via `files = ["<project>"]`) instead of
-                    # aborting the run with a misleading path-mapping error.
-                    f_rel = "<project>"
+                pl: dict[str, Any] | None = None
+                for loc_item in locs:
+                    if isinstance(loc_item, dict) and isinstance(loc_item.get("physicalLocation"), dict):
+                        pl = loc_item["physicalLocation"]
+                        break
+
+                if pl is None:
+                    # Project-level or directive finding with no physicalLocation (N39):
+                    # retain as a `<project>` finding (deviable via `files = ["<project>"]`).
+                    f_rel: str | None = "<project>"
                     ln = 0
                     col = 0
-                elif f_rel is None:
-                    unmapped_results.append(f"{rule_id} @ {raw_uri}")
-                    continue
-                elif f_rel not in allowed_files:
-                    continue
+                else:
+                    art_loc = pl.get("artifactLocation") if isinstance(pl.get("artifactLocation"), dict) else {}
+                    raw_uri = str(art_loc.get("uri") or "").strip()
+                    u_bid = art_loc.get("uriBaseId") if isinstance(art_loc.get("uriBaseId"), str) else None
+                    art_idx = art_loc.get("index")
+                    if not raw_uri and isinstance(art_idx, int) and not isinstance(art_idx, bool):
+                        # SARIF 2.1.0 lets `artifactLocation` identify its file solely via `index` into `run.artifacts` (N42).
+                        if 0 <= art_idx < len(run_artifacts) and isinstance(run_artifacts[art_idx], dict):
+                            a_loc = run_artifacts[art_idx].get("location")
+                            if isinstance(a_loc, dict):
+                                raw_uri = str(a_loc.get("uri") or "").strip()
+                                if isinstance(a_loc.get("uriBaseId"), str):
+                                    u_bid = a_loc["uriBaseId"]
+                    if not raw_uri:
+                        idx_desc = (
+                            f"artifactIndex={art_idx}"
+                            if isinstance(art_idx, int) and not isinstance(art_idx, bool)
+                            else "<missing artifactLocation.uri/index>"
+                        )
+                        unmapped_results.append(f"{rule_id} @ {idx_desc}")
+                        continue
+                    f_rel = _resolve_external_uri(
+                        raw_uri, root=root, prefix_map=prefix_map, uri_base_ids=uri_base_ids, uri_base_id=u_bid
+                    )
+                    if f_rel is None:
+                        unmapped_results.append(f"{rule_id} @ {raw_uri}")
+                        continue
+                    if f_rel not in allowed_files:
+                        continue
+                    reg = pl.get("region") if isinstance(pl.get("region"), dict) else {}
+                    ln = int(reg.get("startLine") or 0)
+                    col = int(reg.get("startColumn") or 0)
                 key = (f_rel, ln, col, rule_id, msg_text)
                 if key in seen_keys:
                     continue
