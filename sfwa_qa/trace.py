@@ -214,24 +214,27 @@ def _scan_file_anchors(path: Path, root_res: Path, *, scan_kind: str) -> list[Tr
 
 @dataclass(frozen=True)
 class SvrPassIndex:
-    """Exact index of executed test results from svr.json (N8).
+    """Exact index of executed test results from svr.json (N8, N33).
 
-    Never splits `Suite.Case` across suites and never credits a binary stem unless
+    Never splits `Suite.Case` across suites, never credits a bare case name `X`
+    from a different suite/binary (`B.X`), and never credits a binary stem unless
     cases belonging to that binary actually executed and passed with zero skips/failures.
     """
 
     exact_suite_case: frozenset[tuple[str, str]]
     exact_full_names: frozenset[str]
-    passed_case_names: frozenset[str]
+    standalone_passed_names: frozenset[str]
+    passed_cases_by_binary: dict[str, frozenset[str]]
     non_passed_names: frozenset[str]
     passed_binary_stems: frozenset[str]
 
 
 def _build_passed_svr_index(svr: dict[str, Any]) -> SvrPassIndex:
-    """Build exact pass/non-pass indices by (suite, case), full name, and binary from svr.json (N8)."""
+    """Build exact pass/non-pass indices by (suite, case), full name, and binary from svr.json (N8, N33)."""
     exact_suite_case: set[tuple[str, str]] = set()
     exact_full_names: set[str] = set()
-    passed_case_names: set[str] = set()
+    standalone_passed_names: set[str] = set()
+    passed_cases_by_binary_mut: dict[str, set[str]] = {}
     non_passed_names: set[str] = set()
 
     # Track per-binary execution stats when test cases carry `binary` attribution.
@@ -249,18 +252,19 @@ def _build_passed_svr_index(svr: dict[str, Any]) -> SvrPassIndex:
             bin_stem = Path(bin_stem).stem
 
         if status == "passed":
-            if name:
-                passed_case_names.add(name)
             if cls and name and cls != name:
                 exact_suite_case.add((cls, name))
                 exact_full_names.add(f"{cls}.{name}")
             elif name:
                 exact_full_names.add(name)
+                standalone_passed_names.add(name)
                 if "." in name:
                     s_part, c_part = name.split(".", 1)
                     exact_suite_case.add((s_part, c_part))
             if bin_stem:
                 bin_passed[bin_stem] = bin_passed.get(bin_stem, 0) + 1
+                if name:
+                    passed_cases_by_binary_mut.setdefault(bin_stem, set()).add(name)
         else:
             if cls and name and cls != name:
                 non_passed_names.add(f"{cls}.{name}")
@@ -291,14 +295,16 @@ def _build_passed_svr_index(svr: dict[str, Any]) -> SvrPassIndex:
     return SvrPassIndex(
         exact_suite_case=frozenset(exact_suite_case),
         exact_full_names=frozenset(exact_full_names),
-        passed_case_names=frozenset(passed_case_names),
+        standalone_passed_names=frozenset(standalone_passed_names),
+        passed_cases_by_binary={k: frozenset(v) for k, v in passed_cases_by_binary_mut.items()},
         non_passed_names=frozenset(non_passed_names),
         passed_binary_stems=frozenset(passed_binary_stems),
     )
 
 
 def _link_matches_passed_svr(lk: TraceLink, svr_index: SvrPassIndex) -> bool:
-    """Check whether a `@verifies` TraceLink maps to an exact passing execution in svr.json (T1, N8)."""
+    """Check whether a `@verifies` TraceLink maps to an exact passing execution in svr.json (T1, N8, N33)."""
+    stem = Path(lk.file).stem
     if lk.test_case:
         tc = lk.test_case.strip()
         if not tc or tc in svr_index.non_passed_names:
@@ -306,17 +312,20 @@ def _link_matches_passed_svr(lk: TraceLink, svr_index: SvrPassIndex) -> bool:
         if "." in tc:
             suite, case = tc.split(".", 1)
             return (suite, case) in svr_index.exact_suite_case or tc in svr_index.exact_full_names
-        if tc in svr_index.exact_full_names or tc in svr_index.passed_case_names:
+        # Bare case name (no `Suite.`): only match standalone CTest cases, exact binary stem,
+        # or a passing case belonging specifically to the binary built from `lk.file` (N33).
+        if tc in svr_index.standalone_passed_names:
             return True
-        if tc == Path(lk.file).stem and tc in svr_index.passed_binary_stems:
+        if tc == stem and tc in svr_index.passed_binary_stems:
+            return True
+        if tc in svr_index.passed_cases_by_binary.get(stem, frozenset()):
             return True
         return False
 
     # File-level link without explicit test_case: require that binary/test itself to have executed and passed.
-    stem = Path(lk.file).stem
     if stem in svr_index.non_passed_names:
         return False
-    return stem in svr_index.exact_full_names or stem in svr_index.passed_binary_stems
+    return stem in svr_index.standalone_passed_names or stem in svr_index.passed_binary_stems
 
 
 def render_rtm_markdown(rtm: dict[str, Any]) -> str:

@@ -266,13 +266,16 @@ def _evaluate_objective(
         ext_c = analyzers_map.get("external_c") or {}
         ext_cpp = analyzers_map.get("external_cpp") or {}
 
-        # Policy (N7): Open-source cppcheck (~131 rules, 0 directives) and clang-tidy-safety are both
-        # capped at PARTIAL for DO-178C A-5.4. PREQUALIFIED requires a full external checker
-        # (`external-c2012` / `external-cpp2023`) with parsed SARIF/JSON output + recorded tool/version.
+        # Policy (N7, N31): Open-source cppcheck (~131 rules, 0 directives) and clang-tidy-safety are
+        # both capped at PARTIAL for DO-178C A-5.4. Setting a listed language's standard to `none`
+        # also caps A-5.4 at PARTIAL ("not checked"). PREQUALIFIED requires verified external
+        # SARIF/JSON checkers for EVERY listed language with recorded tool name and version.
         partial_reasons: list[str] = []
         verified_tools: list[str] = []
-        if manifest.project.has_c and manifest.misra.c_standard != "none":
-            if (
+        if manifest.project.has_c:
+            if manifest.misra.c_standard == "none" or misra_res.get("c_standard") == "none":
+                partial_reasons.append("C is listed in project.languages but misra.c_standard = 'none' (not checked)")
+            elif (
                 misra_res.get("c_standard") == "external-c2012"
                 and ext_c.get("sarif_parsed")
                 and ext_c.get("tool_name")
@@ -284,8 +287,10 @@ def _evaluate_objective(
                     f"C uses `{misra_res.get('c_standard')}` (open-source cppcheck checks ~131 rules, 0 directives — "
                     "not full MISRA C:2012)"
                 )
-        if manifest.project.has_cpp and manifest.misra.cpp_standard != "none":
-            if (
+        if manifest.project.has_cpp:
+            if manifest.misra.cpp_standard == "none" or misra_res.get("cpp_standard") == "none":
+                partial_reasons.append("C++ is listed in project.languages but misra.cpp_standard = 'none' (not checked)")
+            elif (
                 misra_res.get("cpp_standard") == "external-cpp2023"
                 and ext_cpp.get("sarif_parsed")
                 and ext_cpp.get("tool_name")
@@ -429,10 +434,33 @@ def _evaluate_objective(
     if key in ("coverage_mcdc", "coverage_branch", "coverage_region"):
         if cov_res is None:
             return "MISSING", "Run `sfwa-qa coverage` and pass `--coverage-dir` to attach live `coverage_result.json`"
+        miss_src = {k: v for k, v in (cov_res.get("missing_sources") or {}).items() if v}
+        uninst_t = {k: v for k, v in (cov_res.get("uninstantiated_templates") or {}).items() if v}
         if cov_res.get("status") != "PASS":
-            return "MISSING", f"Live `coverage_result.json` FAILED (threshold_failures={cov_res.get('threshold_failures')})"
-        if cov_res.get("missing_sources") or cov_res.get("uninstantiated_templates"):
-            return "MISSING", "Live `coverage_result.json` reported unmapped sources or uninstantiated templates"
+            reasons: list[str] = []
+            if cov_res.get("threshold_failures"):
+                reasons.append(f"threshold_failures={cov_res['threshold_failures']}")
+            if miss_src:
+                reasons.append(f"unmapped_sources={miss_src}")
+            if uninst_t:
+                short_ut = {
+                    k: [
+                        f"{u.get('file')}:{u.get('decl_line')} ({u.get('name')})" if isinstance(u, dict) else str(u)
+                        for u in v
+                    ]
+                    for k, v in uninst_t.items()
+                }
+                reasons.append(f"uninstantiated_templates={short_ut}")
+            if cov_res.get("baseline_ok") is False:
+                reasons.append("baseline_regression=true")
+            return "MISSING", f"Live `coverage_result.json` FAILED ({'; '.join(reasons) or 'status=FAIL'})"
+        if miss_src or uninst_t:
+            reasons_ok: list[str] = []
+            if miss_src:
+                reasons_ok.append(f"unmapped_sources={miss_src}")
+            if uninst_t:
+                reasons_ok.append(f"uninstantiated_templates={uninst_t}")
+            return "MISSING", f"Live `coverage_result.json` reported incomplete coverage ({'; '.join(reasons_ok)})"
         if manifest.do332.enabled and (do332 is None or bool(do332.get("violations"))):
             return "MISSING", "Deactivated code audit (`sfwa-qa do332`) must pass for DO-178C §6.4.4.3.d coverage resolution"
         cov_tc = cov_res.get("toolchain", "clang")

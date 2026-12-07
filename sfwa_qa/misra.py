@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 from . import CONFIGS_DIR
 from .coverage import get_git_commit, is_git_dirty
@@ -172,9 +173,9 @@ def _generate_compile_commands(
         str(build_dir),
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
-    if manifest.project.has_c and cc_bin:
+    if cc_bin:
         cmd.append(f"-DCMAKE_C_COMPILER={cc_bin}")
-    if manifest.project.has_cpp and cxx_bin:
+    if cxx_bin:
         cmd.append(f"-DCMAKE_CXX_COMPILER={cxx_bin}")
     cmd.extend(manifest.build_cmake_args)
     cmd.extend(manifest.misra.cmake_args)
@@ -349,6 +350,82 @@ def _parse_cppcheck_output(
     return findings
 
 
+def _classify_project_headers(
+    manifest: Manifest,
+    *,
+    ccdb_entries: list[dict[str, Any]],
+    allowed_files: set[str],
+) -> tuple[set[str], set[str], list[str], list[str], set[str], set[str]]:
+    """Classify every owned header by which language's TUs include it (N6, N24).
+
+    Returns:
+      - c_included: owned headers included by at least one C TU
+      - cpp_included: owned headers included by at least one C++ TU
+      - unincluded_c: unincluded owned headers to probe as C
+      - unincluded_cpp: unincluded owned headers to probe as C++
+      - expected_c_headers: owned headers expected to be covered by the C analyzer
+      - expected_cpp_headers: owned headers expected to be covered by the C++ analyzer
+    """
+    c_owned_tus: list[dict[str, Any]] = []
+    c_fallback_tus: list[dict[str, Any]] = []
+    cpp_owned_tus: list[dict[str, Any]] = []
+    cpp_fallback_tus: list[dict[str, Any]] = []
+    seen_tu: set[Path] = set()
+    for entry in ccdb_entries:
+        raw_file = str(entry.get("file", ""))
+        p = Path(raw_file)
+        p = p.resolve() if p.is_absolute() else (Path(entry.get("directory", manifest.root)) / p).resolve()
+        if p in seen_tu or not p.is_file():
+            continue
+        seen_tu.add(p)
+        rel = _normalize_rel(str(p), manifest.root)
+        if rel is None:
+            continue
+        suf = p.suffix.lower()
+        if suf in C_SOURCE_EXTS:
+            (c_owned_tus if rel in allowed_files else c_fallback_tus).append(entry)
+        elif suf in CPP_SOURCE_EXTS:
+            (cpp_owned_tus if rel in allowed_files else cpp_fallback_tus).append(entry)
+
+    c_dep_entries = c_owned_tus if c_owned_tus else c_fallback_tus
+    cpp_dep_entries = cpp_owned_tus if cpp_owned_tus else cpp_fallback_tus
+
+    c_included = _collect_included_owned_headers(c_dep_entries, root=manifest.root, allowed_files=allowed_files)
+    cpp_included = _collect_included_owned_headers(cpp_dep_entries, root=manifest.root, allowed_files=allowed_files)
+
+    owned_headers = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() in HEADER_EXTS)
+    unincluded_c: list[str] = []
+    unincluded_cpp: list[str] = []
+    expected_c_headers: set[str] = set()
+    expected_cpp_headers: set[str] = set()
+
+    h_policy = manifest.misra.unincluded_h_language
+    for rel in owned_headers:
+        suf = Path(rel).suffix.lower()
+        in_c = rel in c_included
+        in_cpp = rel in cpp_included
+        if in_c or in_cpp:
+            if in_c:
+                expected_c_headers.add(rel)
+            if in_cpp:
+                expected_cpp_headers.add(rel)
+            continue
+        # Truly unincluded header: classify by extension (and manifest setting for `.h`).
+        if suf in (".hpp", ".hh", ".hxx"):
+            unincluded_cpp.append(rel)
+            expected_cpp_headers.add(rel)
+        else:  # `.h`
+            probe_as_cpp = (h_policy == "cpp") or (h_policy == "auto" and manifest.misra.c_standard == "none")
+            if probe_as_cpp:
+                unincluded_cpp.append(rel)
+                expected_cpp_headers.add(rel)
+            else:
+                unincluded_c.append(rel)
+                expected_c_headers.add(rel)
+
+    return c_included, cpp_included, unincluded_c, unincluded_cpp, expected_c_headers, expected_cpp_headers
+
+
 def run_cppcheck_misra(
     manifest: Manifest,
     *,
@@ -358,10 +435,12 @@ def run_cppcheck_misra(
     cppcheck: str = "cppcheck",
     rule_texts: Path | None = None,
     analyzed_files_out: set[str] | None = None,
+    included_headers_override: set[str] | None = None,
+    unincluded_headers_override: list[str] | None = None,
 ) -> list[Finding]:
     """Run two-pass cppcheck MISRA C:2012 analysis: Pass 1 `--project` keeps per-TU flags (N5),
     Pass 2 file-list with common-only defines checks cross-TU rules 5.x/8.3/8.5/8.6/8.7 (R5, N5),
-    plus synthetic probes for any unincluded owned `.h` headers (N6).
+    plus synthetic probes for any unincluded owned C `.h` headers (N6, N24).
     """
     if manifest.misra.c_standard != "c2012":
         return []
@@ -381,14 +460,20 @@ def run_cppcheck_misra(
     if analyzed_files_out is not None:
         analyzed_files_out.update(seen_c)
 
-    # Detect owned `.h` headers not included by any C TU and generate probe `.c` TUs for them (N6).
+    # Detect owned C `.h` headers not included by any TU and generate probe `.c` TUs (N6, N24).
     c_raw_entries = [e for _, _, e in c_entries]
-    included_headers = _collect_included_owned_headers(c_raw_entries, root=manifest.root, allowed_files=allowed_files)
+    if included_headers_override is not None:
+        included_headers = set(included_headers_override)
+    else:
+        included_headers = _collect_included_owned_headers(c_raw_entries, root=manifest.root, allowed_files=allowed_files)
     if analyzed_files_out is not None:
         analyzed_files_out.update(included_headers)
 
-    owned_c_headers = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() == ".h")
-    unincluded_c_headers = [rel for rel in owned_c_headers if rel not in included_headers]
+    if unincluded_headers_override is not None:
+        unincluded_c_headers = list(unincluded_headers_override)
+    else:
+        owned_c_headers = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() == ".h")
+        unincluded_c_headers = [rel for rel in owned_c_headers if rel not in included_headers]
 
     if not c_entries and not unincluded_c_headers:
         return []
@@ -519,8 +604,10 @@ def run_clang_tidy_misra(
     clang_tidy: str = "clang-tidy-20",
     cxx: str = "clang++-20",
     analyzed_files_out: set[str] | None = None,
+    included_headers_override: set[str] | None = None,
+    unincluded_headers_override: list[str] | None = None,
 ) -> list[Finding]:
-    """Run clang-tidy safety checks across owned C++ TUs and any unincluded owned headers (M6, N6)."""
+    """Run clang-tidy safety checks across owned C++ TUs and any unincluded owned headers (M6, N6, N24)."""
     if manifest.misra.cpp_standard != "clang-tidy-safety":
         return []
 
@@ -559,16 +646,22 @@ def run_clang_tidy_misra(
             if rel:
                 analyzed_files_out.add(rel)
 
-    # Identify owned C++ headers not included by any analyzed TU and synthesize self-contained probes (N6).
-    included_headers = _collect_included_owned_headers(target_entries, root=manifest.root, allowed_files=allowed_files)
+    # Identify owned C++ headers not included by any analyzed TU and synthesize self-contained probes (N6, N24).
+    if included_headers_override is not None:
+        included_headers = set(included_headers_override)
+    else:
+        included_headers = _collect_included_owned_headers(target_entries, root=manifest.root, allowed_files=allowed_files)
     if analyzed_files_out is not None:
         analyzed_files_out.update(included_headers)
 
-    cpp_hdr_exts = {".hpp", ".hh", ".hxx"}
-    if manifest.misra.c_standard == "none":
-        cpp_hdr_exts.add(".h")
-    owned_cpp_headers = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() in cpp_hdr_exts)
-    unincluded_cpp_headers = [rel for rel in owned_cpp_headers if rel not in included_headers]
+    if unincluded_headers_override is not None:
+        unincluded_cpp_headers = list(unincluded_headers_override)
+    else:
+        cpp_hdr_exts = {".hpp", ".hh", ".hxx"}
+        if manifest.misra.c_standard == "none":
+            cpp_hdr_exts.add(".h")
+        owned_cpp_headers = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() in cpp_hdr_exts)
+        unincluded_cpp_headers = [rel for rel in owned_cpp_headers if rel not in included_headers]
 
     if not target_tus and not unincluded_cpp_headers:
         return []
@@ -683,24 +776,68 @@ def run_clang_tidy_misra(
     return findings
 
 
+def _resolve_external_uri(
+    raw_uri: str,
+    *,
+    root: Path,
+    prefix_map: tuple[tuple[str, str], ...] = (),
+    uri_base_ids: dict[str, str] | None = None,
+    uri_base_id: str | None = None,
+) -> str | None:
+    """Resolve an external checker file URI/path into a repo-relative path, applying prefix_map if configured (N25)."""
+    uri = unquote(raw_uri.strip())
+    if not uri:
+        return None
+    if uri_base_id and uri_base_ids and uri_base_id in uri_base_ids:
+        base = unquote(uri_base_ids[uri_base_id].strip())
+        if base.startswith("file://localhost/"):
+            base = "/" + base[len("file://localhost/") :]
+        elif base.startswith("file://"):
+            base = base[len("file://") :]
+        if base:
+            uri = f"{base.rstrip('/')}/{uri.lstrip('/')}"
+    if uri.startswith("file://localhost/"):
+        uri = "/" + uri[len("file://localhost/") :]
+    elif uri.startswith("file://"):
+        uri = uri[len("file://") :]
+
+    # Apply longest-matching prefix rewrite if configured in [misra.external_path_prefix_map].
+    for old_p, new_p in sorted(prefix_map, key=lambda kv: len(kv[0]), reverse=True):
+        old_norm = old_p.rstrip("/")
+        if uri == old_norm or uri.startswith(old_norm + "/"):
+            suffix = uri[len(old_norm) :].lstrip("/")
+            if new_p in ("", "."):
+                uri = suffix
+            else:
+                uri = f"{new_p.rstrip('/')}/{suffix}" if suffix else new_p
+            break
+
+    return _normalize_rel(uri, root)
+
+
 def _parse_external_checker_payload(
     payload: Any,
     *,
     root: Path,
     allowed_files: set[str],
     tool_label: str,
-) -> tuple[str, str, list[Finding]]:
-    """Parse SARIF 2.1.0 or SFWA JSON output from an external MISRA checker (N7).
+    prefix_map: tuple[tuple[str, str], ...] = (),
+) -> tuple[str, str, list[Finding], set[str]]:
+    """Parse SARIF 2.1.0 or SFWA JSON output from an external MISRA checker (N7, N25).
 
-    Requires explicit tool name and version; returns (tool_name, tool_version, findings).
+    Requires explicit tool name and version, checks SARIF `invocations[].executionSuccessful`,
+    fails closed if any finding location cannot be mapped inside `root`, and collects
+    analyzed files strictly from SARIF `runs[].artifacts` (or JSON `analyzed_files`).
     """
     if not isinstance(payload, dict):
         raise RuntimeError(f"{tool_label}: report must be a SARIF 2.1.0 or JSON object")
 
     findings: list[Finding] = []
     seen_keys: set[tuple[str, int, int, str, str]] = set()
+    analyzed_files: set[str] = set()
+    unmapped_results: list[str] = []
 
-    # Format A: SARIF 2.1.0 (`runs[].tool.driver` + `runs[].results[]`)
+    # Format A: SARIF 2.1.0 (`runs[].tool.driver` + `runs[].artifacts[]` + `runs[].results[]`)
     if isinstance(payload.get("runs"), list):
         runs = payload["runs"]
         if not runs:
@@ -710,6 +847,15 @@ def _parse_external_checker_payload(
         for run in runs:
             if not isinstance(run, dict):
                 continue
+            for inv in run.get("invocations") or []:
+                if isinstance(inv, dict) and inv.get("executionSuccessful") is False:
+                    raise RuntimeError(f"{tool_label}: SARIF run invocation reported executionSuccessful=false")
+
+            uri_base_ids: dict[str, str] = {}
+            for bid, bobj in (run.get("originalUriBaseIds") or {}).items():
+                if isinstance(bobj, dict) and isinstance(bobj.get("uri"), str):
+                    uri_base_ids[str(bid)] = bobj["uri"]
+
             driver = (run.get("tool") or {}).get("driver") or {}
             if isinstance(driver, dict):
                 if not tool_name and isinstance(driver.get("name"), str) and driver["name"].strip():
@@ -717,6 +863,24 @@ def _parse_external_checker_payload(
                 ver_cand = driver.get("version") or driver.get("semanticVersion") or driver.get("fullName")
                 if not tool_version and isinstance(ver_cand, str) and ver_cand.strip():
                     tool_version = ver_cand.strip()
+
+            # Count analyzed files strictly from SARIF `runs[].artifacts` (N25).
+            for art in run.get("artifacts") or []:
+                if not isinstance(art, dict):
+                    continue
+                loc = art.get("location") or {}
+                if not isinstance(loc, dict):
+                    continue
+                a_uri = str(loc.get("uri") or "").strip()
+                a_bid = loc.get("uriBaseId") if isinstance(loc.get("uriBaseId"), str) else None
+                if not a_uri:
+                    continue
+                a_rel = _resolve_external_uri(
+                    a_uri, root=root, prefix_map=prefix_map, uri_base_ids=uri_base_ids, uri_base_id=a_bid
+                )
+                if a_rel is not None and a_rel in allowed_files:
+                    analyzed_files.add(a_rel)
+
             for res in run.get("results") or []:
                 if not isinstance(res, dict):
                     continue
@@ -729,20 +893,26 @@ def _parse_external_checker_payload(
                 msg_text = str(msg_obj.get("text") or msg_obj.get("markdown") or rule_id).strip()
                 sev = str(res.get("level") or "warning").strip().lower()
                 locs = res.get("locations") or []
+                raw_uri = ""
                 f_rel: str | None = None
                 ln = 0
                 col = 0
                 if locs and isinstance(locs[0], dict):
                     pl = locs[0].get("physicalLocation") or {}
-                    uri = str((pl.get("artifactLocation") or {}).get("uri") or "").strip()
-                    if uri.startswith("file://"):
-                        uri = uri[len("file://") :]
-                    if uri:
-                        f_rel = _normalize_rel(uri, root)
+                    art_loc = pl.get("artifactLocation") or {}
+                    raw_uri = str(art_loc.get("uri") or "").strip()
+                    u_bid = art_loc.get("uriBaseId") if isinstance(art_loc.get("uriBaseId"), str) else None
+                    if raw_uri:
+                        f_rel = _resolve_external_uri(
+                            raw_uri, root=root, prefix_map=prefix_map, uri_base_ids=uri_base_ids, uri_base_id=u_bid
+                        )
                     reg = pl.get("region") or {}
                     ln = int(reg.get("startLine") or 0)
                     col = int(reg.get("startColumn") or 0)
-                if f_rel is None or f_rel not in allowed_files:
+                if f_rel is None:
+                    unmapped_results.append(f"{rule_id} @ {raw_uri or '<missing location>'}")
+                    continue
+                if f_rel not in allowed_files:
                     continue
                 key = (f_rel, ln, col, rule_id, msg_text)
                 if key in seen_keys:
@@ -763,23 +933,39 @@ def _parse_external_checker_payload(
             raise RuntimeError(
                 f"{tool_label}: SARIF report must record non-empty tool.driver.name and tool.driver.version"
             )
-        return tool_name, tool_version, findings
+        if unmapped_results:
+            raise RuntimeError(
+                f"{tool_label}: {len(unmapped_results)} finding(s) could not be mapped inside repository root "
+                f"'{root.resolve()}' (e.g. {unmapped_results[:3]}). Fix tool paths or configure "
+                "[misra.external_path_prefix_map]."
+            )
+        return tool_name, tool_version, findings, analyzed_files
 
-    # Format B: SFWA structured JSON (`tool: {name, version}, findings: [...]`)
+    # Format B: SFWA structured JSON (`tool: {name, version}, findings: [...], analyzed_files: [...]`)
     if isinstance(payload.get("tool"), dict) and isinstance(payload.get("findings"), list):
         tool_name = str(payload["tool"].get("name") or "").strip()
         tool_version = str(payload["tool"].get("version") or "").strip()
         if not tool_name or not tool_version:
             raise RuntimeError(f"{tool_label}: JSON report must record non-empty tool.name and tool.version")
+        if payload.get("execution_successful") is False:
+            raise RuntimeError(f"{tool_label}: JSON report indicated execution_successful=false")
+        for raw_af in payload.get("analyzed_files") or []:
+            if isinstance(raw_af, str) and raw_af.strip():
+                a_rel = _resolve_external_uri(raw_af, root=root, prefix_map=prefix_map)
+                if a_rel is not None and a_rel in allowed_files:
+                    analyzed_files.add(a_rel)
         for item in payload["findings"]:
             if not isinstance(item, dict):
                 continue
             raw_f = str(item.get("file") or "").strip()
             rule_id = str(item.get("rule") or "").strip()
-            if not raw_f or not rule_id:
+            if not rule_id:
                 continue
-            f_rel = _normalize_rel(raw_f, root)
-            if f_rel is None or f_rel not in allowed_files:
+            f_rel = _resolve_external_uri(raw_f, root=root, prefix_map=prefix_map) if raw_f else None
+            if f_rel is None:
+                unmapped_results.append(f"{rule_id} @ {raw_f or '<missing file>'}")
+                continue
+            if f_rel not in allowed_files:
                 continue
             ln = int(item.get("line") or 0)
             col = int(item.get("column") or 0)
@@ -800,7 +986,13 @@ def _parse_external_checker_payload(
                     message=msg_text,
                 )
             )
-        return tool_name, tool_version, findings
+        if unmapped_results:
+            raise RuntimeError(
+                f"{tool_label}: {len(unmapped_results)} finding(s) could not be mapped inside repository root "
+                f"'{root.resolve()}' (e.g. {unmapped_results[:3]}). Fix tool paths or configure "
+                "[misra.external_path_prefix_map]."
+            )
+        return tool_name, tool_version, findings, analyzed_files
 
     raise RuntimeError(
         f"{tool_label}: unrecognized report format (expected SARIF 2.1.0 with 'runs' or JSON with 'tool' + 'findings')"
@@ -817,10 +1009,10 @@ def _run_external_checker(
     ccdb_path: Path,
     allowed_files: set[str],
     tool_label: str,
-) -> tuple[bool, int, str, str | None, str | None, list[Finding]]:
-    """Execute external MISRA checker and require parseable SARIF 2.1.0 / JSON output with tool & version (N7)."""
+) -> tuple[bool, int, str, str | None, str | None, list[Finding], set[str]]:
+    """Execute external MISRA checker and require parseable SARIF 2.1.0 / JSON output with tool & version (N7, N25)."""
     if not raw_cmd:
-        return False, 1, f"{tool_label}: command not configured", None, None, []
+        return False, 1, f"{tool_label}: command not configured", None, None, [], set()
 
     if sarif_cfg_path:
         sarif_path = Path(sarif_cfg_path)
@@ -851,12 +1043,12 @@ def _run_external_checker(
         try:
             payload = json.loads(sarif_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
-            return False, res.returncode or 1, f"{tool_label}: failed to parse {sarif_path}: {exc}", None, None, []
+            return False, res.returncode or 1, f"{tool_label}: failed to parse {sarif_path}: {exc}", None, None, [], set()
     elif res.stdout.strip().startswith("{"):
         try:
             payload = json.loads(res.stdout)
         except json.JSONDecodeError as exc:
-            return False, res.returncode or 1, f"{tool_label}: invalid JSON on stdout: {exc}", None, None, []
+            return False, res.returncode or 1, f"{tool_label}: invalid JSON on stdout: {exc}", None, None, [], set()
     else:
         return (
             False,
@@ -866,14 +1058,19 @@ def _run_external_checker(
             None,
             None,
             [],
+            set(),
         )
 
     try:
-        t_name, t_ver, findings = _parse_external_checker_payload(
-            payload, root=manifest.root, allowed_files=allowed_files, tool_label=tool_label
+        t_name, t_ver, findings, analyzed_files = _parse_external_checker_payload(
+            payload,
+            root=manifest.root,
+            allowed_files=allowed_files,
+            tool_label=tool_label,
+            prefix_map=manifest.misra.external_path_prefix_map,
         )
     except RuntimeError as exc:
-        return False, res.returncode or 1, str(exc), None, None, []
+        return False, res.returncode or 1, str(exc), None, None, [], set()
 
     # Fail closed if the tool returned non-zero with 0 findings parsed (crashed after partial/empty report).
     if res.returncode != 0 and not findings:
@@ -884,8 +1081,9 @@ def _run_external_checker(
             t_name,
             t_ver,
             [],
+            set(),
         )
-    return True, res.returncode, raw_out, t_name, t_ver, findings
+    return True, res.returncode, raw_out, t_name, t_ver, findings, analyzed_files
 
 
 def _strip_comments_preserve_lines(text: str) -> str:
@@ -984,8 +1182,13 @@ def _check_header_include_guard(logical_lines: list[tuple[int, str]]) -> bool:
     return depth == 0
 
 
-def run_structural_checks(manifest: Manifest, project_files: list[Path]) -> list[Finding]:
-    """Deterministic lexical checks for C++ preprocessor safety rules (R8)."""
+def run_structural_checks(
+    manifest: Manifest,
+    project_files: list[Path],
+    *,
+    cpp_headers: set[str] | None = None,
+) -> list[Finding]:
+    """Deterministic lexical checks for C++ preprocessor safety rules (R8, N24)."""
     if manifest.misra.cpp_standard == "none":
         return []
 
@@ -998,8 +1201,10 @@ def run_structural_checks(manifest: Manifest, project_files: list[Path]) -> list
     for path in project_files:
         rel = path.relative_to(manifest.root.resolve()).as_posix()
         suffix = path.suffix.lower()
-        # Only apply C++ structural rules to C++ sources and headers (skip pure .c files handled by cppcheck).
+        # Only apply C++ structural rules to C++ sources and C++-classified headers (skip pure C files/headers).
         if suffix in C_SOURCE_EXTS:
+            continue
+        if cpp_headers is not None and suffix in HEADER_EXTS and rel not in cpp_headers:
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         stripped_text = _strip_comments_preserve_lines(text)
@@ -1432,6 +1637,15 @@ def run_misra_check(
     c_analyzed: set[str] = set()
     cpp_analyzed: set[str] = set()
 
+    (
+        c_included_headers,
+        cpp_included_headers,
+        unincluded_c_headers,
+        unincluded_cpp_headers,
+        expected_c_headers,
+        expected_cpp_headers,
+    ) = _classify_project_headers(manifest, ccdb_entries=ccdb_entries, allowed_files=allowed_files)
+
     if analyzers["cppcheck"]["enabled"]:
         try:
             cc_findings = run_cppcheck_misra(
@@ -1442,6 +1656,8 @@ def run_misra_check(
                 cppcheck=cppcheck,
                 rule_texts=rule_texts,
                 analyzed_files_out=c_analyzed,
+                included_headers_override=c_included_headers,
+                unincluded_headers_override=unincluded_c_headers,
             )
             all_findings.extend(cc_findings)
             analyzers["cppcheck"]["completed"] = True
@@ -1453,7 +1669,7 @@ def run_misra_check(
             errors.append(str(exc))
 
     if analyzers["external_c"]["enabled"]:
-        ext_ok, ext_rc, ext_out, t_name, t_ver, ext_findings = _run_external_checker(
+        ext_ok, ext_rc, ext_out, t_name, t_ver, ext_findings, ext_analyzed = _run_external_checker(
             manifest,
             raw_cmd=manifest.misra.external_c_checker,
             sarif_cfg_path=manifest.misra.external_c_sarif,
@@ -1471,9 +1687,8 @@ def run_misra_check(
         analyzers["external_c"]["findings_count"] = len(ext_findings)
         if ext_ok:
             all_findings.extend(ext_findings)
-            c_files = {rel for rel in allowed_files if Path(rel).suffix.lower() in (".c", ".h")}
-            c_analyzed.update(c_files)
-            analyzers["external_c"]["files_analyzed"] = len(c_files)
+            c_analyzed.update(ext_analyzed)
+            analyzers["external_c"]["files_analyzed"] = len(ext_analyzed)
         else:
             errors.append(f"External MISRA C:2012 checker failed: {ext_out}")
 
@@ -1489,6 +1704,8 @@ def run_misra_check(
                 clang_tidy=clang_tidy,
                 cxx=cxx,
                 analyzed_files_out=cpp_analyzed,
+                included_headers_override=cpp_included_headers,
+                unincluded_headers_override=unincluded_cpp_headers,
             )
             all_findings.extend(ct_findings)
             analyzers["clang_tidy"]["completed"] = True
@@ -1500,7 +1717,7 @@ def run_misra_check(
             errors.append(str(exc))
 
     if analyzers["external_cpp"]["enabled"]:
-        ext_ok, ext_rc, ext_out, t_name, t_ver, ext_findings = _run_external_checker(
+        ext_ok, ext_rc, ext_out, t_name, t_ver, ext_findings, ext_analyzed = _run_external_checker(
             manifest,
             raw_cmd=manifest.misra.external_cpp_checker,
             sarif_cfg_path=manifest.misra.external_cpp_sarif,
@@ -1518,38 +1735,44 @@ def run_misra_check(
         analyzers["external_cpp"]["findings_count"] = len(ext_findings)
         if ext_ok:
             all_findings.extend(ext_findings)
-            cpp_files = {rel for rel in allowed_files if Path(rel).suffix.lower() not in C_SOURCE_EXTS}
-            cpp_analyzed.update(cpp_files)
-            analyzers["external_cpp"]["files_analyzed"] = len(cpp_files)
+            cpp_analyzed.update(ext_analyzed)
+            analyzers["external_cpp"]["files_analyzed"] = len(ext_analyzed)
         else:
             errors.append(f"External MISRA C++:2023 checker failed: {ext_out}")
 
     if analyzers["structural"]["enabled"]:
-        st_findings = run_structural_checks(manifest, project_files)
+        st_findings = run_structural_checks(manifest, project_files, cpp_headers=expected_cpp_headers)
         all_findings.extend(st_findings)
         analyzers["structural"]["completed"] = True
         analyzers["structural"]["files_analyzed"] = sum(
-            1 for p in project_files if p.suffix.lower() not in C_SOURCE_EXTS
+            1
+            for p in project_files
+            if p.suffix.lower() not in C_SOURCE_EXTS
+            and (
+                p.suffix.lower() not in HEADER_EXTS
+                or p.relative_to(root_res).as_posix() in expected_cpp_headers
+            )
         )
         analyzers["structural"]["findings_count"] = len(st_findings)
 
     all_findings.sort(key=lambda f: (f.file, f.line, f.column, f.rule, f.tool))
 
-    # Mapped-sources completeness check (M4, N6).
+    # Mapped-sources completeness check (M4, N6, N24, N25).
     mapped_missing: list[str] = []
     if manifest.misra.require_all_sources_analyzed:
         if manifest.misra.c_standard != "none":
-            expected_c = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() in (".c", ".h"))
+            expected_c = sorted(
+                {rel for rel in allowed_files if Path(rel).suffix.lower() in C_SOURCE_EXTS} | expected_c_headers
+            )
             for rel in expected_c:
-                if rel not in c_analyzed:
+                if rel not in c_analyzed and rel not in mapped_missing:
                     mapped_missing.append(rel)
-        if manifest.misra.cpp_standard == "clang-tidy-safety":
-            cpp_exts = {".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx"}
-            if manifest.misra.c_standard == "none":
-                cpp_exts.add(".h")
-            expected_cpp = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() in cpp_exts)
+        if manifest.misra.cpp_standard != "none":
+            expected_cpp = sorted(
+                {rel for rel in allowed_files if Path(rel).suffix.lower() in CPP_SOURCE_EXTS} | expected_cpp_headers
+            )
             for rel in expected_cpp:
-                if rel not in cpp_analyzed:
+                if rel not in cpp_analyzed and rel not in mapped_missing:
                     mapped_missing.append(rel)
     if mapped_missing:
         errors.append(f"Project source/header file(s) missing from MISRA analysis: {mapped_missing}")

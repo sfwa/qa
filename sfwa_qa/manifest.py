@@ -165,6 +165,7 @@ class CoverageConfig:
     cmake_args: tuple[str, ...] = ()
     require_all_sources_mapped: bool = True
     check_uninstantiated_templates: bool = True
+    parallel_jobs: int | None = None
     configs: tuple[CoverageMatrixEntry, ...] = (CoverageMatrixEntry(name="default"),)
 
 
@@ -183,10 +184,12 @@ class MisraConfig:
     require_all_sources_analyzed: bool = True
     cppcheck_platform: str = "auto"
     fail_on_loose_baseline: bool = False
+    unincluded_h_language: str = "auto"
     external_c_checker: tuple[str, ...] = ()
     external_c_sarif: str | None = None
     external_cpp_checker: tuple[str, ...] = ()
     external_cpp_sarif: str | None = None
+    external_path_prefix_map: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -479,6 +482,12 @@ def load_manifest(manifest_path: Path) -> Manifest:
     cov_target = _as_opt_str(cov_raw.get("target"), "coverage.target")
     if cov_runner in ("executable_target", "cmake_target") and not cov_target:
         raise ManifestError(f"coverage.runner={cov_runner!r} requires 'coverage.target'")
+    cov_jobs_raw = cov_raw.get("parallel_jobs")
+    cov_jobs: int | None = None
+    if cov_jobs_raw is not None:
+        if isinstance(cov_jobs_raw, bool) or not isinstance(cov_jobs_raw, int) or cov_jobs_raw < 1:
+            raise ManifestError("Field 'coverage.parallel_jobs' must be a positive integer")
+        cov_jobs = cov_jobs_raw
     coverage = CoverageConfig(
         enabled=bool(cov_raw.get("enabled", True)),
         mode=cov_mode,
@@ -502,6 +511,7 @@ def load_manifest(manifest_path: Path) -> Manifest:
         cmake_args=_as_str_tuple(cov_raw.get("cmake_args"), "coverage.cmake_args"),
         require_all_sources_mapped=bool(cov_raw.get("require_all_sources_mapped", True)),
         check_uninstantiated_templates=bool(cov_raw.get("check_uninstantiated_templates", True)),
+        parallel_jobs=cov_jobs,
         configs=tuple(cov_configs),
     )
 
@@ -528,6 +538,17 @@ def load_manifest(manifest_path: Path) -> Manifest:
         )
     if cpp_std not in VALID_CPP_STANDARDS:
         raise ManifestError(f"Invalid misra.cpp_standard {cpp_std!r} (valid: {sorted(VALID_CPP_STANDARDS)})")
+    unincl_h_lang = _as_opt_str(misra_raw.get("unincluded_h_language"), "misra.unincluded_h_language") or "auto"
+    if unincl_h_lang not in ("auto", "c", "cpp"):
+        raise ManifestError(f"Invalid misra.unincluded_h_language {unincl_h_lang!r} (valid: ['auto', 'c', 'cpp'])")
+    ext_map_raw = misra_raw.get("external_path_prefix_map", {})
+    if not isinstance(ext_map_raw, dict):
+        raise ManifestError("Field 'misra.external_path_prefix_map' must be a table of {prefix = replacement}")
+    ext_path_map: list[tuple[str, str]] = []
+    for k, v in ext_map_raw.items():
+        if not isinstance(k, str) or not k.strip() or not isinstance(v, str):
+            raise ManifestError("Entries in 'misra.external_path_prefix_map' must be non-empty string -> string")
+        ext_path_map.append((k.strip(), v.strip()))
     external_c_checker = _as_str_tuple(misra_raw.get("external_c_checker"), "misra.external_c_checker")
     external_c_sarif = _as_opt_str(misra_raw.get("external_c_sarif"), "misra.external_c_sarif")
     external_cpp_checker = _as_str_tuple(misra_raw.get("external_cpp_checker"), "misra.external_cpp_checker")
@@ -546,10 +567,12 @@ def load_manifest(manifest_path: Path) -> Manifest:
         require_all_sources_analyzed=bool(misra_raw.get("require_all_sources_analyzed", True)),
         cppcheck_platform=_as_opt_str(misra_raw.get("cppcheck_platform"), "misra.cppcheck_platform") or "auto",
         fail_on_loose_baseline=bool(misra_raw.get("fail_on_loose_baseline", False)),
+        unincluded_h_language=unincl_h_lang,
         external_c_checker=external_c_checker,
         external_c_sarif=external_c_sarif,
         external_cpp_checker=external_cpp_checker,
         external_cpp_sarif=external_cpp_sarif,
+        external_path_prefix_map=tuple(ext_path_map),
     )
     if misra.enabled and misra.mode == "ratchet" and not misra.baseline:
         raise ManifestError("misra.mode='ratchet' requires 'misra.baseline' path")

@@ -64,9 +64,9 @@ def _generate_ccdb(manifest: Manifest, build_dir: Path, cmake: str, cc: str, cxx
         raise RuntimeError("Clang C++ compiler required for LLVM IR coupling analysis")
 
     cmd = [cmake_bin, "-S", str(manifest.root), "-B", str(build_dir), "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
-    if manifest.project.has_c and cc_bin:
+    if cc_bin:
         cmd.append(f"-DCMAKE_C_COMPILER={cc_bin}")
-    if manifest.project.has_cpp and cxx_bin:
+    if cxx_bin:
         cmd.append(f"-DCMAKE_CXX_COMPILER={cxx_bin}")
     cmd.extend(manifest.build_cmake_args)
     cmd.extend(manifest.misra.cmake_args)

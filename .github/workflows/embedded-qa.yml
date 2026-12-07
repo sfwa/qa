@@ -64,6 +64,11 @@ on:
         type: string
         required: false
         default: '["default"]'
+      coverage_jobs:
+        description: "Optional positive integer cap on parallel build jobs during coverage (--jobs)"
+        type: string
+        required: false
+        default: ""
       host_runners:
         description: "JSON array of {label, runner} objects for host compiler tests"
         type: string
@@ -187,11 +192,19 @@ jobs:
           PY
 
       - name: Run coverage (region/line/branch/MC/DC) gate
+        env:
+          COVERAGE_JOBS: ${{ inputs.coverage_jobs }}
         run: |
-          sfwa-qa --manifest "${{ inputs.manifest }}" coverage \
-            --config "${{ matrix.config }}" \
-            --build-dir "build-coverage-${{ matrix.config }}" \
+          set -euo pipefail
+          cov_args=(
+            --config "${{ matrix.config }}"
+            --build-dir "build-coverage-${{ matrix.config }}"
             --no-html
+          )
+          if [ -n "${COVERAGE_JOBS}" ]; then
+            cov_args+=(--jobs "${COVERAGE_JOBS}")
+          fi
+          sfwa-qa --manifest "${{ inputs.manifest }}" coverage "${cov_args[@]}"
 
       - name: Verify offline --from-dir analysis without toolchain
         if: ${{ inputs.verify_offline_from_dir }}
