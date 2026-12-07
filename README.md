@@ -186,7 +186,7 @@ jobs:
 | Input | Default | Purpose |
 | :--- | :--- | :--- |
 | `manifest` | `.sfwa-qa.toml` | Path to repository QA manifest |
-| `toolchain_image` | `ghcr.io/sfwa/qa-toolchain@sha256:...` | Pinned multi-arch container digest used across all CI jobs (also recorded in QDP `SCI.json`) |
+| `toolchain_image` | `ghcr.io/sfwa/qa-toolchain@sha256:af019c3...` | Pinned multi-arch `0.2.0` container digest used across all CI jobs (also recorded in QDP `SCI.json`) |
 | `coverage_configs` | `'["default"]'` | JSON array of `[[coverage.configs]]` names to gate |
 | `coverage_jobs` | `""` *(manifest / CPU default)* | Optional positive integer cap on parallel coverage compile jobs (`--jobs`, useful on memory-bounded runners) |
 | `coverage_runners` | `x86_64` + `arm64` Ubuntu 24.04 | JSON array of `{label, runner}` for coverage matrix |
