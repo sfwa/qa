@@ -760,6 +760,81 @@ def _template_span_matches(tmpl: dict[str, Any], span: tuple[int, int, int, int]
     return dline <= r_ls <= b2 and b1 <= r_le <= b2
 
 
+def _count_fn_lines_from_regions(regions: list[Any], target_fid: int) -> dict[int, int]:
+    """Compute per-line execution counts for one Clang function instantiation via LLVM segment sweep (N38)."""
+    recs: list[tuple[int, int, int, int, int, int]] = []
+    for r in regions:
+        if not isinstance(r, list) or len(r) < 8 or int(r[5]) != target_fid:
+            continue
+        kind = int(r[7])
+        if kind not in (0, 1, 2, 3):  # Code, Expansion, Skipped, Gap
+            continue
+        recs.append((int(r[0]), int(r[1]), int(r[2]), int(r[3]), int(r[4]), kind))
+    if not recs:
+        return {}
+    # Sort by start ascending, end descending so enclosing regions precede nested regions.
+    recs.sort(key=lambda x: (x[0], x[1], -x[2], -x[3]))
+    active: list[tuple[int, int, int, int, int, int]] = []
+    segments: list[tuple[int, int, int, bool, bool, bool]] = []  # (line, col, count, has_count, is_entry, is_gap)
+
+    def _emit(line: int, col: int, reg: tuple[int, int, int, int, int, int] | None, is_entry: bool) -> None:
+        if reg is None or reg[5] == 2:  # SkippedRegion
+            segments.append((line, col, 0, False, False, False))
+        else:
+            segments.append((line, col, reg[4], True, is_entry, reg[5] == 3))
+
+    def _pop_until(pos: tuple[int, int]) -> None:
+        while active and (active[-1][2], active[-1][3]) <= pos:
+            popped = active.pop()
+            end_pos = (popped[2], popped[3])
+            while active and (active[-1][2], active[-1][3]) == end_pos:
+                active.pop()
+            _emit(end_pos[0], end_pos[1], active[-1] if active else None, False)
+
+    for reg in recs:
+        _pop_until((reg[0], reg[1]))
+        active.append(reg)
+        _emit(reg[0], reg[1], reg, True)
+    while active:
+        popped = active.pop()
+        end_pos = (popped[2], popped[3])
+        while active and (active[-1][2], active[-1][3]) == end_pos:
+            active.pop()
+        _emit(end_pos[0], end_pos[1], active[-1] if active else None, False)
+
+    dedup: list[tuple[int, int, int, bool, bool, bool]] = []
+    for seg in segments:
+        if dedup and dedup[-1][0] == seg[0] and dedup[-1][1] == seg[1]:
+            dedup[-1] = seg
+        else:
+            dedup.append(seg)
+    if not dedup:
+        return {}
+
+    by_line: dict[int, list[tuple[int, int, int, bool, bool, bool]]] = {}
+    for seg in dedup:
+        by_line.setdefault(seg[0], []).append(seg)
+
+    line_counts: dict[int, int] = {}
+    wrapped: tuple[int, int, int, bool, bool, bool] | None = None
+    for lno in range(dedup[0][0], dedup[-1][0] + 1):
+        segs = by_line.get(lno, [])
+        starts_at_col1 = bool(segs and segs[0][1] == 1)
+        eff_wrapped = None if starts_at_col1 else wrapped
+        non_gap_entries = [s for s in segs if s[3] and s[4] and not s[5]]
+        has_mapped_wrapped = eff_wrapped is not None and eff_wrapped[3] and not eff_wrapped[5]
+        if non_gap_entries:
+            cnt = max(s[2] for s in non_gap_entries)
+            if has_mapped_wrapped:
+                cnt = max(cnt, eff_wrapped[2])
+            line_counts[lno] = cnt
+        elif has_mapped_wrapped:
+            line_counts[lno] = eff_wrapped[2]
+        if segs:
+            wrapped = segs[-1]
+    return line_counts
+
+
 def load_coverage_dir(
     cov_dir: Path,
     *,
@@ -776,6 +851,7 @@ def load_coverage_dir(
         raise RuntimeError(f"Expected full coverage JSON not found: {cov_json_path}")
 
     exported = json.loads(cov_json_path.read_text(encoding="utf-8"))
+    is_gcov_export = str(exported.get("type") or "") == "sfwa.gcov.export"
     d0 = exported["data"][0]
 
     src_cache: dict[str, list[str]] = {}
@@ -799,9 +875,53 @@ def load_coverage_dir(
     per_inst_branches: dict[tuple[str, str, int, int, int, int, int], list[int]] = {}
     has_func_branches = False
 
+    # Per-instantiation statement (region + line) aggregation for Clang (N38):
+    # aggregate CodeRegions (kind == 0) and per-function lines strictly per `mangled` instantiation
+    # so Clang and GCC apply the exact same per-instantiation rule across statements, branches, and MC/DC.
+    per_inst_regions: dict[tuple[str, str, int, int, int, int, int], int] = {}
+    per_inst_lines: dict[tuple[str, str, int], int] = {}
+    has_func_regions = False
+    has_func_lines = False
+
     for fn_entry in d0.get("functions") or []:
         fnames = fn_entry.get("filenames") or []
         mangled = str(fn_entry.get("name") or "<unknown>")
+
+        if not is_gcov_export:
+            fn_regions = fn_entry.get("regions")
+            if isinstance(fn_regions, list) and fn_regions:
+                reg_occ: dict[tuple[str, int, int, int, int], int] = {}
+                owned_fids: dict[int, str] = {}
+                for fid_i, raw_fn in enumerate(fnames):
+                    frel_i = normalize_rel_path(raw_fn, manifest.root, source_roots)
+                    if frel_i in included_files:
+                        owned_fids[fid_i] = frel_i
+                for reg in fn_regions:
+                    if not isinstance(reg, list) or len(reg) < 8:
+                        continue
+                    if int(reg[7]) != 0:  # CodeRegion only
+                        continue
+                    fid = int(reg[5])
+                    frel = owned_fids.get(fid)
+                    if frel is None:
+                        continue
+                    has_func_regions = True
+                    rspan = (frel, int(reg[0]), int(reg[1]), int(reg[2]), int(reg[3]))
+                    occ = reg_occ.get(rspan, 0)
+                    reg_occ[rspan] = occ + 1
+                    rkey = (frel, mangled, rspan[1], rspan[2], rspan[3], rspan[4], occ)
+                    per_inst_regions[rkey] = per_inst_regions.get(rkey, 0) + int(reg[4])
+                if owned_fids:
+                    fn_line_max: dict[tuple[str, int], int] = {}
+                    for fid_i, frel_i in owned_fids.items():
+                        for lno, lcnt in _count_fn_lines_from_regions(fn_regions, fid_i).items():
+                            lk = (frel_i, lno)
+                            if lk not in fn_line_max or lcnt > fn_line_max[lk]:
+                                fn_line_max[lk] = lcnt
+                    for (frel_i, lno), lcnt in fn_line_max.items():
+                        has_func_lines = True
+                        lkey = (frel_i, mangled, lno)
+                        per_inst_lines[lkey] = per_inst_lines.get(lkey, 0) + lcnt
 
         fn_branches = fn_entry.get("branches")
         if isinstance(fn_branches, list) and fn_branches:
@@ -852,6 +972,14 @@ def load_coverage_dir(
             elif len(per_inst_raw[key]) == len(conds):
                 per_inst_raw[key] = [a or b for a, b in zip(per_inst_raw[key], conds)]
 
+    per_inst_reg_by_file: dict[str, list[int]] = {}
+    for (frel, *_), cnt in per_inst_regions.items():
+        per_inst_reg_by_file.setdefault(frel, []).append(cnt)
+
+    per_inst_line_by_file: dict[str, list[int]] = {}
+    for (frel, *_), cnt in per_inst_lines.items():
+        per_inst_line_by_file.setdefault(frel, []).append(cnt)
+
     per_inst_br_by_file: dict[str, list[list[int]]] = {}
     for (frel, *_), counts in per_inst_branches.items():
         per_inst_br_by_file.setdefault(frel, []).append(counts)
@@ -881,6 +1009,10 @@ def load_coverage_dir(
     total_mcdc_covered = 0
     total_br_count = 0
     total_br_covered = 0
+    total_reg_count = 0
+    total_reg_covered = 0
+    total_line_count = 0
+    total_line_covered = 0
     used_file_records_mcdc = False
 
     for fentry in sorted(d0["files"], key=lambda x: normalize_rel_path(x["filename"], manifest.root, source_roots)):
@@ -935,6 +1067,26 @@ def load_coverage_dir(
         else:
             file_mcdc = clean_metric(None)
 
+        if has_func_regions:
+            f_regs = per_inst_reg_by_file.get(rel, [])
+            f_reg_cnt = len(f_regs)
+            f_reg_cov = sum(1 for c in f_regs if c > 0)
+            file_regions = clean_metric({"count": f_reg_cnt, "covered": f_reg_cov})
+            total_reg_count += f_reg_cnt
+            total_reg_covered += f_reg_cov
+        else:
+            file_regions = clean_metric(fs.get("regions"))
+
+        if has_func_lines:
+            f_lns = per_inst_line_by_file.get(rel, [])
+            f_ln_cnt = len(f_lns)
+            f_ln_cov = sum(1 for c in f_lns if c > 0)
+            file_lines_metric = clean_metric({"count": f_ln_cnt, "covered": f_ln_cov})
+            total_line_count += f_ln_cnt
+            total_line_covered += f_ln_cov
+        else:
+            file_lines_metric = clean_metric(fs.get("lines"))
+
         if has_func_branches:
             f_brs = per_inst_br_by_file.get(rel, [])
             f_br_cnt = 2 * len(f_brs)
@@ -950,10 +1102,10 @@ def load_coverage_dir(
         files_summary.append(
             {
                 "file": rel,
-                "regions": clean_metric(fs.get("regions")),
+                "regions": file_regions,
                 "functions": clean_metric(fs.get("functions")),
                 "instantiations": clean_metric(fs.get("instantiations")),
-                "lines": clean_metric(fs.get("lines")),
+                "lines": file_lines_metric,
                 "branches": file_branches,
                 "mcdc": file_mcdc,
                 "mcdc_decisions": summarize_mcdc_decisions(file_decisions),
@@ -1002,6 +1154,16 @@ def load_coverage_dir(
     else:
         totals_mcdc = clean_metric(None)
 
+    totals_regions = (
+        clean_metric({"count": total_reg_count, "covered": total_reg_covered})
+        if has_func_regions
+        else clean_metric(totals_raw.get("regions"))
+    )
+    totals_lines = (
+        clean_metric({"count": total_line_count, "covered": total_line_covered})
+        if has_func_lines
+        else clean_metric(totals_raw.get("lines"))
+    )
     totals_branches = (
         clean_metric({"count": total_br_count, "covered": total_br_covered})
         if has_func_branches
@@ -1009,10 +1171,10 @@ def load_coverage_dir(
     )
 
     totals = {
-        "regions": clean_metric(totals_raw.get("regions")),
+        "regions": totals_regions,
         "functions": clean_metric(totals_raw.get("functions")),
         "instantiations": clean_metric(totals_raw.get("instantiations")),
-        "lines": clean_metric(totals_raw.get("lines")),
+        "lines": totals_lines,
         "branches": totals_branches,
         "mcdc": totals_mcdc,
     }
@@ -1111,8 +1273,8 @@ def render_markdown(summary: dict[str, Any]) -> str:
     lines.append(f"- **Instrumentation flags:** `{inst_flags}`")
     lines.append(
         "- **Template coverage policy:** `per-instantiation` (every template instantiation must independently "
-        "satisfy decision/branch and MC/DC coverage; compile-time-only `constexpr` functions count as uncovered "
-        "unless called at runtime)"
+        "satisfy statement (region/line), decision/branch, and MC/DC coverage; compile-time-only `constexpr` "
+        "functions count as uncovered unless called at runtime)"
     )
     lines.append(f"- **Primary config:** `{summary['primary_config']}` — {primary['description']}")
     lines.append("- **Machine-readable snapshot:** [`docs/coverage_baseline.json`](coverage_baseline.json)")
@@ -1549,10 +1711,12 @@ def _export_gcc_gcov_dir(
         fb = file_branches.get(rel, {})
         fc = file_conds.get(rel, {})
 
-        # A source line is covered under GCC only if EVERY function/template instantiation on that line
-        # executed all of its blocks (handling multi-TU inline functions whose branches merge across TUs, N28).
-        line_inst_status: dict[int, list[bool]] = {}
+        # Count statement/line coverage per function/template instantiation `(fn_name, lno)`
+        # (matching Clang's per-instantiation region/line policy and handling multi-TU inline functions, N28, N38).
+        l_cnt = 0
+        l_cov = 0
         for (fn_name, lno), info in fl.items():
+            l_cnt += 1
             if info["count"] <= 0:
                 inst_cov = False
             elif info["seen_clean"]:
@@ -1561,10 +1725,8 @@ def _export_gcc_gcov_dir(
                 inst_cov = all(fb.get((fn_name, lno, bi), 0) > 0 for bi in range(info["branch_count"]))
             else:
                 inst_cov = False
-            line_inst_status.setdefault(lno, []).append(inst_cov)
-
-        l_cnt = len(line_inst_status)
-        l_cov = sum(1 for statuses in line_inst_status.values() if statuses and all(statuses))
+            if inst_cov:
+                l_cov += 1
         # Group functions by (start_line, start_col) for `functions` vs individual `instantiations`.
         fn_locs: dict[tuple[int, int], int] = {}
         for fobj in ff.values():

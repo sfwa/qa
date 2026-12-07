@@ -47,9 +47,10 @@
   `clang-tidy-safety` (C++ safety profile) cap DO-178C `A-5.4` at `PARTIAL`;
   full `A-5.4` pre-qualification requires a dedicated MISRA checker emitting
   SARIF 2.1.0 / JSON (`external-c2012` / `external-cpp2023`) or manual rule audit.
-- Structural coverage policy: C++ template **decision/branch and MC/DC** coverage
-  are evaluated **per instantiation** (every template instantiation must
-  independently satisfy branch/decision and MC/DC criteria in both the gate and
+- Structural coverage policy: C++ template **statement (region/line),
+  decision/branch, and MC/DC** coverage are all evaluated **per instantiation**
+  under both Clang and GCC (every template instantiation must independently
+  satisfy statement, decision/branch, and MC/DC criteria in both the gate and
   the report; uninstantiated template members are rejected). `constexpr`
   functions that execute only at compile time (e.g. `static_assert`) count as
   uncovered under both Clang and GCC and must be called at runtime by the test

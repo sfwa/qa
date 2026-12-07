@@ -445,29 +445,38 @@ def run_cppcheck_misra(
     if manifest.misra.c_standard != "c2012":
         return []
 
-    c_entries: list[tuple[str, Path, dict[str, Any]]] = []
-    seen_c: set[str] = set()
+    owned_c: list[tuple[str, Path, dict[str, Any]]] = []
+    fallback_c: list[tuple[str, Path, dict[str, Any]]] = []
+    seen_c_paths: set[Path] = set()
+    seen_owned_c: set[str] = set()
     for entry in ccdb_entries:
         raw_file = str(entry.get("file", ""))
-        rel = _normalize_rel(raw_file, manifest.root)
-        if rel is None or rel not in allowed_files or rel in seen_c:
+        p = Path(raw_file)
+        p = p.resolve() if p.is_absolute() else (Path(entry.get("directory", manifest.root)) / p).resolve()
+        if p.suffix.lower() not in C_SOURCE_EXTS or p in seen_c_paths or not p.is_file():
             continue
-        p = (manifest.root / rel).resolve()
-        if p.suffix.lower() in C_SOURCE_EXTS:
-            seen_c.add(rel)
-            c_entries.append((rel, p, entry))
+        seen_c_paths.add(p)
+        rel = _normalize_rel(str(p), manifest.root)
+        if rel is None:
+            continue
+        if rel in allowed_files:
+            seen_owned_c.add(rel)
+            owned_c.append((rel, p, entry))
+        else:
+            fallback_c.append((rel, p, entry))
 
-    if analyzed_files_out is not None:
-        analyzed_files_out.update(seen_c)
+    # For header-only C libraries (no owned .c TUs), analyze repo C TUs (e.g. unit tests) in Pass 1
+    # while filtering findings strictly to `allowed_files`, matching `run_clang_tidy_misra` (N37).
+    target_c = owned_c if owned_c else fallback_c
+    target_raw_entries = [e for _, _, e in target_c]
 
-    # Detect owned C `.h` headers not included by any TU and generate probe `.c` TUs (N6, N24).
-    c_raw_entries = [e for _, _, e in c_entries]
+    # Detect owned C `.h` headers not included by any analyzed C TU and generate probe `.c` TUs (N6, N24, N37).
     if included_headers_override is not None:
         included_headers = set(included_headers_override)
     else:
-        included_headers = _collect_included_owned_headers(c_raw_entries, root=manifest.root, allowed_files=allowed_files)
-    if analyzed_files_out is not None:
-        analyzed_files_out.update(included_headers)
+        included_headers = _collect_included_owned_headers(
+            target_raw_entries, root=manifest.root, allowed_files=allowed_files
+        )
 
     if unincluded_headers_override is not None:
         unincluded_c_headers = list(unincluded_headers_override)
@@ -475,7 +484,14 @@ def run_cppcheck_misra(
         owned_c_headers = sorted(rel for rel in allowed_files if Path(rel).suffix.lower() == ".h")
         unincluded_c_headers = [rel for rel in owned_c_headers if rel not in included_headers]
 
-    if not c_entries and not unincluded_c_headers:
+    # Defense-in-depth invariant (N37): never mark a header as included/analyzed if no C TU will run on it.
+    if not target_c and included_headers:
+        for rel_h in sorted(included_headers):
+            if rel_h not in unincluded_c_headers:
+                unincluded_c_headers.append(rel_h)
+        included_headers.clear()
+
+    if not target_c and not unincluded_c_headers:
         return []
 
     cppcheck_bin = _resolve_tool(cppcheck)
@@ -494,7 +510,7 @@ def run_cppcheck_misra(
     # Collect unique include paths across C TUs and ONLY common defines (never leaking per-TU -D flags, N5).
     merged_includes: list[str] = []
     seen_inc: set[str] = set()
-    for _, _, entry in c_entries:
+    for _, _, entry in target_c:
         incs, _ = _extract_tu_flags(entry)
         for inc in incs:
             if inc not in seen_inc:
@@ -506,13 +522,13 @@ def run_cppcheck_misra(
             if flag not in seen_inc:
                 seen_inc.add(flag)
                 merged_includes.append(flag)
-    common_defs = _common_defines(c_raw_entries)
+    common_defs = _common_defines(target_raw_entries)
 
     c_std = manifest.project.c_std or "c99"
     platform = _resolve_cppcheck_platform(manifest)
 
     # Pass 1: filtered compile_commands.json preserving each C TU's exact -D and -I flags (+ unincluded .h probes).
-    project_ccdb_entries: list[dict[str, Any]] = [e for _, _, e in sorted(c_entries, key=lambda item: item[0])]
+    project_ccdb_entries: list[dict[str, Any]] = [e for _, _, e in sorted(target_c, key=lambda item: item[0])]
     if unincluded_c_headers:
         probe_dir = work_dir / "hdr_probes_c"
         if probe_dir.exists():
@@ -529,8 +545,6 @@ def run_cppcheck_misra(
                     "arguments": ["cc", f"-std={c_std}", *merged_includes, *common_defs, "-c", str(probe_src)],
                 }
             )
-            if analyzed_files_out is not None:
-                analyzed_files_out.add(rel_h)
 
     p1_ccdb = work_dir / "cppcheck-c-compile-commands.json"
     p1_ccdb.write_text(json.dumps(project_ccdb_entries, indent=2) + "\n", encoding="utf-8")
@@ -557,8 +571,10 @@ def run_cppcheck_misra(
 
     all_parsed = _parse_cppcheck_output(p1_res.stderr, root=manifest.root, allowed_files=allowed_files)
 
-    # Pass 2: whole-program file-list pass with ONLY common defines for cross-TU rules (5.x, 8.3, 8.5, 8.6, 8.7).
-    if c_entries:
+    # Pass 2: whole-program file-list pass across owned C TUs with ONLY common defines for cross-TU rules (5.x, 8.3, 8.5, 8.6, 8.7).
+    if owned_c:
+        owned_raw_entries = [e for _, _, e in owned_c]
+        owned_common_defs = _common_defines(owned_raw_entries)
         p2_cache = work_dir / "cppcheck-cache-p2"
         if p2_cache.exists():
             shutil.rmtree(p2_cache)
@@ -567,8 +583,8 @@ def run_cppcheck_misra(
             *base_flags,
             f"--cppcheck-build-dir={p2_cache}",
             *merged_includes,
-            *common_defs,
-            *[str(p) for _, p, _ in sorted(c_entries, key=lambda item: item[0])],
+            *owned_common_defs,
+            *[str(p) for _, p, _ in sorted(owned_c, key=lambda item: item[0])],
         ]
         p2_res = subprocess.run(p2_cmd, capture_output=True, text=True)
         if p2_res.returncode != 0:
@@ -581,6 +597,11 @@ def run_cppcheck_misra(
                 only_rules=_CPPCHECK_CROSS_TU_RULES,
             )
         )
+
+    if analyzed_files_out is not None:
+        analyzed_files_out.update(seen_owned_c)
+        analyzed_files_out.update(included_headers)
+        analyzed_files_out.update(unincluded_c_headers)
 
     findings: list[Finding] = []
     seen_keys: set[tuple[str, int, int, str, str]] = set()
@@ -886,12 +907,14 @@ def _parse_external_checker_payload(
                     continue
                 if res.get("kind") in ("pass", "notApplicable", "informational"):
                     continue
+                sev = str(res.get("level") or "warning").strip().lower()
+                if sev == "none":
+                    continue
                 rule_id = str(res.get("ruleId") or "").strip()
                 if not rule_id:
                     continue
                 msg_obj = res.get("message") or {}
                 msg_text = str(msg_obj.get("text") or msg_obj.get("markdown") or rule_id).strip()
-                sev = str(res.get("level") or "warning").strip().lower()
                 locs = res.get("locations") or []
                 raw_uri = ""
                 f_rel: str | None = None
@@ -909,10 +932,17 @@ def _parse_external_checker_payload(
                     reg = pl.get("region") or {}
                     ln = int(reg.get("startLine") or 0)
                     col = int(reg.get("startColumn") or 0)
-                if f_rel is None:
-                    unmapped_results.append(f"{rule_id} @ {raw_uri or '<missing location>'}")
+                if not raw_uri:
+                    # Project-level or directive finding with no physical file location (N39):
+                    # retain as a `<project>` finding (deviable via `files = ["<project>"]`) instead of
+                    # aborting the run with a misleading path-mapping error.
+                    f_rel = "<project>"
+                    ln = 0
+                    col = 0
+                elif f_rel is None:
+                    unmapped_results.append(f"{rule_id} @ {raw_uri}")
                     continue
-                if f_rel not in allowed_files:
+                elif f_rel not in allowed_files:
                     continue
                 key = (f_rel, ln, col, rule_id, msg_text)
                 if key in seen_keys:
@@ -957,19 +987,26 @@ def _parse_external_checker_payload(
         for item in payload["findings"]:
             if not isinstance(item, dict):
                 continue
+            sev = str(item.get("severity") or "warning").strip().lower()
+            if sev == "none":
+                continue
             raw_f = str(item.get("file") or "").strip()
             rule_id = str(item.get("rule") or "").strip()
             if not rule_id:
                 continue
-            f_rel = _resolve_external_uri(raw_f, root=root, prefix_map=prefix_map) if raw_f else None
-            if f_rel is None:
-                unmapped_results.append(f"{rule_id} @ {raw_f or '<missing file>'}")
-                continue
-            if f_rel not in allowed_files:
-                continue
-            ln = int(item.get("line") or 0)
-            col = int(item.get("column") or 0)
-            sev = str(item.get("severity") or "warning").strip().lower()
+            if not raw_f:
+                f_rel = "<project>"
+                ln = 0
+                col = 0
+            else:
+                f_rel = _resolve_external_uri(raw_f, root=root, prefix_map=prefix_map)
+                if f_rel is None:
+                    unmapped_results.append(f"{rule_id} @ {raw_f}")
+                    continue
+                if f_rel not in allowed_files:
+                    continue
+                ln = int(item.get("line") or 0)
+                col = int(item.get("column") or 0)
             msg_text = str(item.get("message") or rule_id).strip()
             key = (f_rel, ln, col, rule_id, msg_text)
             if key in seen_keys:
@@ -1322,13 +1359,16 @@ def _finding_fingerprints(root: Path, findings: list[Finding]) -> dict[str, dict
     file_cache: dict[str, list[str]] = {}
     grouped: dict[str, dict[str, Counter[str]]] = {}
     for f in findings:
-        lines = file_cache.get(f.file)
-        if lines is None:
-            full = root / f.file
-            lines = full.read_text(encoding="utf-8", errors="replace").splitlines() if full.is_file() else []
-            file_cache[f.file] = lines
-        src_line = lines[f.line - 1] if 1 <= f.line <= len(lines) else ""
-        norm_line = re.sub(r"\s+", " ", src_line).strip()
+        if f.file == "<project>":
+            norm_line = re.sub(r"\s+", " ", f.message).strip()
+        else:
+            lines = file_cache.get(f.file)
+            if lines is None:
+                full = root / f.file
+                lines = full.read_text(encoding="utf-8", errors="replace").splitlines() if full.is_file() else []
+                file_cache[f.file] = lines
+            src_line = lines[f.line - 1] if 1 <= f.line <= len(lines) else ""
+            norm_line = re.sub(r"\s+", " ", src_line).strip()
         fp = hashlib.sha256(f"{f.rule}|{norm_line}".encode("utf-8")).hexdigest()[:16]
         grouped.setdefault(f.file, {}).setdefault(f.rule, Counter())[fp] += 1
     return {
@@ -1793,12 +1833,14 @@ def run_misra_check(
     stale_devs = [d for d in deviations if dev_hits[d.id] == 0 and not d.allow_unused]
 
     by_tool = Counter(f.tool for f in undeviated)
+    ext_cnt = by_tool["external-c2012"] + by_tool["external-cpp2023"]
+    ext_part = f", external={ext_cnt}" if ext_cnt else ""
     deviated_total = len(all_findings) - len(undeviated)
     print(
         f"[MISRA] {manifest.project.name}: {len(all_findings)} total finding(s) | "
         f"{deviated_total} covered by {len(deviations)} deviation(s) | "
         f"{len(undeviated)} undeviated "
-        f"(cppcheck={by_tool['cppcheck']}, clang-tidy={by_tool['clang-tidy']}, structural={by_tool['structural']})"
+        f"(cppcheck={by_tool['cppcheck']}, clang-tidy={by_tool['clang-tidy']}, structural={by_tool['structural']}{ext_part})"
     )
 
     if verbose and undeviated:
@@ -1831,9 +1873,16 @@ def run_misra_check(
     effective_mode = "strict" if strict_override else manifest.misra.mode
     if effective_mode == "strict":
         if undeviated:
-            errors.append(f"MISRA strict mode failed with {len(undeviated)} undeviated finding(s)")
+            proj_cnt = sum(1 for f in undeviated if f.file == "<project>")
+            proj_note = (
+                f" (including {proj_cnt} project-level finding(s) with no file location; "
+                'deviate with files = ["<project>"] if formally approved)'
+                if proj_cnt
+                else ""
+            )
+            errors.append(f"MISRA strict mode failed with {len(undeviated)} undeviated finding(s){proj_note}")
             print(
-                f"\nERROR: MISRA strict mode failed with {len(undeviated)} undeviated finding(s):",
+                f"\nERROR: MISRA strict mode failed with {len(undeviated)} undeviated finding(s){proj_note}:",
                 file=sys.stderr,
             )
             for f in undeviated:
