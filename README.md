@@ -178,6 +178,7 @@ jobs:
 | Input | Default | Purpose |
 | :--- | :--- | :--- |
 | `manifest` | `.sfwa-qa.toml` | Path to repository QA manifest |
+| `toolchain_image` | `ghcr.io/sfwa/qa-toolchain:0.1.0@sha256:61fa4ad...` | Pinned multi-arch container image used across all CI jobs (also recorded in QDP `SCI.json`) |
 | `coverage_configs` | `'["default"]'` | JSON array of `[[coverage.configs]]` names to gate |
 | `coverage_runners` | `x86_64` + `arm64` Ubuntu 24.04 | JSON array of `{label, runner}` for coverage matrix |
 | `host_runners` | `x86_64` + `arm64` Ubuntu 24.04 | JSON array of `{label, runner}` for host compiler matrix |

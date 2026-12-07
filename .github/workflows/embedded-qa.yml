@@ -8,6 +8,11 @@ on:
         type: string
         required: false
         default: ".sfwa-qa.toml"
+      toolchain_image:
+        description: "Pinned multi-arch SFWA QA toolchain container image (with @sha256 digest)"
+        type: string
+        required: false
+        default: "ghcr.io/sfwa/qa-toolchain:0.1.0@sha256:61fa4ad66a2309ba53f2ede8a1a4aabae5a672d3a3f079f75627cefc7360c4ca"
       run_sync_check:
         description: "Validate manifest, safety manual, and synced IDE configs"
         type: boolean
@@ -73,6 +78,8 @@ jobs:
     name: Policy, safety manual & config sync check
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    container:
+      image: ${{ inputs.toolchain_image }}
     steps:
       - uses: actions/checkout@v4
       - name: Validate manifest, deviation schemas, and AC 20-148 safety manual
@@ -80,16 +87,19 @@ jobs:
         with:
           command: validate
           manifest: ${{ inputs.manifest }}
+          install-tools: never
       - name: Verify synced IDE configs have not drifted
         uses: sfwa/qa@main
         with:
           command: check-sync
           manifest: ${{ inputs.manifest }}
+          install-tools: never
       - name: Verify bidirectional requirements traceability (RTM)
         uses: sfwa/qa@main
         with:
           command: trace
           manifest: ${{ inputs.manifest }}
+          install-tools: never
           args: "--out-dir build-trace/trace"
       - name: Upload RTM artifacts
         uses: actions/upload-artifact@v4
@@ -109,6 +119,8 @@ jobs:
       matrix:
         platform: ${{ fromJSON(inputs.coverage_runners) }}
         config: ${{ fromJSON(inputs.coverage_configs) }}
+    container:
+      image: ${{ inputs.toolchain_image }}
     steps:
       - uses: actions/checkout@v4
 
@@ -119,6 +131,7 @@ jobs:
           command: coverage
           manifest: ${{ inputs.manifest }}
           toolchain: coverage
+          install-tools: never
           args: "--config ${{ matrix.config }} --build-dir build-coverage-${{ matrix.config }} --no-html"
 
       - name: Verify offline --from-dir analysis without toolchain
@@ -154,6 +167,8 @@ jobs:
     name: MISRA-C/C++ verification
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    container:
+      image: ${{ inputs.toolchain_image }}
     steps:
       - uses: actions/checkout@v4
 
@@ -163,6 +178,7 @@ jobs:
           command: misra
           manifest: ${{ inputs.manifest }}
           toolchain: misra
+          install-tools: never
 
   host-tests:
     if: ${{ inputs.run_host_tests }}
@@ -173,6 +189,8 @@ jobs:
       fail-fast: false
       matrix:
         platform: ${{ fromJSON(inputs.host_runners) }}
+    container:
+      image: ${{ inputs.toolchain_image }}
     steps:
       - uses: actions/checkout@v4
 
@@ -182,6 +200,7 @@ jobs:
           command: host-tests
           manifest: ${{ inputs.manifest }}
           toolchain: host-tests
+          install-tools: never
 
       - name: Generate structured Software Verification Results (SVR)
         if: ${{ matrix.platform.label == 'x86_64' }}
@@ -207,6 +226,8 @@ jobs:
     name: Bare-metal cross-compile, QEMU target tests, resources & DO-332
     runs-on: ${{ inputs.embedded_runner }}
     timeout-minutes: 20
+    container:
+      image: ${{ inputs.toolchain_image }}
     steps:
       - uses: actions/checkout@v4
 
@@ -216,6 +237,7 @@ jobs:
           command: embedded
           manifest: ${{ inputs.manifest }}
           toolchain: embedded
+          install-tools: never
 
       - name: Measure static stack usage (-fstack-usage) and Flash/RAM footprint
         uses: sfwa/qa@main
@@ -274,6 +296,10 @@ jobs:
     name: Pre-Qualification Data Package (QDP) & DO-178C Scorecard
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    container:
+      image: ${{ inputs.toolchain_image }}
+    env:
+      SFWA_QA_IMAGE_DIGEST: ${{ inputs.toolchain_image }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -332,6 +358,7 @@ jobs:
         with:
           command: release-pack
           manifest: ${{ inputs.manifest }}
+          install-tools: never
           args: "--out-dir build-qdp"
 
       - name: Generate DO-178C Annex A Pre-Qualification Scorecard
@@ -339,6 +366,7 @@ jobs:
         with:
           command: scorecard
           manifest: ${{ inputs.manifest }}
+          install-tools: never
           args: "--out-dir qdp-inputs/scorecard --trace-dir qdp-inputs/trace --svr-dir qdp-inputs/svr --target-svr-dir qdp-inputs/target_svr --resources-dir qdp-inputs/resources --coupling-dir qdp-inputs/coupling --do332-dir qdp-inputs/do332 --qdp-dir build-qdp"
 
       - name: Assemble final Pre-Qualification Data Package (SCI, VDD, OPR, evidence, scorecard, SHA256SUMS)
@@ -346,6 +374,7 @@ jobs:
         with:
           command: release-pack
           manifest: ${{ inputs.manifest }}
+          install-tools: never
           args: "--out-dir build-qdp --tarball build-qdp.tar.gz --trace-dir qdp-inputs/trace --svr-dir qdp-inputs/svr --target-svr-dir qdp-inputs/target_svr --resources-dir qdp-inputs/resources --coupling-dir qdp-inputs/coupling --do332-dir qdp-inputs/do332 --scorecard-dir qdp-inputs/scorecard"
 
       - name: Upload Pre-Qualification Data Package

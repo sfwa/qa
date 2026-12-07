@@ -14,20 +14,21 @@ concurrency:
 
 jobs:
   unit-tests:
-    name: sfwa-qa self-tests
-    runs-on: ubuntu-24.04
+    name: sfwa-qa self-tests (${{ matrix.platform.label }})
+    runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        platform:
+          - label: x86_64
+            runner: ubuntu-24.04
+          - label: arm64
+            runner: ubuntu-24.04-arm
+    container:
+      image: ghcr.io/sfwa/qa-toolchain:0.1.0@sha256:61fa4ad66a2309ba53f2ede8a1a4aabae5a672d3a3f079f75627cefc7360c4ca
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install toolchain dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang-20 llvm-20 libclang-rt-20-dev clang-tidy-20 cppcheck \
-            gcc g++ gcc-arm-none-eabi libnewlib-arm-none-eabi \
-            libstdc++-arm-none-eabi-dev libstdc++-arm-none-eabi-newlib \
-            qemu-system-arm cmake make python3
-
-      - name: Run sfwa_qa test suite
-        run: python3 -m unittest discover -s tests -v
+      - name: Run sfwa_qa test suite against checked-out toolkit
+        run: PYTHONPATH="$PWD" python3 -m unittest discover -s tests -v
