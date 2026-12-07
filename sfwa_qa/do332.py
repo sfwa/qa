@@ -1,4 +1,4 @@
-"""DO-332 Object-Oriented Technology (OOT) inventory and DO-178C §6.4.4.3.d deactivated-code audit."""
+"""DO-332 Object-Oriented Technology (OOT) inventory (Clang AST) and DO-178C §6.4.4.3.d deactivated-code audit."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import fnmatch
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -15,10 +16,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .coverage import get_git_commit
+from .coverage import commits_match, get_git_commit, load_coverage_metadata
 from .manifest import Manifest, ManifestError, resolve_project_files
 
 CPP_EXTS = frozenset({".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx"})
+CPP_TU_EXTS = frozenset({".cpp", ".cc", ".cxx"})
+COMPILED_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})
 HEADER_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx"})
 
 STANDARD_CONDITIONAL_MACROS = frozenset(
@@ -32,18 +35,8 @@ STANDARD_CONDITIONAL_MACROS = frozenset(
     }
 )
 
-CLASS_DECL_RE = re.compile(
-    r"^\s*(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:final\s*)?:\s*([^{;]+)\{"
-)
-VIRTUAL_METHOD_RE = re.compile(r"\bvirtual\b([^;{}]+)[;{]")
 IFDEF_RE = re.compile(r"^\s*#\s*(ifdef|ifndef|if|elif)\s+(.+)$")
 MACRO_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
-HAZARD_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("dynamic_cast", re.compile(r"\bdynamic_cast\s*<")),
-    ("typeid", re.compile(r"\btypeid\s*\(")),
-    ("try_catch", re.compile(r"\b(?:try|catch)\b")),
-    ("throw", re.compile(r"\bthrow\b")),
-)
 
 
 @dataclass(frozen=True)
@@ -111,92 +104,328 @@ def load_deactivated_registry(path: Path) -> tuple[DeactivatedEntry, ...]:
     return tuple(out)
 
 
-def _strip_comments_and_strings(text: str) -> str:
-    """Replace comments and string/char literals with spaces while preserving line numbers."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                if text[i] == "\n":
-                    out.append("\n")
-                i += 1
-            i += 2
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            out.append(" ")
-            i += 1
-            while i < n:
-                if text[i] == "\\" and i + 1 < n:
-                    i += 2
-                    continue
-                if text[i] == quote:
-                    i += 1
-                    break
-                if text[i] == "\n":
-                    out.append("\n")
-                i += 1
-            continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
+def _base_class_key(qual_type: str) -> str:
+    """Normalize a base class qualType for hierarchy graph lookup."""
+    s = qual_type.strip()
+    for prefix in ("class ", "struct ", "const ", "volatile "):
+        if s.startswith(prefix):
+            s = s[len(prefix) :].strip()
+    return s
 
 
-def _scan_oot_sources(manifest: Manifest, project_files: list[Path]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return (inheritance_records, virtual_methods, hazard_hits)."""
-    root_res = manifest.root.resolve()
-    inheritance: list[dict[str, Any]] = []
-    virtuals: list[dict[str, Any]] = []
-    hazards: list[dict[str, Any]] = []
+def _walk_clang_oot_ast(
+    ast: dict[str, Any],
+    *,
+    owned_abs: dict[str, str],
+) -> tuple[
+    dict[tuple[str, int, str], dict[str, Any]],
+    dict[tuple[str, int, str], dict[str, Any]],
+    dict[tuple[str, int, str], dict[str, Any]],
+    set[str],
+]:
+    """Walk Clang `-Xclang -ast-dump=json` tree to extract exact inheritance, virtuals, and hazards (R9)."""
+    state: dict[str, Any] = {"file": None, "line": 0}
+    seen_files: set[str] = set()
+    inheritance: dict[tuple[str, int, str], dict[str, Any]] = {}
+    virtuals: dict[tuple[str, int, str], dict[str, Any]] = {}
+    hazards: dict[tuple[str, int, str], dict[str, Any]] = {}
 
-    for path in project_files:
-        if path.suffix.lower() not in CPP_EXTS:
-            continue
-        rel = path.relative_to(root_res).as_posix()
-        cleaned = _strip_comments_and_strings(path.read_text(encoding="utf-8", errors="replace"))
-        for vm in VIRTUAL_METHOD_RE.finditer(cleaned):
-            sig = re.sub(r"\s+", " ", vm.group(1)).strip()
-            # Skip virtual base class inheritance (already captured by CLASS_DECL_RE; lacks '(')
-            if "(" not in sig:
-                continue
-            lineno = cleaned.count("\n", 0, vm.start()) + 1
-            virtuals.append(
-                {
-                    "file": rel,
-                    "line": lineno,
-                    "signature": sig,
-                    "pure_virtual": "= 0" in sig,
-                }
-            )
-        for lineno, line in enumerate(cleaned.splitlines(), start=1):
-            cm = CLASS_DECL_RE.match(line)
-            if cm:
-                cname = cm.group(1)
-                bases_raw = [b.strip() for b in cm.group(2).split(",") if b.strip()]
-                is_virtual_base = any("virtual" in b.split() for b in bases_raw)
-                inheritance.append(
-                    {
-                        "file": rel,
-                        "line": lineno,
-                        "class": cname,
-                        "bases": bases_raw,
-                        "base_count": len(bases_raw),
-                        "virtual_inheritance": is_virtual_base,
+    def _update_loc(loc_obj: Any) -> None:
+        if not isinstance(loc_obj, dict):
+            return
+        if "expansionLoc" in loc_obj and isinstance(loc_obj["expansionLoc"], dict):
+            loc_obj = loc_obj["expansionLoc"]
+        if "file" in loc_obj and isinstance(loc_obj["file"], str):
+            state["file"] = loc_obj["file"]
+        if "line" in loc_obj and isinstance(loc_obj["line"], int):
+            state["line"] = loc_obj["line"]
+
+    def _resolve_owned(raw_file: str | None) -> str | None:
+        if not raw_file:
+            return None
+        if raw_file in owned_abs:
+            return owned_abs[raw_file]
+        try:
+            rp = str(Path(raw_file).resolve())
+        except OSError:
+            return None
+        return owned_abs.get(rp)
+
+    def _walk(node: dict[str, Any], ns_stack: tuple[str, ...]) -> None:
+        r = node.get("range") or {}
+        _update_loc(r.get("begin"))
+        _update_loc(node.get("loc"))
+        cur_rel = _resolve_owned(state["file"])
+        cur_line = int(state["line"] or 0)
+        if cur_rel is not None:
+            seen_files.add(cur_rel)
+
+        kind = node.get("kind")
+        if kind == "ClassTemplateSpecializationDecl":
+            # Avoid duplicating primary ClassTemplateDecl inheritance records.
+            _update_loc(r.get("end"))
+            return
+
+        new_ns = ns_stack
+        if kind == "NamespaceDecl" and node.get("name"):
+            new_ns = (*ns_stack, str(node["name"]))
+        elif kind == "CXXRecordDecl" and node.get("name"):
+            cname = str(node["name"])
+            qual_name = "::".join((*ns_stack, cname))
+            new_ns = (*ns_stack, cname)
+            if cur_rel is not None and not node.get("isImplicit") and node.get("completeDefinition"):
+                bases_raw = node.get("bases") or []
+                if bases_raw:
+                    bases_list: list[str] = []
+                    is_virt = False
+                    for b in bases_raw:
+                        if not isinstance(b, dict):
+                            continue
+                        bt = (b.get("type") or {}).get("qualType") or ""
+                        bases_list.append(_base_class_key(str(bt)))
+                        if b.get("isVirtual"):
+                            is_virt = True
+                    key = (cur_rel, cur_line, qual_name)
+                    inheritance[key] = {
+                        "file": cur_rel,
+                        "line": cur_line,
+                        "class": qual_name,
+                        "short_name": cname,
+                        "bases": bases_list,
+                        "base_count": len(bases_list),
+                        "virtual_inheritance": is_virt,
                     }
-                )
-            for hkind, hre in HAZARD_PATTERNS:
-                if hre.search(line):
-                    hazards.append({"file": rel, "line": lineno, "kind": hkind, "snippet": line.strip()[:100]})
+        elif (
+            cur_rel is not None
+            and kind in ("CXXMethodDecl", "CXXDestructorDecl", "CXXConversionDecl")
+            and not node.get("isImplicit")
+            and (node.get("virtual") or node.get("pure"))
+        ):
+            mname = str(node.get("name") or "")
+            mtype = str((node.get("type") or {}).get("qualType") or "")
+            qual = "::".join((*ns_stack, mname)) if ns_stack else mname
+            sig = f"{qual} : {mtype}" if mtype else qual
+            vkey = (cur_rel, cur_line, sig)
+            virtuals[vkey] = {
+                "file": cur_rel,
+                "line": cur_line,
+                "signature": sig,
+                "pure_virtual": bool(node.get("pure")),
+            }
+        elif cur_rel is not None:
+            hkind: str | None = None
+            if kind == "CXXDynamicCastExpr":
+                hkind = "dynamic_cast"
+            elif kind == "CXXTypeidExpr":
+                hkind = "typeid"
+            elif kind in ("CXXTryStmt", "CXXCatchStmt"):
+                hkind = "try_catch"
+            elif kind == "CXXThrowExpr":
+                hkind = "throw"
+            if hkind is not None:
+                hkey = (cur_rel, cur_line, hkind)
+                hazards[hkey] = {"file": cur_rel, "line": cur_line, "kind": hkind, "snippet": kind}
 
-    return inheritance, virtuals, hazards
+        for child in node.get("inner") or []:
+            if isinstance(child, dict):
+                _walk(child, new_ns)
+        _update_loc(r.get("end"))
+
+    _walk(ast, ())
+    return inheritance, virtuals, hazards, seen_files
+
+
+def _compute_inheritance_depths(inheritance: list[dict[str, Any]]) -> None:
+    """Compute transitive inheritance depth for every recorded class in-place (T4)."""
+    by_name: dict[str, dict[str, Any]] = {}
+    for rec in inheritance:
+        by_name[rec["class"]] = rec
+        by_name.setdefault(rec["short_name"], rec)
+
+    memo: dict[str, int] = {}
+
+    def _depth(class_name: str, visiting: set[str]) -> int:
+        if class_name in memo:
+            return memo[class_name]
+        rec = by_name.get(class_name)
+        if rec is None or not rec["bases"]:
+            return 0
+        if class_name in visiting:
+            return 1
+        visiting.add(class_name)
+        best = 0
+        for base in rec["bases"]:
+            bkey = _base_class_key(base)
+            b_short = bkey.split("::")[-1]
+            parent_d = _depth(bkey, visiting) if bkey in by_name else _depth(b_short, visiting)
+            best = max(best, 1 + parent_d)
+        visiting.remove(class_name)
+        memo[class_name] = best
+        return best
+
+    for rec in inheritance:
+        rec["inheritance_depth"] = _depth(rec["class"], set())
+
+
+def _generate_clang_ccdb_for_ast(manifest: Manifest, ast_build_dir: Path, cmake: str) -> Path | None:
+    cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
+    cxx_bin = shutil.which("clang++-20") or shutil.which("clang++")
+    cc_bin = shutil.which("clang-20") or shutil.which("clang")
+    if cmake_bin is None or cxx_bin is None:
+        return None
+    cmd = [
+        cmake_bin,
+        "-S",
+        str(manifest.root),
+        "-B",
+        str(ast_build_dir),
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+        f"-DCMAKE_CXX_COMPILER={cxx_bin}",
+    ]
+    if manifest.project.has_c and cc_bin:
+        cmd.append(f"-DCMAKE_C_COMPILER={cc_bin}")
+    cmd.extend(manifest.build_cmake_args)
+    cmd.extend(manifest.misra.cmake_args)
+    cmd.extend(manifest.do332.cmake_args)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        return None
+    ccdb = ast_build_dir / "compile_commands.json"
+    return ccdb if ccdb.is_file() else None
+
+
+def _ccdb_entry_to_oot_ast_cmd(entry: dict[str, Any], cxx_bin: str) -> tuple[list[str], Path] | None:
+    file_str = entry.get("file")
+    dir_str = entry.get("directory")
+    if not file_str or not dir_str:
+        return None
+    if Path(file_str).suffix.lower() not in CPP_TU_EXTS:
+        return None
+    if "arguments" in entry and isinstance(entry["arguments"], list):
+        raw_args = [str(a) for a in entry["arguments"]]
+    elif "command" in entry and isinstance(entry["command"], str):
+        raw_args = shlex.split(entry["command"])
+    else:
+        return None
+    if not raw_args:
+        return None
+
+    filtered: list[str] = [cxx_bin]
+    skip_next = False
+    for tok in raw_args[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("-o", "-MF", "-MT", "-MQ", "-MJ"):
+            skip_next = True
+            continue
+        if tok in ("-c", "-MD", "-MMD", "-MP", "-fno-exceptions", "-fno-rtti"):
+            continue
+        filtered.append(tok)
+    filtered.extend(["-Xclang", "-ast-dump=json", "-fsyntax-only"])
+    return filtered, Path(dir_str)
+
+
+def _scan_oot_sources_ast(
+    manifest: Manifest,
+    project_files: list[Path],
+    *,
+    build_dir: Path,
+    cmake: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Scan C++ project files with Clang `-Xclang -ast-dump=json` (R9, T4)."""
+    cpp_files = [p for p in project_files if p.suffix.lower() in CPP_EXTS]
+    if not cpp_files:
+        return [], [], []
+
+    cxx_bin = shutil.which("clang++-20") or shutil.which("clang++")
+    if cxx_bin is None:
+        raise RuntimeError("Clang C++ compiler (clang++-20 or clang++) is required for DO-332 AST inspection")
+
+    root_res = manifest.root.resolve()
+    owned_abs: dict[str, str] = {}
+    for p in cpp_files:
+        rel = p.relative_to(root_res).as_posix()
+        owned_abs[str(p)] = rel
+        owned_abs[str(p.resolve())] = rel
+
+    all_inh: dict[tuple[str, int, str], dict[str, Any]] = {}
+    all_virt: dict[tuple[str, int, str], dict[str, Any]] = {}
+    all_haz: dict[tuple[str, int, str], dict[str, Any]] = {}
+    seen_owned: set[str] = set()
+
+    def _run_ast_cmd(cmd: list[str], cwd: Path) -> None:
+        res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+        if not res.stdout.strip():
+            return
+        try:
+            ast = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return
+        inh, virt, haz, seen = _walk_clang_oot_ast(ast, owned_abs=owned_abs)
+        all_inh.update(inh)
+        all_virt.update(virt)
+        all_haz.update(haz)
+        seen_owned.update(seen)
+
+    # First configure a host Clang compile_commands.json to get exact project include paths & defines.
+    ast_bdir = build_dir / "clang-ast"
+    ccdb_path = _generate_clang_ccdb_for_ast(manifest, ast_bdir, cmake)
+    include_flags: list[str] = []
+    std_flag = f"-std={manifest.project.cpp_std or 'c++17'}"
+    if ccdb_path is not None:
+        entries = json.loads(ccdb_path.read_text(encoding="utf-8"))
+        owned_tus: list[dict[str, Any]] = []
+        other_tus: list[dict[str, Any]] = []
+        for e in entries:
+            f = e.get("file")
+            if not isinstance(f, str) or Path(f).suffix.lower() not in CPP_TU_EXTS:
+                continue
+            parsed = _ccdb_entry_to_oot_ast_cmd(e, cxx_bin)
+            if parsed is not None:
+                # Harvest -I / -isystem / -D flags for standalone fallback on unincluded headers.
+                toks = parsed[0]
+                for i, tok in enumerate(toks):
+                    if tok.startswith(("-I", "-D")) and tok not in include_flags:
+                        include_flags.append(tok)
+                    elif tok in ("-I", "-isystem", "-D") and i + 1 < len(toks):
+                        pair = f"{tok}{toks[i + 1]}" if tok != "-isystem" else f"-I{toks[i + 1]}"
+                        if pair not in include_flags:
+                            include_flags.append(pair)
+            fp = str(Path(f).resolve())
+            if fp in owned_abs:
+                owned_tus.append(e)
+            else:
+                other_tus.append(e)
+
+        for e in owned_tus:
+            parsed = _ccdb_entry_to_oot_ast_cmd(e, cxx_bin)
+            if parsed is not None:
+                _run_ast_cmd(*parsed)
+        all_owned_rels = set(owned_abs.values())
+        for e in other_tus:
+            if all_owned_rels.issubset(seen_owned):
+                break
+            parsed = _ccdb_entry_to_oot_ast_cmd(e, cxx_bin)
+            if parsed is not None:
+                _run_ast_cmd(*parsed)
+
+    # Any owned C++ header/source not yet seen in a TU is parsed directly as C++ with discovered -I flags.
+    inc_dir = manifest.root / "include"
+    if inc_dir.is_dir() and f"-I{inc_dir}" not in include_flags:
+        include_flags.append(f"-I{inc_dir}")
+    for p in cpp_files:
+        rel = p.relative_to(root_res).as_posix()
+        if rel in seen_owned:
+            continue
+        cmd = [cxx_bin, "-x", "c++", std_flag, *include_flags, "-Xclang", "-ast-dump=json", "-fsyntax-only", str(p)]
+        _run_ast_cmd(cmd, manifest.root)
+
+    inh_list = sorted(all_inh.values(), key=lambda x: (x["file"], x["line"], x["class"]))
+    _compute_inheritance_depths(inh_list)
+    virt_list = sorted(all_virt.values(), key=lambda x: (x["file"], x["line"], x["signature"]))
+    haz_list = sorted(all_haz.values(), key=lambda x: (x["file"], x["line"], x["kind"]))
+    return inh_list, virt_list, haz_list
 
 
 def _scan_conditionals(manifest: Manifest, project_files: list[Path]) -> list[dict[str, Any]]:
@@ -213,7 +442,6 @@ def _scan_conditionals(manifest: Manifest, project_files: list[Path]) -> list[di
                 m = re.match(r"^\s*#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", ln)
                 if m:
                     macro = m.group(1)
-                    # Confirm matching #define on one of the next few lines
                     for nxt in raw_lines[idx + 1 : idx + 4]:
                         if re.match(rf"^\s*#\s*define\s+{re.escape(macro)}\b", nxt):
                             include_guard_macro = macro
@@ -225,7 +453,6 @@ def _scan_conditionals(manifest: Manifest, project_files: list[Path]) -> list[di
             if not m:
                 continue
             directive, expr = m.group(1), m.group(2)
-            # Strip trailing // or /* comment
             expr = re.sub(r"//.*$|/\*.*?\*/", "", expr).strip()
             idents = [
                 tok
@@ -253,7 +480,7 @@ def _inspect_compiled_objects(
     build_dir: Path,
     cmake: str,
 ) -> dict[str, Any]:
-    """Build library static archives and inspect vtables, RTTI, exceptions, and .init_array."""
+    """Build library static archives and inspect vtables, RTTI, exceptions, and .init_array recursively (T4)."""
     cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
     if cmake_bin is None:
         raise RuntimeError(f"CMake not found: {cmake!r}")
@@ -296,36 +523,65 @@ def _inspect_compiled_objects(
         cfg_cmd.extend(manifest.do332.cmake_args)
 
     subprocess.run(cfg_cmd, check=True, capture_output=True, text=True)
-    subprocess.run([cmake_bin, "--build", str(build_dir), "--parallel", str(os.cpu_count() or 2)], check=True, capture_output=True, text=True)
+    build_cmd = [cmake_bin, "--build", str(build_dir), "--parallel", str(os.cpu_count() or 2)]
+    for t in manifest.embedded.build_targets:
+        build_cmd.extend(["--target", t])
+    subprocess.run(build_cmd, check=True, capture_output=True, text=True)
 
-    archives = sorted(p.resolve() for p in build_dir.glob("*.a") if p.is_file())
+    # Discover archives recursively across subdirectories (excluding internal clang-ast and CMakeFiles dirs) (T4).
+    archives: list[Path] = []
+    seen_ar: set[Path] = set()
+    for pat in manifest.embedded.artifacts:
+        for p in sorted(build_dir.glob(pat)):
+            rp = p.resolve()
+            if rp.is_file() and rp.suffix == ".a" and rp not in seen_ar:
+                seen_ar.add(rp)
+                archives.append(rp)
+    for p in sorted(build_dir.rglob("*.a")):
+        rel_parts = p.relative_to(build_dir).parts
+        if any(part in ("CMakeFiles", "clang-ast", "_deps") for part in rel_parts):
+            continue
+        rp = p.resolve()
+        if rp.is_file() and rp not in seen_ar:
+            seen_ar.add(rp)
+            archives.append(rp)
+
     vtables: list[str] = []
     rtti_symbols: list[str] = []
     exc_symbols: list[str] = []
     init_array_sections: list[dict[str, Any]] = []
 
     for art in archives:
+        art_rel = art.relative_to(build_dir.resolve()).as_posix()
         nm_res = subprocess.run([nm_bin, "-C", str(art)], capture_output=True, text=True)
         if nm_res.returncode == 0:
             for line in nm_res.stdout.splitlines():
                 s = line.strip()
                 if "vtable for " in s:
-                    vtables.append(f"{art.name}: {s.split('vtable for ', 1)[1]}")
+                    vtables.append(f"{art_rel}: {s.split('vtable for ', 1)[1]}")
                 if "typeinfo for " in s or "typeinfo name for " in s:
-                    rtti_symbols.append(f"{art.name}: {s}")
-                if any(tok in s for tok in ("__cxa_throw", "__cxa_begin_catch", "__gxx_personality_v0", "__dynamic_cast")):
-                    exc_symbols.append(f"{art.name}: {s}")
+                    rtti_symbols.append(f"{art_rel}: {s}")
+                if any(
+                    tok in s
+                    for tok in (
+                        "__cxa_throw",
+                        "__cxa_begin_catch",
+                        "__gxx_personality_v0",
+                        "__gxx_personality_sj0",
+                        "__dynamic_cast",
+                    )
+                ):
+                    exc_symbols.append(f"{art_rel}: {s}")
         if readelf_bin:
             re_res = subprocess.run([readelf_bin, "-W", "-S", str(art)], capture_output=True, text=True)
             if re_res.returncode == 0:
-                cur_file = art.name
+                cur_file = art_rel
                 for line in re_res.stdout.splitlines():
                     if line.startswith("File: "):
                         cur_file = line[6:].strip()
                         continue
                     if ".init_array" in line:
                         parts = line.split()
-                        # Find hex size token (usually column after offset)
                         for idx, tok in enumerate(parts):
                             if tok.startswith(".init_array") and idx + 4 < len(parts):
                                 try:
@@ -336,7 +592,7 @@ def _inspect_compiled_objects(
                                     init_array_sections.append({"file": cur_file, "section": tok, "size_bytes": sz})
 
     return {
-        "archives_inspected": [a.name for a in archives],
+        "archives_inspected": [a.relative_to(build_dir.resolve()).as_posix() for a in archives],
         "vtables": sorted(set(vtables)),
         "rtti_symbols": sorted(set(rtti_symbols)),
         "exception_symbols": sorted(set(exc_symbols)),
@@ -354,10 +610,11 @@ def _render_do332_markdown(report: dict[str, Any]) -> str:
         f"- **Git commit:** `{report.get('git_commit') or 'unknown'}`",
         f"- **Generated (UTC):** `{report['generated_utc']}`",
         f"- **Status:** **{'PASS' if not report['violations'] else 'FAIL'}** ({len(report['violations'])} violation(s))",
+        f"- **Archives inspected:** {len(obj['archives_inspected'])} ({', '.join(f'`{a}`' for a in obj['archives_inspected']) or 'none'})",
         f"- **Virtual methods declared:** {len(report['virtual_methods'])} (vtables in archives: {len(obj['vtables'])})",
-        f"- **Class inheritance records:** {len(report['inheritance'])}",
+        f"- **Class inheritance records:** {len(report['inheritance'])} (max depth: {report['max_observed_inheritance_depth']})",
         f"- **RTTI symbols:** {len(obj['rtti_symbols'])} | **Exception symbols:** {len(obj['exception_symbols'])} | **Non-empty `.init_array` sections:** {len(obj['init_array_sections'])}",
-        f"- **Template instantiations (from baseline/coverage):** `{report['template_instantiations']}`",
+        f"- **Template instantiations (from live coverage):** `{report['template_instantiations']}`",
         f"- **Deactivated / conditional directives audited:** {len(report['conditionals'])} (registry entries: {len(report['deactivated_registry'])})",
         "",
         "## Virtual Dispatch Inventory (DO-332 §OO.6.7.1)",
@@ -396,6 +653,7 @@ def run_do332_check(
     *,
     build_dir: Path | None = None,
     out_dir: Path | None = None,
+    coverage_dir: Path | None = None,
     cmake: str = "cmake",
 ) -> int:
     cfg = manifest.do332
@@ -409,12 +667,16 @@ def run_do332_check(
     odir.mkdir(parents=True, exist_ok=True)
 
     project_files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
-    inheritance, virtuals, hazards = _scan_oot_sources(manifest, project_files)
+    has_compiled_sources = any(p.suffix.lower() in COMPILED_EXTS for p in project_files)
+    inheritance, virtuals, hazards = _scan_oot_sources_ast(manifest, project_files, build_dir=bdir, cmake=cmake)
     conditionals = _scan_conditionals(manifest, project_files)
     obj_info = _inspect_compiled_objects(manifest, build_dir=bdir, cmake=cmake)
 
-    # Also check CMakeLists.txt for compile_option deactivated entries if present
-    cmake_text = (manifest.root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace") if (manifest.root / "CMakeLists.txt").is_file() else ""
+    cmake_text = (
+        (manifest.root / "CMakeLists.txt").read_text(encoding="utf-8", errors="replace")
+        if (manifest.root / "CMakeLists.txt").is_file()
+        else ""
+    )
 
     entries: tuple[DeactivatedEntry, ...] = ()
     if cfg.deactivated_code:
@@ -423,6 +685,11 @@ def run_do332_check(
             entries = load_deactivated_registry(reg_path)
 
     violations: list[str] = []
+
+    if has_compiled_sources and not obj_info["archives_inspected"]:
+        violations.append(
+            f"No static library archives (*.a) found under '{bdir}' for object-level RTTI/exception/.init_array inspection"
+        )
 
     if cfg.forbid_rtti and obj_info["rtti_symbols"]:
         violations.append(f"RTTI symbols found in library archives: {obj_info['rtti_symbols']}")
@@ -437,13 +704,23 @@ def run_do332_check(
         elif h["kind"] == "typeid" and cfg.forbid_rtti:
             violations.append(f"Forbidden typeid (RTTI) at {h['file']}:{h['line']}")
         elif h["kind"] in ("try_catch", "throw") and cfg.forbid_exceptions:
-            violations.append(f"Forbidden C++ exception keyword ({h['kind']}) at {h['file']}:{h['line']}")
+            violations.append(f"Forbidden C++ exception construct ({h['kind']}) at {h['file']}:{h['line']}")
 
+    max_observed_depth = 0
     for inh in inheritance:
+        depth = int(inh.get("inheritance_depth", 0))
+        max_observed_depth = max(max_observed_depth, depth)
         if cfg.forbid_multiple_inheritance and inh["base_count"] > 1:
-            violations.append(f"Multiple inheritance at {inh['file']}:{inh['line']} (`{inh['class']}`)")
+            violations.append(
+                f"Multiple inheritance at {inh['file']}:{inh['line']} (`{inh['class']}` inherits from {inh['bases']})"
+            )
         if inh["virtual_inheritance"]:
             violations.append(f"Virtual inheritance forbidden at {inh['file']}:{inh['line']} (`{inh['class']}`)")
+        if cfg.max_inheritance_depth >= 0 and depth > cfg.max_inheritance_depth:
+            violations.append(
+                f"Inheritance depth {depth} exceeds do332.max_inheritance_depth={cfg.max_inheritance_depth} "
+                f"at {inh['file']}:{inh['line']} (`{inh['class']}`)"
+            )
 
     # Audit conditional compilation against deactivated_code.toml
     entry_hits: dict[str, int] = {e.id: 0 for e in entries}
@@ -475,22 +752,42 @@ def run_do332_check(
             if entry_hits[e.id] == 0 and not e.allow_unused:
                 violations.append(f"Stale deactivated-code registry entry {e.id} (`{e.symbol}` matched 0 locations)")
 
-    # Pull template instantiation coverage from coverage_baseline.json if present
+    # Pull template instantiation coverage ONLY from live --coverage-dir (never committed baseline).
+    head_commit = get_git_commit(manifest.root)
     inst_summary = "n/a"
-    if manifest.coverage.baseline and (manifest.root / manifest.coverage.baseline).is_file():
-        bdata = json.loads((manifest.root / manifest.coverage.baseline).read_text(encoding="utf-8"))
-        p_cfg = bdata.get("configs", {}).get(bdata.get("primary_config", "default"), {})
-        inst = p_cfg.get("totals", {}).get("instantiations")
-        if isinstance(inst, dict) and inst.get("count", 0) > 0:
-            inst_summary = f"{inst['covered']}/{inst['count']} ({inst['percent']}%)"
+    if coverage_dir is not None:
+        cov_res_path = coverage_dir / "coverage_result.json"
+        cov_json_path = coverage_dir / "coverage.json"
+        if cov_res_path.is_file():
+            cdata = json.loads(cov_res_path.read_text(encoding="utf-8"))
+            if head_commit is not None and not commits_match(head_commit, cdata.get("git_commit")):
+                violations.append(
+                    f"Coverage result '{cov_res_path}' commit '{cdata.get('git_commit')}' != HEAD '{head_commit}'"
+                )
+            p_cfg = cdata.get("configs", {}).get(cdata.get("primary_config", "default"), {})
+            inst = p_cfg.get("totals", {}).get("instantiations")
+            if isinstance(inst, dict) and inst.get("count", 0) > 0:
+                inst_summary = f"{inst['covered']}/{inst['count']} ({inst['percent']}%)"
+        elif cov_json_path.is_file():
+            meta = load_coverage_metadata(coverage_dir)
+            if head_commit is not None and meta.get("git_commit") and not commits_match(head_commit, meta.get("git_commit")):
+                violations.append(
+                    f"Coverage dir '{coverage_dir}' commit '{meta.get('git_commit')}' != HEAD '{head_commit}'"
+                )
+            exp = json.loads(cov_json_path.read_text(encoding="utf-8"))
+            inst = exp.get("data", [{}])[0].get("totals", {}).get("instantiations")
+            if isinstance(inst, dict) and inst.get("count", 0) > 0:
+                pct = round(100.0 * int(inst["covered"]) / int(inst["count"]), 2)
+                inst_summary = f"{inst['covered']}/{inst['count']} ({pct}%)"
 
     report: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "project": manifest.project.name,
-        "git_commit": get_git_commit(manifest.root),
+        "git_commit": head_commit,
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "object_inspection": obj_info,
         "inheritance": inheritance,
+        "max_observed_inheritance_depth": max_observed_depth,
         "virtual_methods": virtuals,
         "hazards": hazards,
         "template_instantiations": inst_summary,
@@ -514,7 +811,9 @@ def run_do332_check(
     (odir / "do332.md").write_text(_render_do332_markdown(report), encoding="utf-8")
 
     print(
-        f"[DO-332] {manifest.project.name}: virtuals={len(virtuals)} | vtables={len(obj_info['vtables'])} | "
+        f"[DO-332] {manifest.project.name}: archives={len(obj_info['archives_inspected'])} | "
+        f"virtuals={len(virtuals)} | vtables={len(obj_info['vtables'])} | "
+        f"max_inh_depth={max_observed_depth} | "
         f"rtti={len(obj_info['rtti_symbols'])} | exc={len(obj_info['exception_symbols'])} | "
         f"init_array={len(obj_info['init_array_sections'])} | "
         f"deactivated_entries={len(entries)} | violations={len(violations)}"

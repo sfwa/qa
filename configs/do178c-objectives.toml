@@ -1,12 +1,23 @@
-# DO-178C / ED-12C Annex A Objective Mapping Catalog for SFWA Pre-Qualification Scorecards.
+# Complete DO-178C / ED-12C Annex A Objective Catalog (All 71 Objectives, Tables A-1..A-10).
 #
-# Follows the RTEMS 6.1 Section 4 pre-qualification model: maps standard-agnostic
-# repository evidence to DO-178C objectives while clearly distinguishing upstream
-# pre-qualification evidence from integrator-owned certification responsibilities.
+# Follows the RTCA DO-178C / EUROCAE ED-12C Annex A numbering and DAL applicability:
+#   - DAL A: 71 applicable objectives (30 with independence)
+#   - DAL B: 69 applicable objectives (18 with independence)
+#   - DAL C: 62 applicable objectives (5 with independence)
+#   - DAL D: 26 applicable objectives (2 with independence)
+#
+# NOTICE: Verify objective applicability and independence columns against your
+# licensed copy of RTCA DO-178C / EUROCAE ED-12C Annex A prior to formal SOI audits.
+#
+# Follows the RTEMS 6.1 Section 4 / FAA AC 20-148 pre-qualification model: maps
+# verified run-time evidence to DO-178C objectives while clearly distinguishing
+# upstream pre-qualification evidence from integrator-owned certification duties.
 
-schema_version = 1
+schema_version = 2
 
-# ---- Table A-1: Software Planning Process -----------------------------------
+# =============================================================================
+# Table A-1: Software Planning Process (7 objectives: A=7, B=7, C=7, D=2)
+# =============================================================================
 
 [[objective]]
 id = "A-1.1"
@@ -20,28 +31,74 @@ evidence_key = "safety_manual"
 note = "PSAC, SDP, SVP, SCMP, and SQAP are authored by the aircraft/system applicant; repo provides safety_manual.md and .sfwa-qa.toml as technical input."
 
 [[objective]]
+id = "A-1.2"
+table = "A-1"
+area = "Planning"
+title = "Transition criteria, inter-relationships and sequencing among processes are defined"
+dals = ["A", "B", "C"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Lifecycle transition criteria are established in the applicant's SDP/SVP/SCMP/SQAP."
+
+[[objective]]
 id = "A-1.3"
 table = "A-1"
 area = "Planning"
-title = "Software life cycle environment is defined (including DO-330 tool assessment)"
-dals = ["A", "B", "C", "D"]
+title = "Software life cycle environment is defined"
+dals = ["A", "B", "C"]
 independent_dals = []
 ownership = "shared"
 evidence_key = "sci_and_toolchain"
-note = "Pinned toolchain/container and SCI document the pre-qualification environment; applicant assesses DO-330 TQLs in PSAC."
+note = "Pinned toolchain/container and SCI document the pre-qualification environment; applicant assesses DO-330 tool qualification levels in PSAC."
+
+[[objective]]
+id = "A-1.4"
+table = "A-1"
+area = "Planning"
+title = "Additional considerations are addressed"
+dals = ["A", "B", "C", "D"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "safety_manual"
+note = "Previously developed software, COTS, tool qualification, and supplemental guidance (DO-330/DO-332) are addressed in the applicant's PSAC; safety_manual.md supplies component constraints."
 
 [[objective]]
 id = "A-1.5"
 table = "A-1"
 area = "Planning"
-title = "Software development standards are defined (requirements, design, coding)"
+title = "Software development standards are defined"
 dals = ["A", "B", "C"]
 independent_dals = []
 ownership = "shared"
 evidence_key = "coding_standards"
-note = "MISRA-C/C++ baseline and deviation rules are defined in sfwa/qa; applicant adopts or extends them in SDP."
+note = "Requirements, design, and coding standards are defined in applicant plans; sfwa/qa supplies MISRA C:2012 / clang-tidy-safety coding baseline when verified by a live MISRA run."
 
-# ---- Table A-2: Software Development Process --------------------------------
+[[objective]]
+id = "A-1.6"
+table = "A-1"
+area = "Planning"
+title = "Software plans comply with DO-178C"
+dals = ["A", "B", "C"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Verified during applicant planning review and SOI #1."
+
+[[objective]]
+id = "A-1.7"
+table = "A-1"
+area = "Planning"
+title = "Development and revision of software plans are coordinated"
+dals = ["A", "B", "C"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Applicant coordinates plans across software, hardware, system safety, and certification liaison teams."
+
+# =============================================================================
+# Table A-2: Software Development Processes (7 objectives: A=7, B=7, C=7, D=4)
+# =============================================================================
 
 [[objective]]
 id = "A-2.1"
@@ -52,118 +109,418 @@ dals = ["A", "B", "C", "D"]
 independent_dals = []
 ownership = "shared"
 evidence_key = "requirements_hlr"
-note = "Component HLRs defined in spec/reqs/*.toml; system-to-software allocation belongs to integrator."
+note = "Component HLRs defined in spec/reqs/*.toml and checked in rtm.json; system-to-software allocation belongs to the integrator."
+
+[[objective]]
+id = "A-2.2"
+table = "A-2"
+area = "Development"
+title = "Derived high-level requirements are defined and provided to the system processes, including the system safety assessment process"
+dals = ["A", "B", "C", "D"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Derived HLR safety assessment feedback is owned by the system/aircraft applicant."
+
+[[objective]]
+id = "A-2.3"
+table = "A-2"
+area = "Development"
+title = "Software architecture is developed"
+dals = ["A", "B", "C", "D"]
+independent_dals = []
+ownership = "shared"
+evidence_key = "architecture_and_safety_manual"
+note = "Component interfaces, coupling structure, and safety manual provide upstream architectural input; integrated system architecture is owned by the applicant."
 
 [[objective]]
 id = "A-2.4"
 table = "A-2"
 area = "Development"
-title = "Low-level requirements and software architecture are developed"
+title = "Low-level requirements are developed"
 dals = ["A", "B", "C"]
 independent_dals = []
 ownership = "shared"
 evidence_key = "requirements_llr"
-note = "Component LLRs/specs and interface headers maintained in git; architecture integration verified by applicant."
+note = "Component LLRs defined in spec/reqs/*.toml and checked in rtm.json; final design baseline approval belongs to the applicant. (Not required at DAL D per DO-178C.)"
+
+[[objective]]
+id = "A-2.5"
+table = "A-2"
+area = "Development"
+title = "Derived low-level requirements are defined and provided to the system processes, including the system safety assessment process"
+dals = ["A", "B", "C"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Derived LLR safety assessment feedback is owned by the system/aircraft applicant. (Not required at DAL D per DO-178C.)"
 
 [[objective]]
 id = "A-2.6"
 table = "A-2"
 area = "Development"
-title = "Source code is developed"
-dals = ["A", "B", "C", "D"]
+title = "Source Code is developed"
+dals = ["A", "B", "C"]
 independent_dals = []
 ownership = "prequal"
 evidence_key = "source_baseline"
-note = "Version-controlled C/C++ sources hashed in SCI."
+note = "Version-controlled C/C++ sources hashed in QDP SCI.json. (Not required at DAL D per DO-178C.)"
 
 [[objective]]
 id = "A-2.7"
 table = "A-2"
 area = "Development"
-title = "Executable object code and parameter data items are produced"
+title = "Executable Object Code and Parameter Data Item Files, if any, are produced and loaded in the target computer"
 dals = ["A", "B", "C", "D"]
 independent_dals = []
 ownership = "shared"
 evidence_key = "embedded_build"
-note = "Cortex-M cross-compilation verified upstream; final flight executable built and linked by integrator."
+note = "Cortex-M cross-compilation and target ELF build verified upstream; final flight executable and PDIs are built and loaded by the integrator."
 
-# ---- Table A-3 & A-4: Verification of Requirements & Design -----------------
+# =============================================================================
+# Table A-3: Verification of Outputs of Software Requirements Process
+# (7 objectives: A=7 [3 indep], B=7 [3 indep], C=6 [0 indep], D=3 [0 indep])
+# =============================================================================
+
+[[objective]]
+id = "A-3.1"
+table = "A-3"
+area = "Requirements Verification"
+title = "High-level requirements comply with system requirements"
+dals = ["A", "B", "C", "D"]
+independent_dals = ["A", "B"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "System requirements belong to the aircraft/system integrator; HLR-to-system review is integrator-owned."
+
+[[objective]]
+id = "A-3.2"
+table = "A-3"
+area = "Requirements Verification"
+title = "High-level requirements are accurate and consistent"
+dals = ["A", "B", "C", "D"]
+independent_dals = ["A", "B"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Requires human peer review (with independence for DAL A/B) of HLR technical accuracy and consistency."
+
+[[objective]]
+id = "A-3.3"
+table = "A-3"
+area = "Requirements Verification"
+title = "High-level requirements are compatible with target computer"
+dals = ["A", "B"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Target computer hardware/timing compatibility of HLRs is reviewed by the integrator against the flight processor."
+
+[[objective]]
+id = "A-3.4"
+table = "A-3"
+area = "Requirements Verification"
+title = "High-level requirements are verifiable"
+dals = ["A", "B", "C"]
+independent_dals = []
+ownership = "shared"
+evidence_key = "requirements_hlr_verifiable"
+note = "Automated verification-method and test-type checks in rtm.json support verifiability; human review of requirement testability is completed by the integrator."
+
+[[objective]]
+id = "A-3.5"
+table = "A-3"
+area = "Requirements Verification"
+title = "High-level requirements conform to standards"
+dals = ["A", "B", "C"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Reviewed against the applicant's Software Requirements Standards."
 
 [[objective]]
 id = "A-3.6"
 table = "A-3"
 area = "Requirements Verification"
-title = "High-level requirements are verifiable and traceable"
+title = "High-level requirements are traceable to system requirements"
 dals = ["A", "B", "C", "D"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "System-to-HLR bidirectional traceability belongs to the aircraft/system integrator (component test links do not establish system traceability)."
+
+[[objective]]
+id = "A-3.7"
+table = "A-3"
+area = "Requirements Verification"
+title = "Algorithms are accurate"
+dals = ["A", "B", "C"]
 independent_dals = ["A", "B"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Algorithm mathematical accuracy, convergence, and numerical stability require independent engineering analysis/review."
+
+# =============================================================================
+# Table A-4: Verification of Outputs of Software Design Process
+# (13 objectives: A=13 [6 indep], B=13 [3 indep], C=9 [0 indep], D=1 [0 indep])
+# =============================================================================
+
+[[objective]]
+id = "A-4.1"
+table = "A-4"
+area = "Design Verification"
+title = "Low-level requirements comply with high-level requirements"
+dals = ["A", "B", "C"]
+independent_dals = ["A", "B"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Requires technical review (with independence for DAL A/B) verifying LLR compliance with HLRs."
+
+[[objective]]
+id = "A-4.2"
+table = "A-4"
+area = "Design Verification"
+title = "Low-level requirements are accurate and consistent"
+dals = ["A", "B", "C"]
+independent_dals = ["A", "B"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Requires technical review (with independence for DAL A/B) verifying LLR accuracy and internal consistency."
+
+[[objective]]
+id = "A-4.3"
+table = "A-4"
+area = "Design Verification"
+title = "Low-level requirements are compatible with target computer"
+dals = ["A", "B"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Target computer compatibility of LLRs is reviewed by the integrator for the flight hardware."
+
+[[objective]]
+id = "A-4.4"
+table = "A-4"
+area = "Design Verification"
+title = "Low-level requirements are verifiable"
+dals = ["A", "B"]
+independent_dals = []
 ownership = "shared"
-evidence_key = "traceability_forward"
-note = "Forward traceability from requirements to tests checked by sfwa-qa trace; independent review against system requirements performed by integrator."
+evidence_key = "requirements_llr_verifiable"
+note = "Automated LLR verification-method checks in rtm.json support verifiability; human design review is completed by the integrator."
+
+[[objective]]
+id = "A-4.5"
+table = "A-4"
+area = "Design Verification"
+title = "Low-level requirements conform to standards"
+dals = ["A", "B", "C"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Reviewed against the applicant's Software Design Standards."
 
 [[objective]]
 id = "A-4.6"
 table = "A-4"
 area = "Design Verification"
-title = "Low-level requirements are traceable to high-level requirements and target-compatible"
+title = "Low-level requirements are traceable to high-level requirements"
+dals = ["A", "B", "C"]
+independent_dals = []
+ownership = "shared"
+evidence_key = "traceability_llr_hlr"
+note = "Verified automatically by sfwa-qa trace (every LLR must declare a valid HLR parent chain); formal review sign-off owned by the integrator."
+
+[[objective]]
+id = "A-4.7"
+table = "A-4"
+area = "Design Verification"
+title = "Algorithms are accurate"
 dals = ["A", "B", "C"]
 independent_dals = ["A", "B"]
-ownership = "shared"
-evidence_key = "traceability_bidirectional"
-note = "Bidirectional requirement/source/test matrix checked by sfwa-qa trace; independent design review owned by integrator."
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Detailed design algorithm accuracy requires independent engineering analysis/review for DAL A/B."
 
-# ---- Table A-5: Verification of Coding & Integration ------------------------
+[[objective]]
+id = "A-4.8"
+table = "A-4"
+area = "Design Verification"
+title = "Software architecture is compatible with high-level requirements"
+dals = ["A", "B", "C"]
+independent_dals = ["A"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Requires architectural review (with independence at DAL A) against system/software HLRs."
+
+[[objective]]
+id = "A-4.9"
+table = "A-4"
+area = "Design Verification"
+title = "Software architecture is consistent"
+dals = ["A", "B", "C"]
+independent_dals = ["A"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Requires architectural consistency review (with independence at DAL A); sfwa-qa coupling provides supporting data/control flow inventory."
+
+[[objective]]
+id = "A-4.10"
+table = "A-4"
+area = "Design Verification"
+title = "Software architecture is compatible with target computer"
+dals = ["A", "B"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Target computer compatibility of the integrated software architecture is verified by the integrator."
+
+[[objective]]
+id = "A-4.11"
+table = "A-4"
+area = "Design Verification"
+title = "Software architecture is verifiable"
+dals = ["A", "B"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Architectural verifiability review is owned by the integrator."
+
+[[objective]]
+id = "A-4.12"
+table = "A-4"
+area = "Design Verification"
+title = "Software architecture conforms to standards"
+dals = ["A", "B", "C"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Reviewed against the applicant's Software Design Standards."
+
+[[objective]]
+id = "A-4.13"
+table = "A-4"
+area = "Design Verification"
+title = "Software partitioning integrity is confirmed"
+dals = ["A", "B", "C", "D"]
+independent_dals = ["A"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Conditional when partitioning is used; time/space partitioning integrity is designed and verified by the system/RTOS integrator."
+
+# =============================================================================
+# Table A-5: Verification of Outputs of Software Coding & Integration Processes
+# (9 objectives: A=9 [5 indep], B=9 [2 indep], C=8 [0 indep], D=1 [0 indep])
+# =============================================================================
 
 [[objective]]
 id = "A-5.1"
 table = "A-5"
 area = "Code Verification"
-title = "Source code complies with low-level requirements and architecture"
+title = "Source Code complies with low-level requirements"
 dals = ["A", "B", "C"]
-independent_dals = ["A", "B"]
-ownership = "shared"
-evidence_key = "traceability_source"
-note = "Backward source-to-requirement trace checked by sfwa-qa trace; independent peer code review required for DAL A/B."
+independent_dals = ["A"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Requires peer source code review against LLRs (with independence at DAL A); rtm.json provides supporting @implements trace links."
+
+[[objective]]
+id = "A-5.2"
+table = "A-5"
+area = "Code Verification"
+title = "Source Code complies with software architecture"
+dals = ["A", "B", "C"]
+independent_dals = ["A"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Requires peer source code review against software architecture (with independence at DAL A); coupling.json provides supporting call/data flow data."
 
 [[objective]]
 id = "A-5.3"
 table = "A-5"
 area = "Code Verification"
-title = "Source code conforms to coding standards"
-dals = ["A", "B", "C"]
+title = "Source Code is verifiable"
+dals = ["A", "B"]
 independent_dals = []
-ownership = "prequal"
-evidence_key = "misra"
-note = "Enforced via sfwa-qa misra (cppcheck MISRA-C, clang-tidy MISRA-C++, structural checks, auditable deviations)."
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Source code verifiability (avoidance of untestable/ambiguous constructs) is verified by code review."
 
 [[objective]]
 id = "A-5.4"
 table = "A-5"
 area = "Code Verification"
-title = "Source code is traceable to low-level requirements"
+title = "Source Code conforms to standards"
 dals = ["A", "B", "C"]
 independent_dals = []
-ownership = "prequal"
-evidence_key = "traceability_source"
-note = "Verified automatically via @implements anchors in sfwa-qa trace."
+ownership = "shared"
+evidence_key = "misra"
+note = "Evaluated from live misra.json run result. For C (MISRA C:2012 via whole-program cppcheck) in strict mode -> PREQUALIFIED (with DO-330/review notice). For C++ under clang-tidy-safety -> capped at PARTIAL unless a genuine MISRA C++:2023 checker is configured."
 
 [[objective]]
 id = "A-5.5"
 table = "A-5"
 area = "Code Verification"
-title = "Source code is accurate and consistent (stack, memory, no forbidden runtime deps, DO-332 OOT)"
+title = "Source Code is traceable to low-level requirements"
 dals = ["A", "B", "C"]
 independent_dals = []
+ownership = "prequal"
+evidence_key = "traceability_source"
+note = "Verified automatically from live rtm.json (@implements anchors across all owned sources/headers, requiring non-zero source denominator and zero violations)."
+
+[[objective]]
+id = "A-5.6"
+table = "A-5"
+area = "Code Verification"
+title = "Source Code is accurate and consistent"
+dals = ["A", "B", "C"]
+independent_dals = ["A"]
 ownership = "shared"
 evidence_key = "resources_and_do332"
-note = "Verified via zero-heap/no-exceptions/no-double-softfloat symbol checks, -fstack-usage bounds, and DO-332 OOT inventory; final WCET & numerical review owned by integrator."
+note = "Supported by live resources.json (call-path & frame stack bounds, ELF section budgets, recursion check), forbidden-symbol checks, and live do332.json (AST OOT inventory); final WCET, numerical, and concurrency analyses owned by integrator."
 
-# ---- Table A-6: Testing of Outputs of Integration Process -------------------
+[[objective]]
+id = "A-5.7"
+table = "A-5"
+area = "Code Verification"
+title = "Output of software integration process is complete and correct"
+dals = ["A", "B", "C"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Final flight compile/link/load scripts, linker maps, and memory layouts are verified by the integrator."
+
+[[objective]]
+id = "A-5.8"
+table = "A-5"
+area = "Code Verification"
+title = "Parameter Data Item File is correct and complete"
+dals = ["A", "B", "C", "D"]
+independent_dals = ["A", "B"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Conditional (applies only when Parameter Data Item Files are used); owned by the system integrator."
+
+[[objective]]
+id = "A-5.9"
+table = "A-5"
+area = "Code Verification"
+title = "Verification of Parameter Data Item File is achieved"
+dals = ["A", "B", "C"]
+independent_dals = ["A", "B"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Conditional (applies only when Parameter Data Item Files are used); owned by the system integrator."
+
+# =============================================================================
+# Table A-6: Testing of Outputs of Integration Process
+# (5 objectives: A=5 [2 indep], B=5 [1 indep], C=5 [0 indep], D=3 [0 indep])
+# =============================================================================
 
 [[objective]]
 id = "A-6.1"
 table = "A-6"
 area = "Testing"
-title = "Executable object code complies with high-level requirements"
+title = "Executable Object Code complies with high-level requirements"
 dals = ["A", "B", "C", "D"]
 independent_dals = []
 ownership = "shared"
@@ -174,58 +531,105 @@ note = "Host SVR and QEMU Cortex-M target test execution provided upstream; fina
 id = "A-6.2"
 table = "A-6"
 area = "Testing"
-title = "Executable object code is robust with high-level requirements"
+title = "Executable Object Code is robust with high-level requirements"
 dals = ["A", "B", "C", "D"]
 independent_dals = []
 ownership = "shared"
-evidence_key = "robustness_tests"
-note = "Robustness-tagged tests verified via sfwa-qa trace + SVR/target-test; final target-hardware robustness execution required by integrator."
+evidence_key = "robustness_tests_hlr"
+note = "HLR robustness-tagged tests verified via live rtm.json + passed svr.json; final target-hardware robustness execution required by integrator."
 
 [[objective]]
 id = "A-6.3"
 table = "A-6"
 area = "Testing"
-title = "Executable object code complies with and is robust with low-level requirements"
+title = "Executable Object Code complies with low-level requirements"
 dals = ["A", "B", "C"]
-independent_dals = []
+independent_dals = ["A", "B"]
 ownership = "shared"
-evidence_key = "svr_and_target_test"
-note = "Unit and validation suites verified on host and Cortex-M7 QEMU; integrator re-executes on flight hardware."
+evidence_key = "svr_and_target_test_llr"
+note = "LLR compliance tests executed on host and Cortex-M QEMU; DAL A/B independence and final flight hardware execution owned by integrator."
+
+[[objective]]
+id = "A-6.4"
+table = "A-6"
+area = "Testing"
+title = "Executable Object Code is robust with low-level requirements"
+dals = ["A", "B", "C"]
+independent_dals = ["A"]
+ownership = "shared"
+evidence_key = "robustness_tests_llr"
+note = "LLR robustness-tagged tests verified via live rtm.json + passed svr.json; DAL A independence and flight hardware execution owned by integrator."
 
 [[objective]]
 id = "A-6.5"
 table = "A-6"
 area = "Testing"
-title = "Executable object code is compatible with target computer (alignment, FPU, stack, ABI)"
+title = "Executable Object Code is compatible with target computer"
 dals = ["A", "B", "C", "D"]
 independent_dals = []
 ownership = "shared"
 evidence_key = "target_test"
-note = "Bare-metal Cortex-M7 QEMU execution with UNALIGN_TRP and stack high-water measurement; integrator validates on flight target."
+note = "Bare-metal Cortex-M QEMU execution with DIV_0_TRP, flight-matched flags, and calibrated stack high-water mark; integrator validates on flight hardware."
 
-# ---- Table A-7: Verification of Verification Process Results ----------------
+# =============================================================================
+# Table A-7: Verification of Verification Process Results
+# (9 objectives: A=9 [9 indep], B=7 [4 indep], C=6 [0 indep], D=1 [0 indep])
+# =============================================================================
 
 [[objective]]
 id = "A-7.1"
 table = "A-7"
 area = "Verification of Verification"
-title = "Test procedures and results are correct, complete, and traceable to requirements"
+title = "Test procedures are correct"
 dals = ["A", "B", "C"]
 independent_dals = ["A", "B"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Test cases and test procedures require human review (with independence for DAL A/B) confirming accurate implementation and pass/fail criteria."
+
+[[objective]]
+id = "A-7.2"
+table = "A-7"
+area = "Verification of Verification"
+title = "Test results are correct and discrepancies explained"
+dals = ["A", "B", "C"]
+independent_dals = ["A"]
 ownership = "shared"
-evidence_key = "svr_and_trace"
-note = "SVR + RTM generated automatically; independent review of test procedures and results required for DAL A/B."
+evidence_key = "svr_results"
+note = "Live svr.json records every executed test case, pass/fail/skip status, binary SHA-256, and revision; independent review of test results owned by integrator."
+
+[[objective]]
+id = "A-7.3"
+table = "A-7"
+area = "Verification of Verification"
+title = "Test coverage of high-level requirements is achieved"
+dals = ["A", "B", "C", "D"]
+independent_dals = ["A"]
+ownership = "shared"
+evidence_key = "req_test_coverage_hlr"
+note = "Live rtm.json + svr.json verify every HLR links to executed, passing normal/robustness test case(s); independent review of coverage adequacy owned by integrator."
+
+[[objective]]
+id = "A-7.4"
+table = "A-7"
+area = "Verification of Verification"
+title = "Test coverage of low-level requirements is achieved"
+dals = ["A", "B", "C"]
+independent_dals = ["A"]
+ownership = "shared"
+evidence_key = "req_test_coverage_llr"
+note = "Live rtm.json + svr.json verify every LLR links to executed, passing normal/robustness test case(s); independent review of coverage adequacy owned by integrator."
 
 [[objective]]
 id = "A-7.5"
 table = "A-7"
 area = "Structural Coverage"
-title = "Test coverage of software structure (MC/DC) is achieved"
+title = "Test coverage of software structure (modified condition/decision coverage) is achieved"
 dals = ["A"]
 independent_dals = ["A"]
 ownership = "shared"
 evidence_key = "coverage_mcdc"
-note = "100% host MC/DC achieved via Clang -fcoverage-mcdc; DAL A credit requires target execution + DO-330 TQL-5 tool or independent review + object-code traceability."
+note = "Live Clang -fcoverage-mcdc run (plus deactivated-code resolution per §6.4.4.3.d via do332.json); DAL A credit requires target execution + DO-330 TQL-5 tool or independent review."
 
 [[objective]]
 id = "A-7.6"
@@ -236,7 +640,7 @@ dals = ["A", "B"]
 independent_dals = ["A", "B"]
 ownership = "shared"
 evidence_key = "coverage_branch"
-note = "100% host branch/decision coverage achieved; DAL A/B credit requires target execution + DO-330 TQL-5 tool or independent review."
+note = "Live Clang branch/decision coverage run (plus deactivated-code resolution per §6.4.4.3.d via do332.json); DAL A/B credit requires target execution + DO-330 TQL-5 tool or independent review."
 
 [[objective]]
 id = "A-7.7"
@@ -244,10 +648,10 @@ table = "A-7"
 area = "Structural Coverage"
 title = "Test coverage of software structure (statement coverage) is achieved"
 dals = ["A", "B", "C"]
-independent_dals = ["A"]
+independent_dals = ["A", "B"]
 ownership = "shared"
-evidence_key = "coverage_line"
-note = "100% host line/statement coverage achieved; certification credit requires target execution + DO-330 TQL-5 tool or independent review."
+evidence_key = "coverage_region"
+note = "Live Clang region coverage (statement-level structural coverage, plus deactivated-code resolution per §6.4.4.3.d via do332.json); certification credit requires target execution + DO-330 TQL-5 tool or independent review."
 
 [[objective]]
 id = "A-7.8"
@@ -255,66 +659,187 @@ table = "A-7"
 area = "Structural Coverage"
 title = "Test coverage of software structure (data coupling and control coupling) is achieved"
 dals = ["A", "B", "C"]
-independent_dals = ["A"]
+independent_dals = ["A", "B"]
 ownership = "shared"
 evidence_key = "coupling"
-note = "Cross-module LLVM IR control/data coupling report cross-checked with dynamic execution via sfwa-qa coupling; integrated system coupling owned by integrator."
+note = "Live LLVM IR call-site region control coupling and global read/write data coupling via sfwa-qa coupling; integrated system coupling owned by integrator."
 
 [[objective]]
 id = "A-7.9"
 table = "A-7"
 area = "Structural Coverage"
-title = "Deactivated code is identified, justified, and verified not to activate unintentionally"
-dals = ["A", "B", "C"]
+title = "Verification of additional code, that cannot be traced to Source Code, is achieved"
+dals = ["A"]
 independent_dals = ["A"]
-ownership = "prequal"
-evidence_key = "deactivated_code"
-note = "Compile-time feature flags and conditional paths audited via docs/deactivated_code.toml in sfwa-qa do332."
+ownership = "integrator"
+evidence_key = "object_code_verification"
+note = "Level A object-code verification (DO-178C §6.4.4.2.b / CAST-12) for compiler-generated code not directly traceable to source statements. Integrator-owned; never PREQUALIFIED by host tooling."
 
-# ---- Table A-8: Software Configuration Management Process -------------------
+# =============================================================================
+# Table A-8: Software Configuration Management Process
+# (6 objectives: A=6, B=6, C=6, D=6; 0 independence)
+# =============================================================================
 
 [[objective]]
 id = "A-8.1"
 table = "A-8"
 area = "Configuration Management"
-title = "Configuration items are identified and baselines/traceability established (SCI, VDD, SHA-256)"
+title = "Configuration items are identified"
 dals = ["A", "B", "C", "D"]
 independent_dals = []
 ownership = "prequal"
-evidence_key = "release_pack"
-note = "Automated SCI, VDD, SHA256SUMS, and reproducible QDP archive via sfwa-qa release-pack."
+evidence_key = "sci_items"
+note = "All source, spec, test, and QA configuration items identified and SHA-256 hashed in SCI.json."
 
 [[objective]]
 id = "A-8.2"
 table = "A-8"
 area = "Configuration Management"
-title = "Problem reporting, change control, and Open Problem Reports (OPRs) are managed"
+title = "Baselines and traceability are established"
+dals = ["A", "B", "C", "D"]
+independent_dals = []
+ownership = "prequal"
+evidence_key = "release_pack"
+note = "Git-revision-pinned SCI.json, VDD.md, revision-verified evidence bundle, and SHA256SUMS.txt via sfwa-qa release-pack."
+
+[[objective]]
+id = "A-8.3"
+table = "A-8"
+area = "Configuration Management"
+title = "Problem reporting, change control, change review, and configuration status accounting are established"
 dals = ["A", "B", "C", "D"]
 independent_dals = []
 ownership = "shared"
 evidence_key = "opr_snapshot"
-note = "Git history + GitHub Issues OPR snapshot bundled into QDP; formal CCB & airworthiness OPR disposition owned by integrator."
+note = "Git history + GitHub Issues OPR snapshot bundled into QDP; formal CCB and airworthiness OPR disposition owned by integrator."
 
-# ---- Table A-9 & A-10: SQA & Certification Liaison --------------------------
+[[objective]]
+id = "A-8.4"
+table = "A-8"
+area = "Configuration Management"
+title = "Archive, retrieval, and release are established"
+dals = ["A", "B", "C", "D"]
+independent_dals = []
+ownership = "shared"
+evidence_key = "release_pack_archive"
+note = "Reproducible deterministic QDP tarball with SHA256SUMS.txt; formal flight software archive and release authority owned by integrator."
+
+[[objective]]
+id = "A-8.5"
+table = "A-8"
+area = "Configuration Management"
+title = "Software load control is established"
+dals = ["A", "B", "C", "D"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Target hardware media loading, part numbering, and field-load control are owned by the aircraft/system integrator."
+
+[[objective]]
+id = "A-8.6"
+table = "A-8"
+area = "Configuration Management"
+title = "Software life cycle environment control is established"
+dals = ["A", "B", "C", "D"]
+independent_dals = []
+ownership = "shared"
+evidence_key = "sci_and_toolchain"
+note = "Digest-pinned container image, SHA-pinned CI actions, and recorded toolchain versions in SCI.json; formal SECI owned by integrator."
+
+# =============================================================================
+# Table A-9: Software Quality Assurance Process
+# (5 objectives: A=5 [5 indep], B=5 [5 indep], C=5 [5 indep], D=2 [2 indep])
+# =============================================================================
 
 [[objective]]
 id = "A-9.1"
 table = "A-9"
 area = "Quality Assurance"
-title = "Software Quality Assurance conformity reviews and audits are conducted with independence"
+title = "Assurance is obtained that software development and integral processes comply with approved software plans"
+dals = ["A", "B", "C"]
+independent_dals = ["A", "B", "C"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Independent SQA process compliance audits must be performed by the certifying applicant."
+
+[[objective]]
+id = "A-9.2"
+table = "A-9"
+area = "Quality Assurance"
+title = "Assurance is obtained that software development and integral processes comply with approved software standards"
 dals = ["A", "B", "C", "D"]
 independent_dals = ["A", "B", "C", "D"]
 ownership = "integrator"
 evidence_key = "integrator_only"
-note = "Independent SQA organization and conformity reviews must be performed by the certifying applicant."
+note = "Independent SQA standards compliance audits must be performed by the certifying applicant."
+
+[[objective]]
+id = "A-9.3"
+table = "A-9"
+area = "Quality Assurance"
+title = "Assurance is obtained that transition criteria for the software life cycle processes are satisfied"
+dals = ["A", "B", "C"]
+independent_dals = ["A", "B", "C"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Independent SQA verification of transition criteria must be performed by the certifying applicant."
+
+[[objective]]
+id = "A-9.4"
+table = "A-9"
+area = "Quality Assurance"
+title = "Assurance is obtained that software conformity review is conducted"
+dals = ["A", "B", "C"]
+independent_dals = ["A", "B", "C"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Independent SQA supplier oversight and conformity review activities are owned by the certifying applicant."
+
+[[objective]]
+id = "A-9.5"
+table = "A-9"
+area = "Quality Assurance"
+title = "Assurance is obtained that software life cycle data is complete and conforms to approved plans (Software Conformity Review)"
+dals = ["A", "B", "C", "D"]
+independent_dals = ["A", "B", "C", "D"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Final independent SQA Software Conformity Review is performed by the certifying applicant."
+
+# =============================================================================
+# Table A-10: Certification Liaison Process
+# (3 objectives: A=3, B=3, C=3, D=3; 0 independence)
+# =============================================================================
 
 [[objective]]
 id = "A-10.1"
 table = "A-10"
 area = "Certification Liaison"
-title = "Certification liaison, Stages of Involvement (SOI #1-#4), and Software Accomplishment Summary (SAS)"
+title = "Communication and understanding between the applicant and the certification authority is established"
 dals = ["A", "B", "C", "D"]
 independent_dals = []
 ownership = "integrator"
 evidence_key = "integrator_only"
-note = "Applicant submits PSAC/SAS and conducts DER/CVE/FAA/EASA SOI reviews; QDP serves as supplier technical data."
+note = "Applicant conducts certification authority / DER / CVE liaison and SOI #1-#4 reviews."
+
+[[objective]]
+id = "A-10.2"
+table = "A-10"
+area = "Certification Liaison"
+title = "The means of compliance is proposed and agreement with the Plan for Software Aspects of Certification is obtained"
+dals = ["A", "B", "C", "D"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Applicant submits PSAC and obtains certification authority agreement."
+
+[[objective]]
+id = "A-10.3"
+table = "A-10"
+area = "Certification Liaison"
+title = "Compliance substantiation is provided"
+dals = ["A", "B", "C", "D"]
+independent_dals = []
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Applicant submits Software Accomplishment Summary (SAS) and Software Configuration Index (SCI); QDP serves as supplier technical input."

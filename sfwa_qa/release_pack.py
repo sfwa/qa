@@ -15,9 +15,77 @@ from pathlib import Path
 from typing import Any
 
 from . import QA_ROOT, __version__
-from .coverage import get_git_commit, probe_tool_version
+from .coverage import commits_match, get_git_commit, probe_tool_version
 from .manifest import Manifest, ManifestError, resolve_project_files
 from .test_report import is_git_dirty, sha256_file
+
+_QDP_MARKER = ".sfwa-qdp-manifest"
+
+
+def _is_recognized_qdp_dir(path: Path) -> bool:
+    """Return True if `path` is empty or clearly a prior sfwa-qa QDP directory safe to replace."""
+    if not path.is_dir():
+        return False
+    entries = list(path.iterdir())
+    if not entries:
+        return True
+    if (path / _QDP_MARKER).is_file():
+        return True
+    return (
+        (path / "SCI.json").is_file()
+        and (path / "VDD.md").is_file()
+        and (path / "SHA256SUMS.txt").is_file()
+    )
+
+
+def _validate_bundled_evidence(
+    evidence_dir: Path,
+    *,
+    expected_commit: str | None,
+) -> list[str]:
+    """Validate revision provenance and pass status of every bundled JSON evidence file."""
+    errors: list[str] = []
+    observed_commits: dict[str, str] = {}
+
+    for jf in sorted(evidence_dir.rglob("*.json")):
+        rel = jf.relative_to(evidence_dir).as_posix()
+        # Skip checked-in baseline files at root of evidence/ (only validate live subdirectory evidence).
+        if "/" not in rel:
+            continue
+        try:
+            doc = json.loads(jf.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+
+        # Check revision provenance
+        is_reused_svr = rel == "svr/svr.json" and doc.get("provenance_mode") == "imported_reused_with_justification"
+        if "git_commit" in doc and not is_reused_svr:
+            ev_commit = doc.get("git_commit")
+            if expected_commit is not None and not commits_match(expected_commit, ev_commit):
+                errors.append(
+                    f"Bundled evidence '{rel}' has git_commit={ev_commit!r}, which does not match SCI git_commit={expected_commit!r}"
+                )
+            if isinstance(ev_commit, str) and ev_commit.strip():
+                observed_commits[rel] = ev_commit.strip()
+
+        # Reject failed live verification evidence from entering a QDP
+        if doc.get("status") == "FAIL":
+            errors.append(f"Bundled evidence '{rel}' recorded status=FAIL")
+        if isinstance(doc.get("summary"), dict) and doc["summary"].get("overall_status") == "FAIL":
+            errors.append(f"Bundled evidence '{rel}' recorded overall_status=FAIL")
+        if doc.get("provenance_violations"):
+            errors.append(f"Bundled evidence '{rel}' recorded provenance_violations={doc['provenance_violations']}")
+
+    if expected_commit is None and len(observed_commits) >= 2:
+        items = list(observed_commits.items())
+        ref_rel, ref_c = items[0]
+        for other_rel, other_c in items[1:]:
+            if not commits_match(ref_c, other_c):
+                errors.append(f"Cross-artifact commit mismatch: '{ref_rel}' ({ref_c}) vs '{other_rel}' ({other_c})")
+
+    return errors
 
 
 def _is_dockerignored(rel_posix: str, patterns: list[str]) -> bool:
@@ -335,6 +403,7 @@ def run_release_pack(
     svr_dir: Path | None = None,
     resources_dir: Path | None = None,
     coverage_dir: Path | None = None,
+    misra_dir: Path | None = None,
     trace_dir: Path | None = None,
     target_svr_dir: Path | None = None,
     coupling_dir: Path | None = None,
@@ -342,6 +411,7 @@ def run_release_pack(
     scorecard_dir: Path | None = None,
     require_clean_git: bool = False,
 ) -> int:
+    import tempfile
     from .manifest import validate_safety_manual
 
     if manifest.prequal.safety_manual:
@@ -355,117 +425,149 @@ def run_release_pack(
     ver = _resolve_version(manifest.root, version)
     safe_ver = ver.replace("/", "_")
     pack_dir = (out_dir or (manifest.root / f"build-qdp-{safe_ver}")).resolve()
+
+    # Data-loss guard: never delete an existing non-empty directory unless it is a recognized prior QDP.
     if pack_dir.exists():
-        shutil.rmtree(pack_dir)
-    evidence_dir = pack_dir / "evidence"
-    evidence_dir.mkdir(parents=True, exist_ok=True)
+        if not _is_recognized_qdp_dir(pack_dir):
+            raise RuntimeError(
+                f"Refusing to overwrite non-empty directory '{pack_dir}': it is not a recognized sfwa-qa QDP "
+                f"(missing {_QDP_MARKER!r} or SCI.json/VDD.md/SHA256SUMS.txt). Choose a dedicated --out-dir."
+            )
 
-    # Previous tag discovery for VDD changelog
-    eff_prev = prev_tag
-    if eff_prev is None:
-        eff_prev = _git_output(manifest.root, "describe", "--tags", "--abbrev=0", "HEAD~1")
-    log_range = f"{eff_prev}..HEAD" if eff_prev else "-n 30"
-    raw_log = _git_output(manifest.root, "log", *log_range.split(), "--pretty=format:`%h` %ad %s", "--date=short")
-    commits = [ln for ln in (raw_log or "").splitlines() if ln.strip()]
+    pack_dir.parent.mkdir(parents=True, exist_ok=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=f".{pack_dir.name}.staging-", dir=str(pack_dir.parent)))
+    try:
+        evidence_dir = staging_dir / "evidence"
+        evidence_dir.mkdir(parents=True, exist_ok=True)
 
-    toolchains = {
-        "clang": probe_tool_version("clang-20") or probe_tool_version("clang"),
-        "gcc": probe_tool_version("gcc"),
-        "arm_none_eabi_gcc": probe_tool_version(manifest.embedded.c_compiler) if manifest.embedded.enabled else None,
-        "qemu_system_arm": probe_tool_version(manifest.target_test.qemu_bin) if manifest.target_test.enabled else None,
-        "llvm_cov": probe_tool_version("llvm-cov-20") or probe_tool_version("llvm-cov"),
-        "clang_tidy": probe_tool_version("clang-tidy-20") or probe_tool_version("clang-tidy"),
-        "cppcheck": probe_tool_version("cppcheck"),
-        "cmake": probe_tool_version("cmake"),
-        "python": probe_tool_version(sys.executable),
-    }
+        # Previous tag discovery for VDD changelog
+        eff_prev = prev_tag
+        if eff_prev is None:
+            eff_prev = _git_output(manifest.root, "describe", "--tags", "--abbrev=0", "HEAD~1")
+        log_range = f"{eff_prev}..HEAD" if eff_prev else "-n 30"
+        raw_log = _git_output(manifest.root, "log", *log_range.split(), "--pretty=format:`%h` %ad %s", "--date=short")
+        commits = [ln for ln in (raw_log or "").splitlines() if ln.strip()]
 
-    spec_patterns = tuple(dict.fromkeys((*manifest.prequal.spec_files, *manifest.trace.specs)))
+        toolchains = {
+            "clang": probe_tool_version("clang-20") or probe_tool_version("clang"),
+            "gcc": probe_tool_version("gcc"),
+            "arm_none_eabi_gcc": probe_tool_version(manifest.embedded.c_compiler) if manifest.embedded.enabled else None,
+            "qemu_system_arm": probe_tool_version(manifest.target_test.qemu_bin) if manifest.target_test.enabled else None,
+            "llvm_cov": probe_tool_version("llvm-cov-20") or probe_tool_version("llvm-cov"),
+            "clang_tidy": probe_tool_version("clang-tidy-20") or probe_tool_version("clang-tidy"),
+            "cppcheck": probe_tool_version("cppcheck"),
+            "cmake": probe_tool_version("cmake"),
+            "python": probe_tool_version(sys.executable),
+        }
 
-    sci: dict[str, Any] = {
-        "schema_version": 1,
-        "project": manifest.project.name,
-        "version": ver,
-        "git_commit": get_git_commit(manifest.root),
-        "git_branch": _git_output(manifest.root, "rev-parse", "--abbrev-ref", "HEAD"),
-        "git_dirty": dirty,
-        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "spdx_license": manifest.prequal.spdx_license,
-        "license_file_present": (manifest.root / "LICENSE").is_file(),
-        "qa_toolkit": {
-            "version": __version__,
-            "commit": get_git_commit(QA_ROOT),
-            "container_image_digest": os.environ.get("SFWA_QA_IMAGE_DIGEST") or None,
-        },
-        "toolchains": toolchains,
-        "items": {
-            "sources": _collect_category_files(manifest.root, manifest.project.sources, manifest.project.exclude),
-            "specifications": _collect_category_files(manifest.root, spec_patterns),
-            "tests": _collect_category_files(manifest.root, manifest.prequal.test_files),
-            "build_and_qa": _collect_build_qa_files(manifest),
-        },
-    }
+        spec_patterns = tuple(dict.fromkeys((*manifest.prequal.spec_files, *manifest.trace.specs)))
 
-    opr = _build_opr_snapshot(manifest, opr_file=opr_file, fetch_gh_issues=fetch_gh_issues)
+        sci: dict[str, Any] = {
+            "schema_version": 1,
+            "project": manifest.project.name,
+            "version": ver,
+            "git_commit": get_git_commit(manifest.root),
+            "git_branch": _git_output(manifest.root, "rev-parse", "--abbrev-ref", "HEAD"),
+            "git_dirty": dirty,
+            "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "spdx_license": manifest.prequal.spdx_license,
+            "license_file_present": (manifest.root / "LICENSE").is_file(),
+            "qa_toolkit": {
+                "version": __version__,
+                "commit": get_git_commit(QA_ROOT),
+                "container_image_digest": os.environ.get("SFWA_QA_IMAGE_DIGEST") or None,
+            },
+            "toolchains": toolchains,
+            "items": {
+                "sources": _collect_category_files(manifest.root, manifest.project.sources, manifest.project.exclude),
+                "specifications": _collect_category_files(manifest.root, spec_patterns),
+                "tests": _collect_category_files(manifest.root, manifest.prequal.test_files),
+                "build_and_qa": _collect_build_qa_files(manifest),
+            },
+        }
 
-    # Copy checked-in and generated verification evidence into evidence/
-    checked_in_evidence = [
-        manifest.coverage.baseline,
-        manifest.coverage.baseline_md,
-        manifest.misra.deviations,
-        manifest.misra.baseline,
-        manifest.prequal.safety_manual,
-        manifest.do332.deactivated_code,
-    ]
-    for rel in checked_in_evidence:
-        if not rel:
-            continue
-        src = (manifest.root / rel).resolve()
-        if src.is_file():
-            dst = evidence_dir / Path(rel).name
-            shutil.copy2(src, dst)
+        opr = _build_opr_snapshot(manifest, opr_file=opr_file, fetch_gh_issues=fetch_gh_issues)
 
-    for cat_name, opt_dir, names in (
-        ("svr", svr_dir, ("svr.json", "svr.md", "junit.xml")),
-        ("target_svr", target_svr_dir, ("target_svr.json", "target_svr.md")),
-        ("resources", resources_dir, ("resources.json", "resources.md")),
-        ("coverage", coverage_dir, ("report.txt", "summary.json", "metadata.json")),
-        ("trace", trace_dir, ("rtm.json", "rtm.md")),
-        ("coupling", coupling_dir, ("coupling.json", "coupling.md")),
-        ("do332", do332_dir, ("do332.json", "do332.md")),
-    ):
-        if opt_dir is None:
-            continue
-        for fname in names:
-            src = (opt_dir / fname).resolve()
+        # Copy checked-in and generated verification evidence into evidence/
+        checked_in_evidence = [
+            manifest.coverage.baseline,
+            manifest.coverage.baseline_md,
+            manifest.misra.deviations,
+            manifest.misra.baseline,
+            manifest.prequal.safety_manual,
+            manifest.do332.deactivated_code,
+        ]
+        for rel in checked_in_evidence:
+            if not rel:
+                continue
+            src = (manifest.root / rel).resolve()
             if src.is_file():
-                dst_sub = evidence_dir / cat_name
-                dst_sub.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst_sub / fname)
+                dst = evidence_dir / Path(rel).name
+                shutil.copy2(src, dst)
 
-    if scorecard_dir is not None and scorecard_dir.is_dir():
-        for src in sorted(scorecard_dir.glob("scorecard_dal_*.*")):
-            if src.is_file() and src.suffix in (".json", ".md"):
-                dst_sub = evidence_dir / "scorecard"
-                dst_sub.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst_sub / src.name)
+        for cat_name, opt_dir, names in (
+            ("svr", svr_dir, ("svr.json", "svr.md", "junit.xml", "junit.provenance.json")),
+            ("target_svr", target_svr_dir, ("target_svr.json", "target_svr.md")),
+            ("resources", resources_dir, ("resources.json", "resources.md")),
+            ("coverage", coverage_dir, ("coverage_result.json", "report.txt", "summary.json", "metadata.json", "template_inventory.json")),
+            ("misra", misra_dir, ("misra.json", "misra.md")),
+            ("trace", trace_dir, ("rtm.json", "rtm.md")),
+            ("coupling", coupling_dir, ("coupling.json", "coupling.md")),
+            ("do332", do332_dir, ("do332.json", "do332.md")),
+        ):
+            if opt_dir is None:
+                continue
+            for fname in names:
+                src = (opt_dir / fname).resolve()
+                if src.is_file():
+                    dst_sub = evidence_dir / cat_name
+                    dst_sub.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst_sub / fname)
 
-    (pack_dir / "SCI.json").write_text(json.dumps(sci, indent=2) + "\n", encoding="utf-8")
-    (pack_dir / "SCI.md").write_text(_render_sci_markdown(sci), encoding="utf-8")
-    (pack_dir / "VDD.md").write_text(
-        _render_vdd_markdown(manifest, version=ver, prev_tag=eff_prev, commits=commits, opr=opr),
-        encoding="utf-8",
-    )
-    (pack_dir / "OPR.json").write_text(json.dumps(opr, indent=2) + "\n", encoding="utf-8")
-    (pack_dir / "OPR.md").write_text(_render_opr_markdown(opr), encoding="utf-8")
+        if scorecard_dir is not None and scorecard_dir.is_dir():
+            for src in sorted(scorecard_dir.glob("scorecard_dal_*.*")):
+                if src.is_file() and src.suffix in (".json", ".md"):
+                    dst_sub = evidence_dir / "scorecard"
+                    dst_sub.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src, dst_sub / src.name)
 
-    # Compute deterministic SHA256SUMS.txt over all files in the QDP
-    sum_lines: list[str] = []
-    all_pack_files = sorted(p for p in pack_dir.rglob("*") if p.is_file() and p.name != "SHA256SUMS.txt")
-    for p in all_pack_files:
-        rel = p.relative_to(pack_dir).as_posix()
-        sum_lines.append(f"{sha256_file(p)}  {rel}")
-    (pack_dir / "SHA256SUMS.txt").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+        # Verify revision provenance & pass status of all bundled evidence before publishing QDP.
+        ev_errors = _validate_bundled_evidence(evidence_dir, expected_commit=sci["git_commit"])
+        if ev_errors:
+            raise RuntimeError(
+                "QDP evidence validation failed (refusing to package inconsistent or failed evidence):\n  - "
+                + "\n  - ".join(ev_errors)
+            )
+
+        (staging_dir / _QDP_MARKER).write_text(
+            json.dumps({"generator": "sfwa-qa", "version": __version__, "project": manifest.project.name}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        (staging_dir / "SCI.json").write_text(json.dumps(sci, indent=2) + "\n", encoding="utf-8")
+        (staging_dir / "SCI.md").write_text(_render_sci_markdown(sci), encoding="utf-8")
+        (staging_dir / "VDD.md").write_text(
+            _render_vdd_markdown(manifest, version=ver, prev_tag=eff_prev, commits=commits, opr=opr),
+            encoding="utf-8",
+        )
+        (staging_dir / "OPR.json").write_text(json.dumps(opr, indent=2) + "\n", encoding="utf-8")
+        (staging_dir / "OPR.md").write_text(_render_opr_markdown(opr), encoding="utf-8")
+
+        # Compute deterministic SHA256SUMS.txt over all files in the QDP
+        sum_lines: list[str] = []
+        all_pack_files = sorted(p for p in staging_dir.rglob("*") if p.is_file() and p.name != "SHA256SUMS.txt")
+        for p in all_pack_files:
+            rel = p.relative_to(staging_dir).as_posix()
+            sum_lines.append(f"{sha256_file(p)}  {rel}")
+        (staging_dir / "SHA256SUMS.txt").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
+
+        # Replace existing recognized QDP directory only after full assembly & validation succeeded.
+        if pack_dir.exists():
+            shutil.rmtree(pack_dir)
+        staging_dir.rename(pack_dir)
+    except BaseException:
+        if staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
 
     if tarball is not None:
         tb_path = tarball.resolve()

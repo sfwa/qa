@@ -27,9 +27,161 @@ jobs:
           - label: arm64
             runner: ubuntu-24.04-arm
     container:
+      # Updated to the 0.2.0 multi-arch image digest when release-toolchain.yml publishes 0.2.0.
       image: ghcr.io/sfwa/qa-toolchain@sha256:795674b4f8840ee33b678b54f9aaad021076b9505477d720489366c83c4384bb
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Run sfwa_qa test suite against checked-out toolkit
         run: PYTHONPATH="$PWD" python3 -m unittest discover -s tests -v
+
+  container-and-action-e2e:
+    name: Dockerfile build, composite action & workflow pipeline E2E
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Build local QA toolchain container (verifies pinned apt & Arm GNU 14.3.Rel1)
+        run: docker buildx build --load -t sfwa-qa:ci .
+
+      - name: Run full unit test suite inside freshly built container
+        run: |
+          docker run --rm --entrypoint python3 -v "$PWD:/workspace" -w /workspace sfwa-qa:ci \
+            -m unittest discover -s tests -v
+
+      - name: Verify composite action.yml CLI execution
+        uses: ./
+        with:
+          command: setup
+          toolchain: none
+          install-tools: never
+
+      - name: Run end-to-end embedded-qa.yml command sequence in container
+        run: |
+          set -euo pipefail
+          FIXTURE="$(mktemp -d)"
+          trap 'rm -rf "$FIXTURE"' EXIT
+          mkdir -p "$FIXTURE/include" "$FIXTURE/src" "$FIXTURE/tests" "$FIXTURE/docs" "$FIXTURE/spec/reqs"
+          cat > "$FIXTURE/include/calc.h" <<'EOF'
+          #ifndef CALC_H
+          #define CALC_H
+          #include <stdint.h>
+          int32_t calc_clamp(int32_t x, int32_t lo, int32_t hi);
+          #endif
+          EOF
+          cat > "$FIXTURE/src/calc.c" <<'EOF'
+          /* @implements REQ-CALC-001 */
+          #include "calc.h"
+          int32_t calc_clamp(int32_t x, int32_t lo, int32_t hi) {
+              int32_t res = x;
+              if (x < lo) {
+                  res = lo;
+              } else if (x > hi) {
+                  res = hi;
+              } else {
+                  res = x;
+              }
+              return res;
+          }
+          EOF
+          cat > "$FIXTURE/tests/test_calc.c" <<'EOF'
+          #include "calc.h"
+          /* @verifies REQ-CALC-001 [normal, robustness] (test_calc) */
+          int main(void) {
+              if (calc_clamp(5, 0, 10) != 5) { return 1; }
+              if (calc_clamp(-3, 0, 10) != 0) { return 2; }
+              if (calc_clamp(15, 0, 10) != 10) { return 3; }
+              return 0;
+          }
+          EOF
+          cat > "$FIXTURE/CMakeLists.txt" <<'EOF'
+          cmake_minimum_required(VERSION 3.16)
+          project(calc LANGUAGES C)
+          option(BUILD_TESTING "Build tests" ON)
+          add_library(calc STATIC src/calc.c)
+          target_include_directories(calc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+          if(BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+            enable_testing()
+            add_executable(test_calc tests/test_calc.c)
+            target_link_libraries(test_calc PRIVATE calc)
+            add_test(NAME test_calc COMMAND test_calc)
+          endif()
+          EOF
+          git -C "$FIXTURE" init -q
+          git -C "$FIXTURE" config user.email "ci@sfwa.local"
+          git -C "$FIXTURE" config user.name "SFWA CI"
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci \
+            init --name sfwa/ci-fixture --lang c11 --misra-mode strict --embedded --prequal
+          cat > "$FIXTURE/spec/reqs/core.toml" <<'EOF'
+          schema_version = 1
+
+          [[requirement]]
+          id = "REQ-HLR-001"
+          level = "HLR"
+          title = "Safe clamping"
+          text = "The library shall clamp values to configured bounds."
+          verification = ["test"]
+
+          [[requirement]]
+          id = "REQ-CALC-001"
+          level = "LLR"
+          parent = "REQ-HLR-001"
+          title = "calc_clamp"
+          text = "calc_clamp shall return lo when x < lo, hi when x > hi, else x."
+          verification = ["test"]
+          EOF
+          # Add HLR verification tag too
+          sed -i 's/REQ-CALC-001/REQ-HLR-001, REQ-CALC-001/' "$FIXTURE/tests/test_calc.c"
+          # Configure target-test entrypoint & disable C++-only DO-332 for pure-C fixture
+          python3 - "$FIXTURE/.sfwa-qa.toml" <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          txt = p.read_text(encoding="utf-8")
+          txt = txt.replace('[target_test]\nenabled = false', '[target_test]\nenabled = true')
+          txt = txt.replace('test_sources = []', 'test_sources = ["tests/test_calc.c"]')
+          p.write_text(txt, encoding="utf-8")
+          PY
+          git -C "$FIXTURE" add -A
+          git -C "$FIXTURE" commit -qm "Initial CI fixture"
+
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci validate
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci check-sync
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci coverage --build-dir build-cov --no-html --write-baseline
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci misra --out-dir build-misra/misra
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci host-tests
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci test-report --out-dir build-svr/svr
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci trace --svr-dir build-svr/svr --out-dir build-trace/trace
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci embedded
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci resources --out-dir build-resources/resources
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci target-test --out-dir build-target-svr/target_svr
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci coupling --coverage-dir build-cov/coverage --out-dir build-coupling/coupling
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci do332 --coverage-dir build-cov/coverage --out-dir build-do332/do332
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci release-pack --out-dir build-qdp
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci scorecard \
+            --out-dir build-scorecard \
+            --coverage-dir build-cov/coverage \
+            --misra-dir build-misra/misra \
+            --trace-dir build-trace/trace \
+            --svr-dir build-svr/svr \
+            --target-svr-dir build-target-svr/target_svr \
+            --resources-dir build-resources/resources \
+            --coupling-dir build-coupling/coupling \
+            --do332-dir build-do332/do332 \
+            --qdp-dir build-qdp \
+            --fail-on-missing
+          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci release-pack \
+            --out-dir build-qdp \
+            --tarball build-qdp.tar.gz \
+            --coverage-dir build-cov/coverage \
+            --misra-dir build-misra/misra \
+            --trace-dir build-trace/trace \
+            --svr-dir build-svr/svr \
+            --target-svr-dir build-target-svr/target_svr \
+            --resources-dir build-resources/resources \
+            --coupling-dir build-coupling/coupling \
+            --do332-dir build-do332/do332 \
+            --scorecard-dir build-scorecard

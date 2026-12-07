@@ -1,5 +1,5 @@
 name: SFWA Embedded QA
-description: Run centralized SFWA coverage (MC/DC), MISRA-C/C++, host-test, and embedded symbol verification.
+description: Run centralized SFWA coverage (region/branch/MC/DC), MISRA-C:2012 & C++ safety checks, host tests, Cortex-M symbol/stack/QEMU verification, and DO-178C pre-qualification packaging.
 
 inputs:
   command:
@@ -18,7 +18,7 @@ inputs:
     required: false
     default: "none"
   install-tools:
-    description: "Whether to install missing apt packages on Ubuntu runners (auto | never)"
+    description: "Whether to install missing packages on Ubuntu runners (auto | never)"
     required: false
     default: "auto"
 
@@ -42,6 +42,7 @@ runs:
       run: |
         set -euo pipefail
         pkgs=()
+        need_arm_gnu=0
         need_cmd() { ! command -v "$1" >/dev/null 2>&1; }
 
         case "${{ inputs.toolchain }}" in
@@ -62,23 +63,31 @@ runs:
             if need_cmd python3; then pkgs+=(python3); fi
             ;;
           host-tests)
-            if need_cmd gcc || need_cmd g++; then pkgs+=(gcc g++); fi
+            if need_cmd gcc || need_cmd g++; then pkgs+=(gcc-14 g++-14); fi
             if need_cmd clang-20; then pkgs+=(clang-20); fi
             if need_cmd cmake; then pkgs+=(cmake); fi
             if need_cmd make; then pkgs+=(make); fi
             if need_cmd python3; then pkgs+=(python3); fi
             ;;
           embedded|target-test|do332)
-            if need_cmd arm-none-eabi-gcc || [ ! -d /usr/include/newlib/c++ ]; then
-              pkgs+=(gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-dev libstdc++-arm-none-eabi-newlib)
+            if need_cmd arm-none-eabi-gcc; then
+              need_arm_gnu=1
+            fi
+            if [ "${{ inputs.toolchain }}" = "do332" ] && need_cmd clang-20; then
+              pkgs+=(clang-20)
             fi
             if need_cmd qemu-system-arm; then pkgs+=(qemu-system-arm); fi
+            if need_cmd curl; then pkgs+=(curl); fi
+            if need_cmd xz; then pkgs+=(xz-utils); fi
             if need_cmd cmake; then pkgs+=(cmake); fi
             if need_cmd make; then pkgs+=(make); fi
             if need_cmd python3; then pkgs+=(python3); fi
             ;;
           all)
-            pkgs+=(clang-20 llvm-20 libclang-rt-20-dev clang-tidy-20 cppcheck gcc g++ gcc-arm-none-eabi libnewlib-arm-none-eabi libstdc++-arm-none-eabi-dev libstdc++-arm-none-eabi-newlib qemu-system-arm cmake make python3)
+            pkgs+=(clang-20 llvm-20 libclang-rt-20-dev clang-tidy-20 cppcheck gcc-14 g++-14 qemu-system-arm curl xz-utils cmake make python3)
+            if need_cmd arm-none-eabi-gcc; then
+              need_arm_gnu=1
+            fi
             ;;
           *)
             echo "Unknown toolchain bundle: ${{ inputs.toolchain }}" >&2
@@ -89,6 +98,32 @@ runs:
         if [ "${#pkgs[@]}" -gt 0 ]; then
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+        fi
+
+        if [ "$need_arm_gnu" -eq 1 ]; then
+          case "$(uname -m)" in
+            x86_64)
+              arm_arch="x86_64"
+              arm_sha256="8f6903f8ceb084d9227b9ef991490413014d991874a1e34074443c2a72b14dbd"
+              ;;
+            aarch64|arm64)
+              arm_arch="aarch64"
+              arm_sha256="2d465847eb1d05f876270494f51034de9ace9abe87a4222d079f3360240184d3"
+              ;;
+            *)
+              echo "Unsupported host architecture for Arm GNU 14.3.Rel1: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          tarball="arm-gnu-toolchain-14.3.rel1-${arm_arch}-arm-none-eabi.tar.xz"
+          url="https://armkeil.blob.core.windows.net/developer/Files/downloads/gnu/14.3.rel1/binrel/${tarball}"
+          curl -fsSL "$url" -o "/tmp/${tarball}"
+          echo "${arm_sha256}  /tmp/${tarball}" | sha256sum -c -
+          sudo mkdir -p /opt/arm-gnu-toolchain
+          sudo tar -xf "/tmp/${tarball}" -C /opt/arm-gnu-toolchain --strip-components=1
+          rm -f "/tmp/${tarball}"
+          echo "/opt/arm-gnu-toolchain/bin" >> "$GITHUB_PATH"
+          export PATH="/opt/arm-gnu-toolchain/bin:$PATH"
         fi
 
     - name: Run sfwa-qa

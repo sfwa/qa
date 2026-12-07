@@ -323,7 +323,7 @@ class MisraAndSymbolsIntegrationTests(unittest.TestCase):
                 'schema_version = 1\n'
                 '[project]\nname = "sfwa/demo-misra"\nlanguages = ["c99", "c++17"]\n'
                 'sources = ["include/**/*.hpp", "src/**/*.c", "src/**/*.cpp"]\n'
-                '[misra]\nmode = "strict"\nc_standard = "c2012"\ncpp_standard = "cpp2023"\n'
+                '[misra]\nmode = "strict"\nc_standard = "c2012"\ncpp_standard = "clang-tidy-safety"\n'
                 'deviations = "docs/misra_deviations.toml"\nbaseline = "docs/misra_baseline.json"\n',
                 encoding="utf-8",
             )
@@ -377,7 +377,7 @@ class MisraAndSymbolsIntegrationTests(unittest.TestCase):
             (root / "docs" / "misra_deviations.toml").write_text(
                 'schema_version = 1\n'
                 '[[deviation]]\nid = "DEV-STALE"\nrule = "nonexistent-rule"\nfiles = ["src/api.cpp"]\n'
-                'rationale = "test"\nmitigation = "test"\n',
+                'rationale = "test"\nmitigation = "test"\napproved_by = "qa-lead"\n',
                 encoding="utf-8",
             )
             rc_stale = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-misra")])
@@ -982,22 +982,28 @@ class Phase2And3PrequalificationTests(unittest.TestCase):
                 0,
             )
             sc_a = json.loads((sc_out / "scorecard_dal_A.json").read_text(encoding="utf-8"))
+            self.assertEqual(sc_a["catalog_total_objectives"], 71)
+            self.assertEqual(sc_a["applicable_count"], 71)
+            self.assertEqual(sc_a["independence_count"], 30)
             a7_5 = next(o for o in sc_a["objectives"] if o["id"] == "A-7.5")
             a7_9 = next(o for o in sc_a["objectives"] if o["id"] == "A-7.9")
             self.assertEqual(a7_5["status"], "MISSING")
-            self.assertEqual(a7_9["status"], "PREQUALIFIED")
+            self.assertEqual(a7_9["status"], "INTEGRATOR_OWNED")
             # --fail-on-missing must exit 1 when required objectives are missing
             self.assertEqual(
                 cli_main(["--manifest", str(manifest), "scorecard", "--dal", "A", "--do332-dir", str(d3_out), "--out-dir", str(sc_out), "--fail-on-missing"]),
                 1,
             )
-            # DAL C marks MC/DC (A-7.5) as N/A
+            # DAL C marks MC/DC (A-7.5) and additional generated object code (A-7.9) as N/A
             self.assertEqual(
                 cli_main(["--manifest", str(manifest), "scorecard", "--dal", "C", "--do332-dir", str(d3_out), "--out-dir", str(sc_out)]),
                 0,
             )
             sc_c = json.loads((sc_out / "scorecard_dal_C.json").read_text(encoding="utf-8"))
+            self.assertEqual(sc_c["applicable_count"], 62)
+            self.assertEqual(sc_c["independence_count"], 5)
             self.assertEqual(next(o for o in sc_c["objectives"] if o["id"] == "A-7.5")["status"], "N/A")
+            self.assertEqual(next(o for o in sc_c["objectives"] if o["id"] == "A-7.9")["status"], "N/A")
 
             # Undocumented #ifdef must fail do332
             (root / "src" / "iface.cpp").write_text(

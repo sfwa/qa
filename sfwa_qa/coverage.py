@@ -12,16 +12,19 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .manifest import CoverageMatrixEntry, Manifest, resolve_project_files
 
 COMPILED_SOURCE_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})
+HEADER_SOURCE_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx"})
 
 
 def _run(
@@ -55,6 +58,28 @@ def get_git_commit(root: Path) -> str | None:
     except OSError:
         return None
     return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+
+
+def is_git_dirty(root: Path) -> bool:
+    try:
+        res = subprocess.run(["git", "-C", str(root), "status", "--porcelain"], capture_output=True, text=True)
+    except OSError:
+        return False
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
+def commits_match(expected: str | None, observed: str | None) -> bool:
+    """Compare two git commit identifiers (supporting short/full prefix equality)."""
+    if expected is None:
+        return True
+    if not observed:
+        return False
+    a = expected.strip().lower()
+    b = observed.strip().lower()
+    if a == b:
+        return True
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return len(shorter) >= 7 and longer.startswith(shorter)
 
 
 def probe_tool_version(binary: str | None) -> str | None:
@@ -207,6 +232,35 @@ def clean_metric(m: dict[str, Any] | None) -> dict[str, Any]:
     return {"count": count, "covered": covered, "missed": missed, "percent": pct}
 
 
+def _metric_meets_threshold(m: dict[str, Any], threshold: float) -> bool:
+    """Compare raw coverage counts against threshold without rounding loss (R6, R10)."""
+    count = int(m.get("count", 0))
+    if count == 0:
+        return True
+    missed = int(m.get("missed", max(0, count - int(m.get("covered", 0)))))
+    if threshold >= 100.0:
+        return missed == 0
+    covered = int(m.get("covered", 0))
+    return (100.0 * covered / count) + 1e-12 >= threshold
+
+
+def _metric_regressed(bm: dict[str, Any], cm: dict[str, Any]) -> bool:
+    """Return True if current metric `cm` regressed relative to baseline `bm` using exact ratios (R10)."""
+    b_cnt = int(bm.get("count", 0))
+    c_cnt = int(cm.get("count", 0))
+    if b_cnt == 0:
+        return False
+    if c_cnt == 0:
+        return True
+    b_cov = int(bm.get("covered", 0))
+    c_cov = int(cm.get("covered", 0))
+    b_miss = int(bm.get("missed", max(0, b_cnt - b_cov)))
+    c_miss = int(cm.get("missed", max(0, c_cnt - c_cov)))
+    if b_miss == 0 and c_miss > 0:
+        return True
+    return c_cov * b_cnt < b_cov * c_cnt
+
+
 def parse_functions_report(
     text: str, root: Path, source_roots: tuple[Path, ...] = ()
 ) -> dict[str, list[dict[str, Any]]]:
@@ -260,6 +314,156 @@ def summarize_mcdc_decisions(decisions: list[dict[str, Any]]) -> dict[str, int]:
     }
 
 
+_NATIVE_MAGICS = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+)
+
+
+def _is_native_binary(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(4)
+        return any(hdr.startswith(m) for m in _NATIVE_MAGICS)
+    except OSError:
+        return False
+
+
+def _has_llvm_cov_section(path: Path) -> bool:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    return b"__llvm_covmap" in data or b"__llvm_prf_" in data
+
+
+def _is_relative_to(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_ctest_executable(command: list[str], work_dir: Path, build_dir: Path) -> Path | None:
+    """Unwrap common CTest wrappers (`cmake -E env`, `env`, `timeout`, shell scripts) to find the test binary."""
+    if not command:
+        return None
+
+    idx = 0
+    while idx < len(command):
+        base = Path(command[idx]).name
+        if base == "cmake" and idx + 2 < len(command) and command[idx + 1] == "-E" and command[idx + 2] == "env":
+            idx += 3
+            while idx < len(command):
+                tok = command[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok.startswith("--unset="):
+                    idx += 1
+                    continue
+                if tok == "-u" and idx + 1 < len(command):
+                    idx += 2
+                    continue
+                if "=" in tok and not tok.startswith(("/", "./", "../")):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "env":
+            idx += 1
+            while idx < len(command):
+                tok = command[idx]
+                if tok == "--":
+                    idx += 1
+                    break
+                if tok in ("-i", "--ignore-environment") or tok.startswith("--unset="):
+                    idx += 1
+                    continue
+                if tok in ("-u", "-C") and idx + 1 < len(command):
+                    idx += 2
+                    continue
+                if "=" in tok and not tok.startswith(("/", "./", "../")):
+                    idx += 1
+                    continue
+                break
+            continue
+        if base == "timeout":
+            idx += 1
+            while idx < len(command) and command[idx].startswith("-"):
+                if command[idx] in ("-s", "--signal", "-k", "--kill-after") and idx + 1 < len(command):
+                    idx += 2
+                else:
+                    idx += 1
+            if idx < len(command):
+                idx += 1  # duration argument
+            continue
+        break
+
+    tokens = list(command[idx:]) if idx < len(command) else list(command)
+    # Also expand shell `-c "<cmd>"` payloads for wrapped invocations.
+    expanded: list[str] = []
+    for t_i, tok in enumerate(tokens):
+        expanded.append(tok)
+        if t_i > 0 and tokens[t_i - 1] == "-c" and (" " in tok or "/" in tok):
+            try:
+                expanded.extend(shlex.split(tok))
+            except ValueError:
+                pass
+
+    ranked: list[tuple[int, int, Path]] = []
+    seen_cands: set[Path] = set()
+    for pos, tok in enumerate(expanded):
+        if not tok or tok.startswith("-"):
+            continue
+        if "=" in tok and not tok.startswith(("/", "./", "../")):
+            continue
+        raw = Path(tok)
+        cand: Path | None = None
+        if raw.is_absolute():
+            if raw.is_file() and os.access(raw, os.X_OK):
+                cand = raw.resolve()
+        else:
+            for base_dir in (work_dir, build_dir):
+                c = (base_dir / raw).resolve()
+                if c.is_file() and os.access(c, os.X_OK):
+                    cand = c
+                    break
+            if cand is None and "/" not in tok:
+                found = shutil.which(tok)
+                if found:
+                    cand = Path(found).resolve()
+        if cand is None or cand in seen_cands:
+            continue
+        seen_cands.add(cand)
+        native = _is_native_binary(cand)
+        in_build = _is_relative_to(cand, build_dir)
+        has_cov = native and _has_llvm_cov_section(cand)
+        if has_cov and in_build:
+            tier = 0
+        elif has_cov:
+            tier = 1
+        elif native and in_build:
+            tier = 2
+        elif native:
+            tier = 3
+        elif in_build:
+            tier = 4
+        else:
+            tier = 5
+        ranked.append((tier, pos, cand))
+
+    if not ranked:
+        return None
+    ranked.sort(key=lambda x: (x[0], x[1]))
+    return ranked[0][2]
+
+
 def _discover_ctest_binaries(ctest_bin: str, build_dir: Path, ctest_regex: str | None) -> list[Path]:
     cmd = [ctest_bin, "--test-dir", str(build_dir), "--show-only=json-v1"]
     if ctest_regex:
@@ -272,12 +476,13 @@ def _discover_ctest_binaries(ctest_bin: str, build_dir: Path, ctest_regex: str |
         command = test.get("command") or []
         if not command:
             continue
-        cand = Path(command[0])
-        if not cand.is_absolute():
-            cand = (build_dir / cand).resolve()
-        else:
-            cand = cand.resolve()
-        if cand.is_file() and os.access(cand, os.X_OK) and cand not in seen:
+        work_dir = build_dir
+        for prop in test.get("properties") or []:
+            if prop.get("name") == "WORKING_DIRECTORY" and isinstance(prop.get("value"), str):
+                work_dir = Path(prop["value"])
+                break
+        cand = _resolve_ctest_executable(command, work_dir, build_dir)
+        if cand is not None and cand not in seen:
             seen.add(cand)
             bins.append(cand)
     return bins
@@ -433,6 +638,9 @@ def _export_llvm_cov_dir(
                 "llvm_cov": llvm_cov_ver,
                 "mcdc_enabled": mcdc,
                 "source_dir": str(manifest.root.resolve()),
+                "git_commit": get_git_commit(manifest.root),
+                "git_dirty": is_git_dirty(manifest.root),
+                "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             },
             indent=2,
         )
@@ -521,6 +729,37 @@ def load_coverage_dir(
         else {}
     )
 
+    instantiated_spans: dict[str, list[tuple[int, int]]] = {}
+    for fn_entry in d0.get("functions") or []:
+        fnames = fn_entry.get("filenames") or []
+        regions = fn_entry.get("regions") or []
+        if not fnames or not regions:
+            continue
+        r0 = regions[0]
+        if not isinstance(r0, list) or len(r0) < 6:
+            continue
+        fid = int(r0[5])
+        if 0 <= fid < len(fnames):
+            frel = normalize_rel_path(fnames[fid], manifest.root, source_roots)
+            instantiated_spans.setdefault(frel, []).append((int(r0[0]), int(r0[2])))
+
+    uninstantiated_templates: list[dict[str, Any]] = []
+    inv_path = cov_dir / "template_inventory.json"
+    if inv_path.is_file():
+        try:
+            inv_data = json.loads(inv_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            inv_data = {}
+        for tmpl in inv_data.get("templates") or []:
+            tfile = str(tmpl.get("file", ""))
+            dline = int(tmpl.get("decl_line", 0))
+            b1 = int(tmpl.get("body_start", dline))
+            b2 = int(tmpl.get("body_end", b1))
+            spans = instantiated_spans.get(tfile, [])
+            matched = any(dline <= rs <= b2 and b1 <= re_ <= b2 for rs, re_ in spans)
+            if not matched:
+                uninstantiated_templates.append(tmpl)
+
     totals_raw = d0["totals"]
     totals = {
         "regions": clean_metric(totals_raw.get("regions")),
@@ -541,6 +780,7 @@ def load_coverage_dir(
         "functions": functions_by_file,
         "mcdc_decisions": mcdc_decisions,
         "mcdc_decisions_summary": summarize_mcdc_decisions(mcdc_decisions),
+        "uninstantiated_templates": uninstantiated_templates,
     }
 
 
@@ -700,44 +940,388 @@ def check_against_baseline(
             print(f"{name:18s} | (not in baseline)")
             continue
         checked_base_keys.add(base_key)
-        b_totals = base_configs[base_key]["totals"]
+        b_cfg = base_configs[base_key]
+        b_totals = b_cfg["totals"]
         c_totals = cfg["totals"]
         for key in ("regions", "functions", "lines", "branches", "mcdc"):
             bm = b_totals.get(key) or clean_metric(None)
             cm = c_totals.get(key) or clean_metric(None)
-            bp = bm["percent"]
-            cp = cm["percent"]
-            if bp is None and cp is None:
+            b_cnt = int(bm.get("count", 0))
+            c_cnt = int(cm.get("count", 0))
+            if b_cnt == 0 and c_cnt == 0:
                 delta_str = "n/a"
-            elif bp is None:
+            elif b_cnt == 0:
                 delta_str = "new"
-            elif cp is None:
+            elif c_cnt == 0:
                 ok = False
                 delta_str = "MISSING"
             else:
-                delta = cp - bp
+                b_raw = 100.0 * int(bm["covered"]) / b_cnt
+                c_raw = 100.0 * int(cm["covered"]) / c_cnt
+                delta = c_raw - b_raw
                 delta_str = f"{delta:+.2f}%"
-                if cp + 1e-9 < bp:
+                if _metric_regressed(bm, cm):
                     ok = False
                     delta_str += " REGR"
             print(f"{name:18s} | {key:9s} | {_fmt_compact(bm):>18s} | {_fmt_compact(cm):>18s} | {delta_str:>10s}")
 
-    if not single_config_mode:
-        for name in base_configs:
-            if name not in checked_base_keys:
+        # Per-file regression & missing-file checks (C2).
+        base_files = {f["file"]: f for f in b_cfg.get("files") or [] if isinstance(f, dict) and "file" in f}
+        cur_files = {f["file"]: f for f in cfg.get("files") or [] if isinstance(f, dict) and "file" in f}
+        for rel_file, bf in sorted(base_files.items()):
+            cf = cur_files.get(rel_file)
+            if cf is None:
                 ok = False
+                print(f"{name:18s} | file      | {rel_file} MISSING from current coverage")
+                continue
+            for key in ("regions", "functions", "lines", "branches", "mcdc"):
+                bm = bf.get(key) or clean_metric(None)
+                cm = cf.get(key) or clean_metric(None)
+                if _metric_regressed(bm, cm):
+                    ok = False
+                    print(
+                        f"{name:18s} | {key:9s} | {_fmt_compact(bm):>18s} | "
+                        f"{_fmt_compact(cm):>18s} | REGR ({rel_file})"
+                    )
+
+    unchecked = [name for name in base_configs if name not in checked_base_keys]
+    if unchecked:
+        if not single_config_mode:
+            ok = False
+            for name in unchecked:
                 print(f"{name:18s} | (missing from current coverage)")
+        else:
+            print(f"[COV] Note: single-config mode skipped baseline comparison for config(s): {unchecked}")
     return ok
 
 
+_HEADER_FUNC_BODY_RE = re.compile(
+    r"\)\s*"
+    r"(?:(?:const|volatile|noexcept(?:\s*\([^)]*\))?|override|final|mutable|&|&&|try"
+    r"|__attribute__\s*\(\([^)]*\)\))\s*)*"
+    r"(?:->\s*[^{;=]+|:\s*[^{;]+)?"
+    r"\s*\{"
+)
+
+
+def _strip_comments_strings_and_pp(text: str) -> str:
+    """Strip C/C++ comments, string/char literals, and preprocessor directives."""
+    # Remove block comments, line comments, and string/char literals first.
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i < n:
+                if text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    i += 2
+                    break
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            out.append(" ")
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and text[i] != "\n":
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                if text[i] == "\\" and i + 1 < n:
+                    if text[i + 1] == "\n":
+                        out.append("\n")
+                    i += 2
+                    continue
+                if text[i] == quote:
+                    i += 1
+                    break
+                if text[i] == "\n":
+                    out.append("\n")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    no_comments = "".join(out)
+
+    # Drop preprocessor directive lines (including backslash continuations).
+    clean_lines: list[str] = []
+    in_pp = False
+    for line in no_comments.splitlines():
+        stripped = line.lstrip()
+        if in_pp:
+            in_pp = line.rstrip().endswith("\\")
+            continue
+        if stripped.startswith("#"):
+            in_pp = line.rstrip().endswith("\\")
+            continue
+        clean_lines.append(line)
+    return "\n".join(clean_lines)
+
+
+def _header_has_executable_code(path: Path) -> bool:
+    """Return True if a C/C++ header defines at least one inline/constexpr/template function body."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    stripped = _strip_comments_strings_and_pp(raw)
+    return bool(_HEADER_FUNC_BODY_RE.search(stripped))
+
+
 def _check_all_sources_mapped(manifest: Manifest, cfg_summary: dict[str, Any]) -> list[str]:
-    expected_compiled = [
-        p.relative_to(manifest.root.resolve()).as_posix()
-        for p in resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
-        if p.suffix.lower() in COMPILED_SOURCE_EXTS
-    ]
+    """Ensure every compiled source and every header with executable code appears in llvm-cov files (R1)."""
+    root_res = manifest.root.resolve()
+    expected: list[str] = []
+    for p in resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude):
+        ext = p.suffix.lower()
+        rel = p.relative_to(root_res).as_posix()
+        if ext in COMPILED_SOURCE_EXTS:
+            expected.append(rel)
+        elif ext in HEADER_SOURCE_EXTS and _header_has_executable_code(p):
+            expected.append(rel)
     present = {f["file"] for f in cfg_summary["files"]}
-    return [rel for rel in expected_compiled if rel not in present]
+    return [rel for rel in expected if rel not in present]
+
+
+def _extract_ast_templates(
+    ast: dict[str, Any],
+    *,
+    owned_abs: dict[str, str],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Walk a Clang `-Xclang -ast-dump=json` tree and list template function/method bodies in owned files."""
+    state: dict[str, Any] = {"file": None, "line": 0}
+    seen_files: set[str] = set()
+    template_record_ids: set[str] = set()
+    found: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+
+    def _update_loc(loc_obj: Any) -> None:
+        if not isinstance(loc_obj, dict):
+            return
+        if "expansionLoc" in loc_obj and isinstance(loc_obj["expansionLoc"], dict):
+            loc_obj = loc_obj["expansionLoc"]
+        if "file" in loc_obj and isinstance(loc_obj["file"], str):
+            state["file"] = loc_obj["file"]
+        if "line" in loc_obj and isinstance(loc_obj["line"], int):
+            state["line"] = loc_obj["line"]
+
+    def _resolve_owned(raw_file: str | None) -> str | None:
+        if not raw_file:
+            return None
+        if raw_file in owned_abs:
+            return owned_abs[raw_file]
+        try:
+            rp = str(Path(raw_file).resolve())
+        except OSError:
+            return None
+        return owned_abs.get(rp)
+
+    def _walk(node: dict[str, Any], in_template: bool, class_stack: tuple[str, ...]) -> None:
+        r = node.get("range") or {}
+        _update_loc(r.get("begin"))
+        _update_loc(node.get("loc"))
+        cur_rel = _resolve_owned(state["file"])
+        cur_line = int(state["line"] or 0)
+        if cur_rel is not None:
+            seen_files.add(cur_rel)
+
+        kind = node.get("kind")
+        if kind == "ClassTemplateSpecializationDecl":
+            # Do not treat instantiated specializations as primary templates.
+            _update_loc(r.get("end"))
+            return
+
+        now_tmpl = in_template or kind in (
+            "ClassTemplateDecl",
+            "FunctionTemplateDecl",
+            "ClassTemplatePartialSpecializationDecl",
+        )
+        new_stack = class_stack
+        if kind == "CXXRecordDecl":
+            if node.get("name"):
+                new_stack = (*class_stack, str(node["name"]))
+            if now_tmpl and isinstance(node.get("id"), str):
+                template_record_ids.add(node["id"])
+
+        is_out_of_line_tmpl = (
+            isinstance(node.get("parentDeclContextId"), str)
+            and node["parentDeclContextId"] in template_record_ids
+        )
+        if (
+            cur_rel is not None
+            and (now_tmpl or is_out_of_line_tmpl)
+            and kind in ("FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXDestructorDecl", "CXXConversionDecl")
+            and not node.get("isImplicit")
+            and not node.get("isDeleted")
+            and not node.get("isDefaulted")
+            and not node.get("isConsteval")
+            and not node.get("pure")
+        ):
+            inner = node.get("inner") or []
+            body = next((c for c in inner if isinstance(c, dict) and c.get("kind") in ("CompoundStmt", "CXXTryStmt")), None)
+            if body is not None:
+                br = body.get("range") or {}
+                b1 = (br.get("begin") or {}).get("line")
+                b2 = (br.get("end") or {}).get("line")
+                decl_line = cur_line
+                body_start = int(b1) if isinstance(b1, int) else decl_line
+                body_end = int(b2) if isinstance(b2, int) else body_start
+                # Walk children to keep delta-encoded line/file state accurate, then find true end line if needed
+                qual = "::".join((*class_stack, str(node.get("name") or "<anonymous>")))
+                key = (cur_rel, qual, body_start, body_end)
+                if key not in found:
+                    found[key] = {
+                        "file": cur_rel,
+                        "name": qual,
+                        "kind": kind,
+                        "decl_line": decl_line,
+                        "body_start": body_start,
+                        "body_end": body_end,
+                    }
+
+        for child in node.get("inner") or []:
+            if isinstance(child, dict):
+                _walk(child, now_tmpl, new_stack)
+        _update_loc(r.get("end"))
+
+    _walk(ast, False, ())
+    return sorted(found.values(), key=lambda x: (x["file"], x["decl_line"], x["name"])), seen_files
+
+
+def _ccdb_entry_to_ast_cmd(entry: dict[str, Any], cxx_bin: str) -> tuple[list[str], Path] | None:
+    file_str = entry.get("file")
+    dir_str = entry.get("directory")
+    if not file_str or not dir_str:
+        return None
+    if Path(file_str).suffix.lower() not in (".cpp", ".cc", ".cxx"):
+        return None
+    if "arguments" in entry and isinstance(entry["arguments"], list):
+        raw_args = [str(a) for a in entry["arguments"]]
+    elif "command" in entry and isinstance(entry["command"], str):
+        raw_args = shlex.split(entry["command"])
+    else:
+        return None
+    if not raw_args:
+        return None
+
+    filtered: list[str] = [cxx_bin]
+    skip_next = False
+    for tok in raw_args[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("-o", "-MF", "-MT", "-MQ", "-MJ"):
+            skip_next = True
+            continue
+        if tok in (
+            "-c",
+            "-MD",
+            "-MMD",
+            "-MP",
+            "-fprofile-instr-generate",
+            "-fcoverage-mapping",
+            "-fcoverage-mcdc",
+        ):
+            continue
+        if tok.startswith(("-fprofile-instr-generate=", "-fcoverage-")):
+            continue
+        filtered.append(tok)
+    filtered.extend(["-Xclang", "-ast-dump=json", "-fsyntax-only"])
+    return filtered, Path(dir_str)
+
+
+def _collect_template_inventory(
+    manifest: Manifest,
+    *,
+    build_dir: Path,
+    cov_dir: Path,
+    cxx_bin: str,
+) -> None:
+    """Use Clang JSON AST over build TUs to inventory all template functions/methods in owned sources (R1)."""
+    ccdb_path = build_dir / "compile_commands.json"
+    if not ccdb_path.is_file():
+        return
+    try:
+        entries = json.loads(ccdb_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if not isinstance(entries, list) or not entries:
+        return
+
+    root_res = manifest.root.resolve()
+    owned_files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
+    owned_abs: dict[str, str] = {}
+    for p in owned_files:
+        rel = p.relative_to(root_res).as_posix()
+        owned_abs[str(p)] = rel
+        owned_abs[str(p.resolve())] = rel
+
+    # Determine which owned files appear in coverage.json so we can stop inspecting test TUs early.
+    mapped_owned: set[str] = set()
+    cov_json = cov_dir / "coverage.json"
+    if cov_json.is_file():
+        try:
+            exp = json.loads(cov_json.read_text(encoding="utf-8"))
+            for fe in exp.get("data", [{}])[0].get("files", []):
+                rel = normalize_rel_path(fe["filename"], manifest.root, (root_res,))
+                if rel in owned_abs.values():
+                    mapped_owned.add(rel)
+        except (OSError, json.JSONDecodeError, KeyError, IndexError):
+            pass
+
+    owned_tus: list[dict[str, Any]] = []
+    other_tus: list[dict[str, Any]] = []
+    for e in entries:
+        f = e.get("file")
+        if not isinstance(f, str):
+            continue
+        if Path(f).suffix.lower() not in (".cpp", ".cc", ".cxx"):
+            continue
+        fp = str(Path(f).resolve())
+        if fp in owned_abs:
+            owned_tus.append(e)
+        else:
+            other_tus.append(e)
+
+    all_templates: dict[tuple[str, str, int, int], dict[str, Any]] = {}
+    seen_owned: set[str] = set()
+
+    def _inspect_entry(e: dict[str, Any]) -> None:
+        parsed = _ccdb_entry_to_ast_cmd(e, cxx_bin)
+        if parsed is None:
+            return
+        cmd, cwd = parsed
+        res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
+        if not res.stdout.strip():
+            return
+        try:
+            ast = json.loads(res.stdout)
+        except json.JSONDecodeError:
+            return
+        tmpls, seen = _extract_ast_templates(ast, owned_abs=owned_abs)
+        seen_owned.update(seen)
+        for t in tmpls:
+            key = (t["file"], t["name"], t["body_start"], t["body_end"])
+            all_templates.setdefault(key, t)
+
+    for e in owned_tus:
+        _inspect_entry(e)
+    for e in other_tus:
+        if mapped_owned and mapped_owned.issubset(seen_owned):
+            break
+        _inspect_entry(e)
+
+    inv_payload = {
+        "schema_version": 1,
+        "templates": sorted(all_templates.values(), key=lambda x: (x["file"], x["decl_line"], x["name"])),
+    }
+    (cov_dir / "template_inventory.json").write_text(json.dumps(inv_payload, indent=2) + "\n", encoding="utf-8")
 
 
 def _run_single_config_build(
@@ -796,6 +1380,7 @@ def _run_single_config_build(
         str(manifest.root),
         "-B",
         str(build_dir),
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
     if manifest.project.has_c and cc_bin:
         cfg_cmd.append(f"-DCMAKE_C_COMPILER={cc_bin}")
@@ -814,7 +1399,10 @@ def _run_single_config_build(
         _run(cfg_cmd, capture=False)
         assert cov_cfg.target is not None
         _run([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target], capture=False)
-        return build_dir / "coverage", compiler_ver, llvm_cov_ver
+        cov_dir = build_dir / "coverage"
+        if manifest.project.has_cpp and cov_cfg.check_uninstantiated_templates and cxx_bin:
+            _collect_template_inventory(manifest, build_dir=build_dir, cov_dir=cov_dir, cxx_bin=cxx_bin)
+        return cov_dir, compiler_ver, llvm_cov_ver
 
     # `executable_target` or `ctest`: sfwa-qa injects coverage flags and orchestrates llvm-cov directly.
     cfg_cmd.append("-DCMAKE_BUILD_TYPE=Debug")
@@ -862,7 +1450,7 @@ def _run_single_config_build(
             raise RuntimeError(f"ctest executable not found: {ctest!r}")
         regex = entry.ctest_regex or cov_cfg.ctest_regex
         run_env["LLVM_PROFILE_FILE"] = str(profraw_dir / "ctest_%m_%p.profraw")
-        test_cmd = [ctest_bin, "--test-dir", str(build_dir), "--output-on-failure"]
+        test_cmd = [ctest_bin, "--test-dir", str(build_dir), "--output-on-failure", "--no-tests=error"]
         if regex:
             test_cmd.extend(["-R", regex])
         _run(test_cmd, env=run_env, capture=False)
@@ -895,6 +1483,8 @@ def _run_single_config_build(
         mcdc=mcdc,
         no_html=no_html,
     )
+    if manifest.project.has_cpp and cov_cfg.check_uninstantiated_templates and cxx_bin:
+        _collect_template_inventory(manifest, build_dir=build_dir, cov_dir=cov_dir, cxx_bin=cxx_bin)
     return cov_dir, compiler_ver, llvm_cov_ver
 
 
@@ -915,6 +1505,7 @@ def run_coverage(
     write_baseline_md: Path | None = None,
     check_baseline: Path | None = None,
     no_check_baseline: bool = False,
+    min_region: float | None = None,
     min_line: float | None = None,
     min_branch: float | None = None,
     min_mcdc: float | None = None,
@@ -925,33 +1516,55 @@ def run_coverage(
         return 0
 
     mcdc_requested = cov_cfg.mcdc and not no_mcdc
+    eff_min_region = min_region if min_region is not None else cov_cfg.min_region
     eff_min_line = min_line if min_line is not None else cov_cfg.min_line
     eff_min_branch = min_branch if min_branch is not None else cov_cfg.min_branch
     eff_min_mcdc = min_mcdc if min_mcdc is not None else cov_cfg.min_mcdc
+
     if no_check_baseline:
         eff_baseline: Path | None = None
     elif check_baseline is not None:
+        if not check_baseline.is_file():
+            raise RuntimeError(f"Coverage baseline not found: {check_baseline}")
         eff_baseline = check_baseline
     elif cov_cfg.baseline:
         cand_base = manifest.root / cov_cfg.baseline
-        eff_baseline = cand_base if cand_base.is_file() else None
+        if cand_base.is_file():
+            eff_baseline = cand_base
+        elif cov_cfg.mode == "ratchet" and write_baseline is None:
+            raise RuntimeError(
+                f"Coverage ratchet mode requires baseline file '{cov_cfg.baseline}', which was not found "
+                "(generate with '--write-baseline' or explicitly pass '--no-check-baseline')."
+            )
+        else:
+            eff_baseline = None
     else:
+        if cov_cfg.mode == "ratchet" and write_baseline is None:
+            raise RuntimeError("Coverage ratchet mode requires 'coverage.baseline' to be configured and present.")
         eff_baseline = None
 
     configs_summary: dict[str, Any] = {}
     config_baseline_map: dict[str, str] = {}
+    cov_dirs_written: list[Path] = []
     compiler_ver = "unknown"
     llvm_cov_ver = "unknown"
     mcdc_effective = mcdc_requested
     single_config_mode = False
+    recorded_git_commit: str | None = None
+    recorded_git_dirty: bool | None = None
 
     if from_dir is not None:
         single_config_mode = True
         cov_dir = from_dir.resolve()
+        cov_dirs_written.append(cov_dir)
         metadata = load_coverage_metadata(cov_dir)
         cache = parse_cmake_cache(cov_dir.parent / "CMakeCache.txt")
         rec_cc = metadata.get("compiler")
         rec_lc = metadata.get("llvm_cov")
+        if isinstance(metadata.get("git_commit"), str):
+            recorded_git_commit = metadata["git_commit"]
+        if isinstance(metadata.get("git_dirty"), bool):
+            recorded_git_dirty = metadata["git_dirty"]
         compiler_ver = (
             rec_cc
             if isinstance(rec_cc, str) and rec_cc and rec_cc != "unknown"
@@ -1011,9 +1624,14 @@ def run_coverage(
                 no_html=no_html,
                 extra_cmake_args=extra_cmake_args or [],
             )
+            cov_dirs_written.append(cov_dir)
             metadata = load_coverage_metadata(cov_dir)
             compiler_ver = metadata.get("compiler") or c_ver
             llvm_cov_ver = metadata.get("llvm_cov") or lc_ver
+            if isinstance(metadata.get("git_commit"), str):
+                recorded_git_commit = metadata["git_commit"]
+            if isinstance(metadata.get("git_dirty"), bool):
+                recorded_git_dirty = metadata["git_dirty"]
             if entry.baseline_config:
                 config_baseline_map[entry.name] = entry.baseline_config
             configs_summary[entry.name] = load_coverage_dir(
@@ -1028,12 +1646,15 @@ def run_coverage(
             )
 
     primary_cfg = next(iter(configs_summary))
+    eff_git_commit = recorded_git_commit if recorded_git_commit is not None else get_git_commit(manifest.root)
+    eff_git_dirty = recorded_git_dirty if recorded_git_dirty is not None else is_git_dirty(manifest.root)
     summary = {
         "schema_version": 1,
         "project": manifest.project.name,
         "suite": "unit",
         "mcdc_enabled": mcdc_effective,
-        "git_commit": get_git_commit(manifest.root),
+        "git_commit": eff_git_commit,
+        "git_dirty": eff_git_dirty,
         "compiler": compiler_ver,
         "llvm_cov": llvm_cov_ver,
         "primary_config": primary_cfg,
@@ -1064,42 +1685,106 @@ def run_coverage(
         print(f"Wrote Markdown baseline: {write_baseline_md}")
 
     exit_code = 0
+    missing_sources_by_cfg: dict[str, list[str]] = {}
+    uninstantiated_by_cfg: dict[str, list[dict[str, Any]]] = {}
+    threshold_failures: list[str] = []
+    baseline_ok: bool | None = None
 
     if cov_cfg.require_all_sources_mapped:
         for cfg_name, cfg in configs_summary.items():
             missing = _check_all_sources_mapped(manifest, cfg)
             if missing:
+                missing_sources_by_cfg[cfg_name] = missing
                 print(
-                    f"ERROR: [{cfg_name}] compiled source file(s) missing from coverage mapping: {missing}",
+                    f"ERROR: [{cfg_name}] source/header file(s) with executable code missing from coverage mapping: "
+                    f"{missing}",
+                    file=sys.stderr,
+                )
+                exit_code = 1
+
+    if cov_cfg.check_uninstantiated_templates:
+        for cfg_name, cfg in configs_summary.items():
+            uninst = cfg.get("uninstantiated_templates") or []
+            if uninst:
+                uninstantiated_by_cfg[cfg_name] = uninst
+                names = [f"{u['file']}:{u['decl_line']} ({u['name']})" for u in uninst]
+                print(
+                    f"ERROR: [{cfg_name}] uninstantiated template function/method(s) absent from coverage: "
+                    f"{names}. Add explicit template instantiation(s) or call them in tests.",
                     file=sys.stderr,
                 )
                 exit_code = 1
 
     if eff_baseline is not None:
-        if not check_against_baseline(
+        baseline_ok = check_against_baseline(
             summary,
             eff_baseline,
             config_map=config_baseline_map,
             single_config_mode=single_config_mode,
-        ):
+        )
+        if not baseline_ok:
             print("\nERROR: Coverage regressed below baseline.", file=sys.stderr)
             exit_code = 1
 
     for cfg_name, cfg in configs_summary.items():
         t = cfg["totals"]
         for metric, threshold in (
+            ("regions", eff_min_region),
             ("lines", eff_min_line),
             ("branches", eff_min_branch),
-            ("mcdc", eff_min_mcdc),
+            ("mcdc", eff_min_mcdc if mcdc_effective else None),
         ):
             if threshold is None:
                 continue
-            pct = t[metric]["percent"]
-            if pct is None or pct + 1e-9 < threshold:
+            m = t[metric]
+            if int(m["count"]) == 0:
                 print(
-                    f"ERROR: [{cfg_name}] {metric} coverage {pct}% < required {threshold:.2f}%",
-                    file=sys.stderr,
+                    f"[COV] [{cfg_name}] {metric}: n/a (0 instrumented items); "
+                    f"threshold {threshold:.2f}% vacuously met."
                 )
+                continue
+            if not _metric_meets_threshold(m, threshold):
+                raw_pct = 100.0 * int(m["covered"]) / int(m["count"])
+                msg = (
+                    f"[{cfg_name}] {metric} coverage {m['covered']}/{m['count']} "
+                    f"({raw_pct:.4f}%, missed={m['missed']}) < required {threshold:.2f}%"
+                )
+                threshold_failures.append(msg)
+                print(f"ERROR: {msg}", file=sys.stderr)
                 exit_code = 1
+
+    # Emit live coverage_result.json into every coverage output directory for scorecard & release-pack (S3).
+    result_payload = {
+        "schema_version": 2,
+        "project": manifest.project.name,
+        "mode": cov_cfg.mode,
+        "status": "PASS" if exit_code == 0 else "FAIL",
+        "git_commit": eff_git_commit,
+        "git_dirty": eff_git_dirty,
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "compiler": compiler_ver,
+        "llvm_cov": llvm_cov_ver,
+        "mcdc_enabled": mcdc_effective,
+        "primary_config": primary_cfg,
+        "thresholds": {
+            "min_region": eff_min_region,
+            "min_line": eff_min_line,
+            "min_branch": eff_min_branch,
+            "min_mcdc": eff_min_mcdc if mcdc_effective else None,
+        },
+        "missing_sources": missing_sources_by_cfg,
+        "uninstantiated_templates": uninstantiated_by_cfg,
+        "baseline_ok": baseline_ok,
+        "threshold_failures": threshold_failures,
+        "configs": build_baseline_payload(summary)["configs"],
+    }
+    for cdir in cov_dirs_written:
+        try:
+            cdir.mkdir(parents=True, exist_ok=True)
+            (cdir / "coverage_result.json").write_text(
+                json.dumps(result_payload, indent=2) + "\n", encoding="utf-8"
+            )
+        except OSError:
+            pass
 
     return exit_code

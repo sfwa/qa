@@ -2,10 +2,11 @@
  * Reusable bare-metal Cortex-M startup for SFWA QEMU target test execution.
  *
  * Features:
+ *   - Default DIV_0_TRP (-DSFWA_QA_QEMU_TRAP_DIV_ZERO) to trap integer divide-by-zero
  *   - Optional UNALIGN_TRP (-DSFWA_QA_QEMU_TRAP_UNALIGNED) to trap unaligned memory accesses
  *   - Hardware FPU enable when compiled with __ARM_FP
  *   - Full .data copy, .bss zeroing, and C++ .init_array execution
- *   - Exact runtime stack high-water mark via 0xA5A5A5A5 stack painting
+ *   - Exact runtime stack high-water mark measured from &_estack via 0xA5A5A5A5 stack painting
  *   - ARM semihosting console output and exact exit status propagation
  */
 #include <stddef.h>
@@ -36,8 +37,6 @@ extern int main(void);
 #define SCB_HFSR (*(volatile uint32_t *)0xE000ED2CU)
 #define CPACR    (*(volatile uint32_t *)0xE000ED88U)
 
-static uint32_t *s_paint_top = 0;
-
 __attribute__((weak)) void _init(void) {}
 __attribute__((weak)) void _fini(void) {}
 
@@ -45,8 +44,8 @@ __attribute__((weak)) void _fini(void) {}
 /*
  * Newlib's ARMv7-M assembly memcpy/memmove/memset assume CCR.UNALIGN_TRP=0 and
  * issue unaligned ldrh/ldr instructions on odd-length copies. Provide strictly
- * aligned byte helpers so valid std::memcpy/memset calls work under UNALIGN_TRP
- * while genuine unaligned pointer dereferences in library/test code still trap.
+ * aligned byte helpers only when UNALIGN_TRP is explicitly opted in so valid
+ * std::memcpy/memset calls work while unaligned pointer dereferences still trap.
  */
 __attribute__((optimize("no-tree-loop-distribute-patterns")))
 void *memcpy(void *dst, const void *src, size_t n) {
@@ -166,24 +165,37 @@ static void sh_exit(int code) {
     }
 }
 
+/*
+ * Paint the entire free stack region [&_sstack, SP) with 0xA5A5A5A5 using
+ * register-only assembly so zero unpainted gap is left below SP.
+ */
 __attribute__((noinline)) static void paint_stack(void) {
-    uint32_t sp;
-    __asm__ volatile("mov %0, sp" : "=r"(sp));
-    uint32_t *top = (uint32_t *)(uintptr_t)sp;
-    /* Leave a small safety margin below current SP so paint_stack's own frame is untouched. */
-    uint32_t *limit = top - 16;
-    for (uint32_t *p = &_sstack; p < limit; ++p) {
-        *p = 0xA5A5A5A5U;
-    }
-    s_paint_top = limit;
+    uint32_t *cur = &_sstack;
+    uint32_t *end = 0;
+    uint32_t pattern = 0xA5A5A5A5U;
+    __asm__ volatile(
+        "  mov %1, sp\n"
+        "0:\n"
+        "  cmp %0, %1\n"
+        "  bhs 1f\n"
+        "  str %2, [%0], #4\n"
+        "  b 0b\n"
+        "1:\n"
+        : "+r"(cur), "=&r"(end)
+        : "r"(pattern)
+        : "cc", "memory");
 }
 
-__attribute__((noinline)) static uint32_t measure_stack_hwm(void) {
-    const uint32_t *p = &_sstack;
-    while (p < s_paint_top && *p == 0xA5A5A5A5U) {
+__attribute__((noinline)) static uint32_t measure_stack_hwm(int *overflow_out) {
+    const volatile uint32_t *p = &_sstack;
+    const volatile uint32_t *const top = &_estack;
+    while (p < top && *p == 0xA5A5A5A5U) {
         ++p;
     }
-    return (uint32_t)((uintptr_t)s_paint_top - (uintptr_t)p);
+    if (overflow_out != 0) {
+        *overflow_out = (p == &_sstack) ? 1 : 0;
+    }
+    return (uint32_t)((uintptr_t)top - (uintptr_t)p);
 }
 
 void Fault_Handler(void) {
@@ -203,6 +215,10 @@ void Default_Handler(void) {
 void Reset_Handler(void) {
 #ifdef SFWA_QA_QEMU_TRAP_UNALIGNED
     SCB_CCR |= (1U << 3U);
+    __asm__ volatile("dsb\n isb");
+#endif
+#ifdef SFWA_QA_QEMU_TRAP_DIV_ZERO
+    SCB_CCR |= (1U << 4U);
     __asm__ volatile("dsb\n isb");
 #endif
 #if defined(__ARM_FP)
@@ -229,13 +245,17 @@ void Reset_Handler(void) {
 #ifdef SFWA_QA_QEMU_RDIMON
     (void)fflush(NULL);
 #endif
-    const uint32_t hwm = measure_stack_hwm();
+    int overflow = 0;
+    const uint32_t hwm = measure_stack_hwm(&overflow);
+    if (overflow != 0) {
+        sh_print("\n[SFWA-QEMU] STACK_OVERFLOW\n");
+    }
     sh_print("\n[SFWA-QEMU] EXIT=");
     sh_print_i32((int32_t)rc);
     sh_print(" STACK_HWM=");
     sh_print_u32(hwm);
     sh_print("\n");
-    sh_exit(rc);
+    sh_exit(overflow != 0 ? 97 : rc);
 }
 
 __attribute__((section(".vectors"), used)) void (*const vectors[16])(void) = {

@@ -1,6 +1,6 @@
 # sfwa/qa
 
-Centralized verification, **100% line/branch/MC/DC coverage**, **MISRA-C/C++**, bare-metal **Cortex-M** symbol/stack/QEMU testing, and **DO-178C / FAA AC 20-148 pre-qualification** tooling for SFWA on-device C and C++ libraries.
+Centralized verification, **100% region/line/branch/MC/DC coverage**, **MISRA-C:2012 & C++ safety checks**, bare-metal **Cortex-M** symbol/call-graph stack/QEMU testing, and **DO-178C / FAA AC 20-148 pre-qualification** tooling for SFWA on-device C and C++ libraries.
 
 Instead of duplicating coverage scripts, `.clang-tidy` configs, `cppcheck` rules, QEMU harnesses, and CI YAML across every repo, each repository declares **what it is** in a small `.sfwa-qa.toml` manifest and calls `sfwa/qa` locally and in GitHub Actions.
 
@@ -13,7 +13,7 @@ Instead of duplicating coverage scripts, `.clang-tidy` configs, `cppcheck` rules
 Run from the root of any C/C++ repository:
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.1 \
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 \
   init --name sfwa/my-lib --lang c++17 --embedded --prequal
 ```
 
@@ -35,10 +35,10 @@ Common `sfwa-qa init` flags:
 | `--runner <mode>` | `ctest` | `ctest` (GoogleTest & standard CTest), `executable_target`, or `cmake_target` |
 | `--target <name>` | — | CMake target name when using `executable_target` or `cmake_target` |
 | `--misra-mode <mode>` | `ratchet` | `ratchet` (lock existing findings & block regressions) or `strict` (zero undeviated findings) |
-| `--embedded` | off | Enables Cortex-M7 cross-compile, forbidden-symbol, and `-fstack-usage`/Flash/RAM gates |
+| `--embedded` | off | Enables Cortex-M7 cross-compile, forbidden-symbol, and `-fcallgraph-info=su`/Flash/RAM gates |
 | `--prequal` | off | Scaffolds Phase 2–3 pre-qualification configs (`trace`, `target_test`, `coupling`, `do332`, `scorecard`) |
 | `--dal <A\|B\|C\|D>` | `A` | Target DO-178C Design Assurance Level for the Annex A scorecard |
-| `--ci-ref <ref>` | `v0.1.1` | `sfwa/qa` tag/branch pinned in the generated `.github/workflows/ci.yml` |
+| `--ci-ref <ref>` | `v0.2.0` | `sfwa/qa` tag/branch pinned in the generated `.github/workflows/ci.yml` |
 | `--force` | off | Overwrite existing files (by default `init` skips any file that already exists) |
 
 ### Generated Repository Structure
@@ -48,15 +48,17 @@ Common `sfwa-qa init` flags:
 ```text
 my-lib/
 ├── .sfwa-qa.toml                     # Declarative QA manifest (single source of truth)
-├── .clang-tidy                       # Synced from sfwa/qa central MISRA C++ profile (C++ repos)
+├── .clang-tidy                       # Synced from sfwa/qa central C++ safety profile (C++ repos)
 ├── .github/workflows/ci.yml          # ~20-line call to sfwa/qa reusable workflow
 ├── docs/
 │   ├── safety_manual.md              # AC 20-148 integration & safety manual template
-│   ├── misra_deviations.toml         # Audited MISRA deviations (stale entries fail CI)
-│   ├── misra_baseline.json           # Ratchet baseline (when misra.mode = "ratchet")
-│   ├── deactivated_code.toml         # DO-178C 6.4.4.3.d compile-flag / #ifdef registry (--prequal)
+│   ├── misra_deviations.toml         # Audited deviations (requires approved_by; Mandatory rules non-deviable)
+│   ├── misra_baseline.json           # Ratchet baseline with line fingerprints (when misra.mode = "ratchet")
+│   ├── deactivated_code.toml         # DO-178C §6.4.4.3.d compile-flag / #ifdef registry (--prequal)
 │   ├── coverage_baseline.json        # Captured via `sfwa-qa coverage --write-baseline`
 │   └── coverage_baseline.md          # Captured via `sfwa-qa coverage --write-baseline-md`
+├── tests/
+│   └── test_instantiations.cpp       # Explicit template-instantiation stub for header-only C++ (--prequal)
 └── spec/
     └── reqs/core.toml                # Starter HLR/LLR/CON requirements spec (--prequal)
 ```
@@ -78,31 +80,31 @@ sfwa-qa misra --write-baseline   # only when misra.mode = "ratchet"
 ```sh
 sfwa-qa validate                  # Check .sfwa-qa.toml, deviations, safety manual, reqs, deactivated_code
 sfwa-qa check-sync                # Ensure .clang-tidy hasn't drifted from sfwa/qa
-sfwa-qa coverage --no-html        # Run Clang coverage + MC/DC and check against baseline & thresholds
-sfwa-qa misra                     # Run cppcheck MISRA-C, clang-tidy MISRA-C++, and structural checks
+sfwa-qa coverage --no-html        # Run Clang region/line/branch/MC/DC coverage + template completeness
+sfwa-qa misra                     # Run whole-program cppcheck MISRA-C:2012, C++ safety profile, structural checks
 sfwa-qa host-tests                # Run GCC/Clang × Debug/Release CTest matrix
 ```
 
 To run the exact same checks inside the pinned toolchain container (no host `clang-20`, `cppcheck`, `arm-none-eabi-gcc`, or `qemu-system-arm` required):
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.1 coverage --no-html
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.1 misra
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.1 target-test
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 coverage --no-html
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 misra
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 target-test
 ```
 
-### Burning down MISRA findings or adding a deviation
+### Burning down static-analysis findings or adding a deviation
 
 - **Inspect every undeviated finding:**
   ```sh
-  sfwa-qa misra --verbose
+  sfwa-qa misra --verbose --out-dir build-misra/misra
   ```
 - **Tighten the ratchet baseline after fixing findings:**
   ```sh
   sfwa-qa misra --write-baseline
   ```
-- **Document an intentional deviation** in `docs/misra_deviations.toml` (`id`, `rule`, `files`, `rationale`, `mitigation`). CI fails automatically if a deviation becomes stale (matches zero findings).
-- **Keep local IDE `.clang-tidy` in sync** after updating `sfwa/qa` or deviations:
+- **Document an intentional deviation** in `docs/misra_deviations.toml` (`id`, `rule`, `files`, `rationale`, `mitigation`, `approved_by`). Wildcard rule IDs (`*`), repo-wide `files` globs (`**/*`), and MISRA C:2012 **Mandatory** rules are rejected. CI fails automatically if a deviation becomes stale (matches zero findings).
+- **Keep local IDE `.clang-tidy` in sync** after updating `sfwa/qa`:
   ```sh
   sfwa-qa sync
   ```
@@ -110,35 +112,41 @@ docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.1.1 target-test
 ### Running embedded & pre-qualification checks locally
 
 ```sh
-sfwa-qa embedded                                                  # Cortex-M cross-compile + forbidden symbols
-sfwa-qa resources                                                 # -fstack-usage + Flash/RAM footprint budgets
-sfwa-qa target-test                                               # Bare-metal QEMU Cortex-M tests + UNALIGN_TRP + stack HWM
-sfwa-qa trace                                                     # Bidirectional RTM (spec/reqs/*.toml <-> @implements <-> @verifies)
-sfwa-qa coupling --coverage-dir build-coverage-default/coverage   # LLVM IR Data & Control Coupling + dynamic coverage
-sfwa-qa do332                                                     # C++ OOT inventory (virtuals/RTTI/exc/.init_array) + deactivated_code.toml
-sfwa-qa test-report                                               # Structured Software Verification Results (svr.json + svr.md)
-sfwa-qa scorecard --dal A                                         # DO-178C Annex A (Tables A-1..A-10) compliance scorecard
-sfwa-qa release-pack --tarball build-qdp.tar.gz                   # Hashed Pre-Qualification Data Package (SCI, VDD, OPR, evidence)
+sfwa-qa embedded                                                  # Cortex-M cross-compile + glob forbidden symbols
+sfwa-qa resources --out-dir build-resources/resources             # -fcallgraph-info=su worst-case stack + ELF SHF_ALLOC RAM/Flash
+sfwa-qa target-test --out-dir build-target-svr/target_svr         # Bare-metal QEMU Cortex-M tests + DIV_0_TRP + exact stack HWM
+sfwa-qa test-report --out-dir build-svr/svr                       # Structured Software Verification Results (svr.json + provenance)
+sfwa-qa trace --svr-dir build-svr/svr --out-dir build-trace/trace # Bidirectional RTM linked to passing SVR test cases
+sfwa-qa coupling --coverage-dir build-coverage-default/coverage   # LLVM IR Data & Control Coupling verified at call sites
+sfwa-qa do332 --coverage-dir build-coverage-default/coverage      # Clang AST C++ OOT inventory + recursive archive & deactivated_code audit
+sfwa-qa scorecard --dal A --coverage-dir build-coverage-default/coverage \
+  --misra-dir build-misra/misra --trace-dir build-trace/trace \
+  --svr-dir build-svr/svr --target-svr-dir build-target-svr/target_svr \
+  --resources-dir build-resources/resources --coupling-dir build-coupling/coupling \
+  --do332-dir build-do332/do332 --fail-on-missing                 # All 71 DO-178C Annex A objectives from live evidence
+sfwa-qa release-pack --tarball build-qdp.tar.gz \
+  --coverage-dir build-coverage-default/coverage \
+  --misra-dir build-misra/misra ...                               # Provenance-verified Pre-Qualification Data Package
 ```
 
 ### Requirements traceability comment syntax
 
-Add lightweight comments to source and test files (no impact on compiled code, MC/DC, or MISRA counts):
+Add lightweight comments to source and test files (no impact on compiled code, MC/DC, or MISRA counts). Bind `@verifies` to an explicit `(TestCaseName)` or place it immediately before a `TEST(...)`/function definition so `sfwa-qa trace --svr-dir` can verify passing test execution:
 
 ```cpp
 // In src/my_module.cpp:
 // @implements REQ-CORE-001, REQ-CORE-002
 
 // In tests/test_my_module.cpp:
-// @verifies REQ-CORE-001 [normal, robustness]
-// @verifies REQ-CORE-002 [normal, robustness]
+// @verifies REQ-CORE-001 [normal, robustness] (CoreTest.ClampsBounds)
+// @verifies REQ-CORE-002 [normal, robustness] (CoreTest.HandlesNaN)
 ```
 
 ---
 
 ## CI Integration (GitHub Actions)
 
-Consumer repositories call the reusable workflow `sfwa/qa/.github/workflows/embedded-qa.yml@<tag>`.
+Consumer repositories call the reusable workflow `sfwa/qa/.github/workflows/embedded-qa.yml@<tag>`. Every job invokes `sfwa-qa` directly from the pinned multi-arch toolchain container (eliminating action/container version drift), and `release-pack` depends on **all** verification jobs including `misra`.
 
 ### Minimal workflow (C++17 GoogleTest library, e.g., `sfwa/ukf`, `sfwa/nmpc`)
 
@@ -158,7 +166,7 @@ concurrency:
 
 jobs:
   qa:
-    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.1.1
+    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.2.0
     with:
       coverage_configs: '["default"]'
 ```
@@ -168,7 +176,7 @@ jobs:
 ```yaml
 jobs:
   qa:
-    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.1.1
+    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.2.0
     with:
       coverage_configs: '["default", "no-exceptions"]'
 ```
@@ -178,22 +186,23 @@ jobs:
 | Input | Default | Purpose |
 | :--- | :--- | :--- |
 | `manifest` | `.sfwa-qa.toml` | Path to repository QA manifest |
-| `toolchain_image` | `ghcr.io/sfwa/qa-toolchain@sha256:795674b...` | Pinned multi-arch `0.1.1` container digest used across all CI jobs (also recorded in QDP `SCI.json`) |
+| `toolchain_image` | `ghcr.io/sfwa/qa-toolchain@sha256:...` | Pinned multi-arch container digest used across all CI jobs (also recorded in QDP `SCI.json`) |
 | `coverage_configs` | `'["default"]'` | JSON array of `[[coverage.configs]]` names to gate |
 | `coverage_runners` | `x86_64` + `arm64` Ubuntu 24.04 | JSON array of `{label, runner}` for coverage matrix |
 | `host_runners` | `x86_64` + `arm64` Ubuntu 24.04 | JSON array of `{label, runner}` for host compiler matrix |
 | `embedded_runner` | `ubuntu-24.04` | Runner label for cross-compile, resources, QEMU, and DO-332 |
 | `run_sync_check` | `true` | Run `validate`, `check-sync`, and `trace` |
-| `run_coverage` | `true` | Run `coverage` (+ offline `--from-dir` verification) and `coupling` |
-| `run_misra` | `true` | Run `misra` |
+| `run_coverage` | `true` | Run `coverage` (+ offline `--from-dir` verification), upload live coverage, and run `coupling` |
+| `run_misra` | `true` | Run `misra` and upload live `misra.json` / `misra.md` |
 | `run_host_tests` | `true` | Run `host-tests` and `test-report` (SVR) |
 | `run_embedded` | `true` | Run `embedded`, `resources`, `target-test`, and `do332` |
-| `run_release_pack` | `true` | Generate DO-178C `scorecard` and upload hashed QDP (`prequal-data-package`) |
+| `run_release_pack` | `true` | Verify RTM↔SVR linkage, generate 71-objective DO-178C `scorecard`, and upload hashed QDP |
+| `scorecard_fail_on_missing` | `true` | Fail CI if any pre-qualifiable DO-178C Annex A objective is `MISSING` |
 
-You can also invoke individual commands directly in a custom job via the root composite action `uses: sfwa/qa@v0.1.1`:
+You can also invoke individual commands directly in a custom job via the root composite action `uses: sfwa/qa@v0.2.0`:
 
 ```yaml
-- uses: sfwa/qa@v0.1.1
+- uses: sfwa/qa@v0.2.0
   with:
     command: misra
     toolchain: misra
@@ -201,30 +210,34 @@ You can also invoke individual commands directly in a custom job via the root co
 
 ---
 
-## Coverage Runners, MISRA Modes & Pre-Qualification Scope
+## Coverage Runners, MISRA Standards & Pre-Qualification Scope
 
 ### Coverage Runner Modes (`[coverage].runner`)
 
 | Mode | Use Case | CMake Changes Needed |
 | :--- | :--- | :--- |
-| `ctest` *(default)* | **GoogleTest repos** and single-binary CTest suites | **None.** Injects Clang coverage flags, runs `ctest`, discovers binaries via `ctest --show-only=json-v1`, merges `%m-%p.profraw`, and filters strictly to `[project].sources`. |
+| `ctest` *(default)* | **GoogleTest repos** and single-binary CTest suites | **None.** Injects Clang coverage flags, runs `ctest --no-tests=error`, unwraps wrapper commands (`cmake -E env`, `env`, `timeout`, scripts) via `ctest --show-only=json-v1`, merges `%m-%p.profraw`, and filters strictly to `[project].sources`. |
 | `executable_target` | **Multi-binary custom runners** linked into one whole-archive executable (`sfwa/protocol`) | Unified runner target; `sfwa-qa` handles flags, `llvm-profdata`, `llvm-cov`, baselines, and thresholds. |
 | `cmake_target` | Repos with a custom `coverage` target | Builds `--target coverage` and evaluates `<build-dir>/coverage`. |
 
-`require_all_sources_mapped = true` (default) ensures every `.c`/`.cpp` file in `[project].sources` appears in `llvm-cov`'s output so unlinked files cannot silently vanish.
+- **Exact raw counts:** Threshold checks (`min_region`, `min_line`, `min_branch`, `min_mcdc`) and per-file + aggregate baseline comparisons evaluate raw `covered`/`missed` counts (100% requires `missed == 0`, zero-count metrics report `n/a`).
+- **Header & template completeness:** `require_all_sources_mapped = true` verifies both compiled `.c`/`.cpp` files and headers with executable code appear in `llvm-cov`. `check_uninstantiated_templates = true` (default for C++) walks Clang's JSON AST to flag template functions/methods with zero instantiated coverage records.
 
-### MISRA-C / MISRA-C++ Modes (`[misra].mode`)
+### Static Analysis & MISRA Standards (`[misra]`)
 
-- **`strict`**: Fails on any undeviated finding from `cppcheck --addon=misra` (C), central `clang-tidy` MISRA profile (C++), or lexical structural checks (`#pragma once`, missing include guards, function-like macros, `#`/`##`).
-- **`ratchet`**: Locks per-`(file, rule)` counts against `docs/misra_baseline.json` so new violations are blocked immediately while existing findings are burned down incrementally.
+- **C (`c_standard = "c2012"`):** Whole-program `cppcheck --addon=misra --platform=arm32-wchar_t4` across all owned `.c` files (catching cross-TU rules such as MISRA C:2012 Rule 8.6), plus MISRA Compliance:2020 category summaries (Mandatory/Required/Advisory) where Mandatory rules cannot be deviated. (`"c2023"` is rejected because open-source `cppcheck` checks MISRA C:2012 only.)
+- **C++ (`cpp_standard = "clang-tidy-safety"` or `"external-cpp2023"`):**
+  - `clang-tidy-safety` runs [`configs/clang-tidy-safety.yml`](configs/clang-tidy-safety.yml) plus structural preprocessor checks (`19.0.2`, `19.2.1`, `19.3.1`, `19.6.1`). Because `clang-tidy` does **not** cover the full MISRA C++:2023 rule set, see the published coverage matrix in [`configs/misra-cpp2023-coverage-matrix.md`](configs/misra-cpp2023-coverage-matrix.md); DO-178C `A-5.4` is automatically capped at **`PARTIAL`** for C++ under `clang-tidy-safety`.
+  - `external-cpp2023` allows integrating a dedicated MISRA C++:2023 analyzer (e.g., Cppcheck Premium, Helix QAC, Parasoft C/C++test, PC-lint Plus) via `[misra].external_cpp_checker`.
+- **Modes (`[misra].mode`):** `strict` (zero undeviated findings) or `ratchet` (line-content fingerprinted baseline in `docs/misra_baseline.json`; optional `--fail-on-loose-baseline`).
 
 ### Pre-Qualification Artifacts (DO-178C §12.1 / FAA AC 20-148 / RTEMS 6.1 Model)
 
-`sfwa/qa` generates version-controlled, standard-agnostic pre-qualification data to reduce baseline-upgrade effort when integrating SFWA libraries into DO-178C certified systems, **without claiming standalone certification or DO-330 tool qualification**:
+`sfwa/qa` generates version-controlled, provenance-verified pre-qualification data to reduce baseline-upgrade effort when integrating SFWA libraries into DO-178C certified systems, **without claiming standalone certification or DO-330 tool qualification**:
 
-- **Phase 1 — Packaging, SVR, Resources & Safety Manual:** `resources` (`-fstack-usage` + Flash/RAM budgets), `test-report` (CTest/JUnit SVR with binary SHA-256), `release-pack` (QDP: `SCI`, `VDD`, `OPR`, `evidence/`, `SHA256SUMS.txt`, `.tar.gz`), and AC 20-148 Safety Manual schema validation.
-- **Phase 2 — Traceability & Target Execution:** `trace` (bidirectional RTM with `[normal, robustness]` checks) and `target-test` (bare-metal QEMU Cortex-M with `UNALIGN_TRP` and `0xA5A5A5A5` stack-painting HWM, or `custom_command` runner).
-- **Phase 3 — Coupling, DO-332 & Scorecard:** `coupling` (LLVM IR cross-module Data & Control Coupling + `coverage.json` cross-check), `do332` (C++ OOT virtual/RTTI/exception/`.init_array` audit + `docs/deactivated_code.toml`), and `scorecard` (DO-178C Annex A Tables A-1..A-10 status matrix for DAL A–D).
+- **Phase 1 — Packaging, SVR, Resources & Safety Manual:** `resources` (`-fcallgraph-info=su` worst-case call-path stack depth, recursion/indirect-call detection, and ELF `SHF_ALLOC` section RAM/Flash budgets including `.noinit`), `test-report` (CTest/JUnit SVR with SHA-256 provenance sidecar and zero-skip enforcement), `release-pack` (safe atomic QDP assembly: `SCI`, `VDD`, `OPR`, live `evidence/`, `SHA256SUMS.txt`, `.tar.gz`), and AC 20-148 Safety Manual validation.
+- **Phase 2 — Traceability & Target Execution:** `trace` (bidirectional RTM covering compiled sources and executable headers, LLR→HLR parent chain checks, and `--svr-dir` passing test-case linkage) and `target-test` (bare-metal QEMU Cortex-M with `DIV_0_TRP` enabled by default, flight-aligned `trap_unaligned = false` default, and exact stack HWM from `&_estack`).
+- **Phase 3 — Coupling, DO-332 & 71-Objective Scorecard:** `coupling` (LLVM IR cross-module Data & Control Coupling verified at call-site `llvm-cov` regions, including header-only templates/inlines and global read/write pairs), `do332` (Clang AST OOT inventory, transitive `max_inheritance_depth`, recursive `*.a` inspection, live `--coverage-dir` deactivated-code audit), and `scorecard` (complete **71-objective** DO-178C Annex A Tables A-1..A-10 matrix for DAL A–D evaluated strictly from live commit-matched JSON evidence).
 
 ---
 
@@ -232,21 +245,22 @@ You can also invoke individual commands directly in a custom job via the root co
 
 ```text
 sfwa/qa/
-├── action.yml                          # Root composite GitHub Action (`uses: sfwa/qa@v0.1.1`)
-├── Dockerfile                          # Multi-arch QA toolchain (clang-20, clang-tidy-20, cppcheck, arm-none-eabi, qemu-system-arm)
+├── action.yml                          # Root composite GitHub Action (`uses: sfwa/qa@v0.2.0`)
+├── Dockerfile                          # Pinned multi-arch toolchain (Ubuntu 24.04 digest, Clang 20, GCC 14.2, Arm GNU 14.3.Rel1, cppcheck, QEMU)
 ├── configs/
-│   ├── clang-tidy-misra.yml            # Central C++17 MISRA-aligned clang-tidy baseline
-│   ├── cppcheck-misra.json             # Central C99/C11 MISRA C addon config
-│   ├── do178c-objectives.toml          # DO-178C Annex A Tables A-1..A-10 objective catalog
-│   ├── forbidden-symbols.json          # Bare-metal symbol profiles (zero-heap, no-exceptions, no-double-softfloat, no-libm)
+│   ├── clang-tidy-safety.yml           # Central C++17 safety-oriented clang-tidy profile
+│   ├── misra-cpp2023-coverage-matrix.md # Honest rule-by-rule MISRA C++:2023 coverage matrix
+│   ├── cppcheck-misra.json             # Central C99/C11 MISRA C:2012 addon config
+│   ├── do178c-objectives.toml          # Complete 71-objective DO-178C Annex A (Tables A-1..A-10) catalog
+│   ├── forbidden-symbols.json          # Bare-metal glob symbol profiles (zero-heap, no-exceptions, no-double-softfloat, no-libm)
 │   ├── safety-manual-template.md       # AC 20-148 Safety Manual template & required sections
 │   └── warnings.cmake                  # Optional shared CMake strict warning helper
-├── target/qemu/                        # Shared Cortex-M QEMU linker script & startup (UNALIGN_TRP + stack HWM)
+├── target/qemu/                        # Shared Cortex-M QEMU linker script & startup (DIV_0_TRP + exact stack HWM)
 ├── cmake/                              # Optional CMake coverage helpers
 ├── sfwa_qa/                            # Zero-dependency Python >= 3.11 CLI (`sfwa-qa`)
 └── .github/workflows/
     ├── embedded-qa.yml                 # Reusable CI workflow for SFWA embedded repositories
-    ├── ci.yml                          # Self-test workflow for sfwa/qa
+    ├── ci.yml                          # Self-test + Dockerfile + E2E workflow for sfwa/qa
     └── release-toolchain.yml           # Publishes multi-arch ghcr.io/sfwa/qa-toolchain
 ```
 
@@ -258,6 +272,6 @@ Because [`.dockerignore`](.dockerignore) excludes `.github/`, `README.md`, and `
 
 1. **Bump version** (`sfwa_qa/__init__.py`, `pyproject.toml`) in a PR and merge to `main`.
 2. **Pre-build multi-arch container:** Run `gh workflow run release-toolchain.yml -R sfwa/qa --ref main` and note the published `sha256:<digest>` from the `merge` job.
-3. **Pin & verify:** Open a PR pinning `ghcr.io/sfwa/qa-toolchain@sha256:<digest>` (and `@vX.Y.Z` action refs) in `.github/workflows/embedded-qa.yml` and `.github/workflows/ci.yml` — CI tests that exact digest on `x86_64` and `arm64` — then merge to `main`.
+3. **Pin & verify:** Open a PR pinning `ghcr.io/sfwa/qa-toolchain@sha256:<digest>` in `.github/workflows/embedded-qa.yml` and `.github/workflows/ci.yml` — CI tests that exact digest on `x86_64` and `arm64` — then merge to `main`.
 4. **Tag `vX.Y.Z`:** Push `git tag -a vX.Y.Z && git push origin vX.Y.Z`. `release-toolchain.yml` verifies `sfwa-qa --version` inside `sha256:<digest>` matches `X.Y.Z`, aliases `:X.Y.Z`, `:X.Y`, `:X`, and `:latest` onto that exact digest in ~20 seconds, and asserts byte-identical digest equality.
 

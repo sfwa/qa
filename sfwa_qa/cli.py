@@ -92,13 +92,15 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_cov.add_argument("--check-baseline", type=Path, default=None, help="Override baseline JSON path")
     p_cov.add_argument("--no-check-baseline", action="store_true", help="Skip baseline comparison")
+    p_cov.add_argument("--min-region", type=float, default=None)
     p_cov.add_argument("--min-line", type=float, default=None)
     p_cov.add_argument("--min-branch", type=float, default=None)
     p_cov.add_argument("--min-mcdc", type=float, default=None)
 
     # misra
-    p_misra = sub.add_parser("misra", help="Run MISRA-C (cppcheck), MISRA-C++ (clang-tidy), and structural checks")
+    p_misra = sub.add_parser("misra", help="Run MISRA-C (whole-program cppcheck), clang-tidy safety, and structural checks")
     p_misra.add_argument("--build-dir", type=Path, default=None)
+    p_misra.add_argument("--out-dir", type=Path, default=None, help="Output directory for misra.json and misra.md")
     p_misra.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
     p_misra.add_argument("--cc", default=os.environ.get("CC", "clang-20"))
     p_misra.add_argument("--cxx", default=os.environ.get("CXX", "clang++-20"))
@@ -107,6 +109,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_misra.add_argument("--rule-texts", type=Path, default=None, help="Optional official MISRA C rule-texts file")
     p_misra.add_argument("--strict", action="store_true", help="Override mode=ratchet and fail on any undeviated finding")
     p_misra.add_argument("--write-baseline", action="store_true", help="Write/refresh ratchet baseline JSON")
+    p_misra.add_argument(
+        "--fail-on-loose-baseline",
+        action="store_true",
+        help="Fail in ratchet mode if findings decreased below baseline without updating baseline",
+    )
     p_misra.add_argument("-v", "--verbose", action="store_true", help="Print every undeviated finding")
 
     # host-tests
@@ -125,10 +132,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_emb.add_argument("--build-dir", type=Path, default=None)
     p_emb.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
 
-    # resources (Phase 1 pre-qualification: -fstack-usage & memory section budgets)
+    # resources (Phase 1 pre-qualification: -fstack-usage, -fcallgraph-info=su & ELF section budgets)
     p_res = sub.add_parser(
         "resources",
-        help="Measure target -fstack-usage and .text/.rodata/.data/.bss footprint and enforce budgets",
+        help="Measure target -fstack-usage, call-graph worst-case stack depth, and allocatable ELF footprint (including .noinit)",
     )
     p_res.add_argument("--build-dir", type=Path, default=None)
     p_res.add_argument("--out-dir", type=Path, default=None)
@@ -143,6 +150,22 @@ def _build_parser() -> argparse.ArgumentParser:
     p_svr.add_argument("--build-dir", type=Path, default=None)
     p_svr.add_argument("--out-dir", type=Path, default=None)
     p_svr.add_argument("--from-junit", type=Path, default=None, help="Ingest existing JUnit XML instead of running CTest")
+    p_svr.add_argument(
+        "--provenance",
+        type=Path,
+        default=None,
+        help="Provenance sidecar JSON for --from-junit (defaults to <junit>.provenance.json)",
+    )
+    p_svr.add_argument(
+        "--reuse-justification",
+        default=None,
+        help="Formal justification when reusing JUnit XML from a different revision or without provenance sidecar",
+    )
+    p_svr.add_argument(
+        "--allow-skipped-reason",
+        default=None,
+        help="Disposition rationale allowing skipped/disabled test cases without failing SVR",
+    )
     p_svr.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
     p_svr.add_argument("--ctest", default=os.environ.get("CTEST", "ctest"))
     p_svr.add_argument("--cc", default=os.environ.get("CC", "clang-20"))
@@ -164,7 +187,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qdp.add_argument("--fetch-gh-issues", action="store_true", help="Query open GitHub issues via `gh` for OPR snapshot")
     p_qdp.add_argument("--svr-dir", type=Path, default=None, help="Include svr.json/svr.md from directory")
     p_qdp.add_argument("--resources-dir", type=Path, default=None, help="Include resources.json/resources.md from directory")
-    p_qdp.add_argument("--coverage-dir", type=Path, default=None, help="Include live coverage summary from directory")
+    p_qdp.add_argument("--coverage-dir", type=Path, default=None, help="Include live coverage_result.json/summary from directory")
+    p_qdp.add_argument("--misra-dir", type=Path, default=None, help="Include live misra.json/misra.md from directory")
     p_qdp.add_argument("--trace-dir", type=Path, default=None, help="Include rtm.json/rtm.md from directory")
     p_qdp.add_argument("--target-svr-dir", type=Path, default=None, help="Include target_svr.json/target_svr.md from directory")
     p_qdp.add_argument("--coupling-dir", type=Path, default=None, help="Include coupling.json/coupling.md from directory")
@@ -178,11 +202,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Verify bidirectional requirements traceability (spec/reqs/*.toml <-> @implements <-> @verifies) and generate RTM",
     )
     p_tr.add_argument("--out-dir", type=Path, default=None, help="Output directory for rtm.json and rtm.md")
+    p_tr.add_argument(
+        "--svr-dir",
+        type=Path,
+        default=None,
+        help="Optional SVR directory (svr.json) to verify @verifies links against passing test executions (T1)",
+    )
 
     # target-test (Phase 2: Bare-metal Cortex-M QEMU or custom target verification)
     p_tt = sub.add_parser(
         "target-test",
-        help="Execute unit tests on bare-metal Cortex-M QEMU (with UNALIGN_TRP & stack HWM) or custom target runner",
+        help="Execute unit tests on bare-metal Cortex-M QEMU (with DIV_0_TRP & exact stack HWM) or custom target runner",
     )
     p_tt.add_argument("--build-dir", type=Path, default=None)
     p_tt.add_argument("--out-dir", type=Path, default=None)
@@ -191,7 +221,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # coupling (Phase 3: DO-178C §6.4.4.2.c Data & Control Coupling via LLVM IR)
     p_cp = sub.add_parser(
         "coupling",
-        help="Analyze cross-module Data & Control Coupling via LLVM IR and optionally cross-check coverage.json",
+        help="Analyze cross-module Data & Control Coupling via LLVM IR and call-site region coverage",
     )
     p_cp.add_argument("--build-dir", type=Path, default=None)
     p_cp.add_argument("--out-dir", type=Path, default=None)
@@ -199,7 +229,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--coverage-dir",
         type=Path,
         default=None,
-        help="Optional coverage output directory containing coverage.json for dynamic coupling verification",
+        help="Coverage output directory containing coverage.json for dynamic call-site coupling verification",
     )
     p_cp.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
     p_cp.add_argument("--cc", default=os.environ.get("CC", "clang-20"))
@@ -208,19 +238,22 @@ def _build_parser() -> argparse.ArgumentParser:
     # do332 (Phase 3: DO-332 C++ OOT Inventory & DO-178C §6.4.4.3.d Deactivated-Code Registry)
     p_d3 = sub.add_parser(
         "do332",
-        help="Inspect C++ OOT usage (virtuals/vtables/RTTI/exceptions/.init_array) and audit deactivated_code.toml",
+        help="Inspect C++ OOT usage via Clang AST & archives and audit deactivated_code.toml",
     )
     p_d3.add_argument("--build-dir", type=Path, default=None)
     p_d3.add_argument("--out-dir", type=Path, default=None)
+    p_d3.add_argument("--coverage-dir", type=Path, default=None, help="Optional live coverage dir for instantiation stats")
     p_d3.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
 
     # scorecard (Phase 3: DO-178C Annex A Pre-Qualification Scorecard)
     p_sc = sub.add_parser(
         "scorecard",
-        help="Generate DO-178C Annex A (Tables A-1..A-10) pre-qualification compliance scorecard",
+        help="Generate DO-178C Annex A (all 71 objectives, Tables A-1..A-10) pre-qualification compliance scorecard",
     )
     p_sc.add_argument("--dal", choices=["A", "B", "C", "D"], default=None, help="Target DAL (default from manifest)")
     p_sc.add_argument("--out-dir", type=Path, default=None)
+    p_sc.add_argument("--coverage-dir", type=Path, default=None, help="Live coverage output dir containing coverage_result.json")
+    p_sc.add_argument("--misra-dir", type=Path, default=None, help="Live MISRA output dir containing misra.json")
     p_sc.add_argument("--trace-dir", type=Path, default=None)
     p_sc.add_argument("--svr-dir", type=Path, default=None)
     p_sc.add_argument("--target-svr-dir", type=Path, default=None)
@@ -238,7 +271,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sym = sub.add_parser("symbols", help="Inspect .a/.o/.elf artifacts directly for forbidden undefined symbols")
     p_sym.add_argument("--nm", default="arm-none-eabi-nm", help="nm executable (default: arm-none-eabi-nm)")
     p_sym.add_argument("--profile", action="append", default=[], help="Forbidden symbol profile name (repeatable)")
-    p_sym.add_argument("--forbid", action="append", default=[], help="Extra forbidden symbol name (repeatable)")
+    p_sym.add_argument("--forbid", action="append", default=[], help="Extra forbidden symbol name or glob (repeatable)")
     p_sym.add_argument("--no-undefined", action="store_true", help="Forbid any undefined symbol")
     p_sym.add_argument("--allow", action="append", default=[], help="Allowed undefined symbol with --no-undefined")
     p_sym.add_argument("artifacts", nargs="+", type=Path, help="Artifact files (.a, .o, .elf)")
@@ -353,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
                 write_baseline_md=wb_md,
                 check_baseline=args.check_baseline,
                 no_check_baseline=args.no_check_baseline,
+                min_region=args.min_region,
                 min_line=args.min_line,
                 min_branch=args.min_branch,
                 min_mcdc=args.min_mcdc,
@@ -362,6 +396,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_misra_check(
                 manifest,
                 build_dir=args.build_dir,
+                out_dir=args.out_dir,
                 cmake=args.cmake,
                 cc=args.cc,
                 cxx=args.cxx,
@@ -370,6 +405,7 @@ def main(argv: list[str] | None = None) -> int:
                 rule_texts=args.rule_texts,
                 strict_override=args.strict,
                 write_baseline=args.write_baseline,
+                fail_on_loose_baseline=args.fail_on_loose_baseline,
                 verbose=args.verbose,
             )
 
@@ -408,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
                 build_dir=args.build_dir,
                 out_dir=args.out_dir,
                 from_junit=args.from_junit,
+                provenance=args.provenance,
+                reuse_justification=args.reuse_justification,
+                allow_skipped_reason=args.allow_skipped_reason,
                 cmake=args.cmake,
                 ctest=args.ctest,
                 cc=args.cc,
@@ -429,6 +468,7 @@ def main(argv: list[str] | None = None) -> int:
                 svr_dir=args.svr_dir,
                 resources_dir=args.resources_dir,
                 coverage_dir=args.coverage_dir,
+                misra_dir=args.misra_dir,
                 trace_dir=args.trace_dir,
                 target_svr_dir=args.target_svr_dir,
                 coupling_dir=args.coupling_dir,
@@ -441,6 +481,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_trace_check(
                 manifest,
                 out_dir=args.out_dir,
+                svr_dir=args.svr_dir,
             )
 
         if args.command == "target-test":
@@ -467,6 +508,7 @@ def main(argv: list[str] | None = None) -> int:
                 manifest,
                 build_dir=args.build_dir,
                 out_dir=args.out_dir,
+                coverage_dir=args.coverage_dir,
                 cmake=args.cmake,
             )
 
@@ -475,6 +517,8 @@ def main(argv: list[str] | None = None) -> int:
                 manifest,
                 dal=args.dal,
                 out_dir=args.out_dir,
+                coverage_dir=args.coverage_dir,
+                misra_dir=args.misra_dir,
                 trace_dir=args.trace_dir,
                 svr_dir=args.svr_dir,
                 target_svr_dir=args.target_svr_dir,
