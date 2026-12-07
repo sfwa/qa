@@ -85,11 +85,27 @@ jobs:
     name: Policy, safety manual & config sync check
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
     outputs:
       trace_enabled: ${{ steps.gates.outputs.trace_enabled }}
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+        run: |
+          set -euo pipefail
+          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
+          echo "Container toolkit: ${ver}"
+          case "${ver}" in
+            "sfwa-qa 0.2."*) ;;
+            *)
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Inspect enabled gates in manifest
@@ -129,6 +145,9 @@ jobs:
     name: Coverage & MC/DC gate (${{ matrix.platform.label }}, ${{ matrix.config }})
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     outputs:
       coupling_enabled: ${{ steps.gates.outputs.coupling_enabled }}
     strategy:
@@ -139,6 +158,19 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+        run: |
+          set -euo pipefail
+          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
+          echo "Container toolkit: ${ver}"
+          case "${ver}" in
+            "sfwa-qa 0.2."*) ;;
+            *)
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Inspect enabled gates in manifest
@@ -154,7 +186,7 @@ jobs:
           print(f"coupling_enabled={'true' if m.coupling.enabled else 'false'}")
           PY
 
-      - name: Run Clang coverage (region/line/branch/MC/DC) gate
+      - name: Run coverage (region/line/branch/MC/DC) gate
         run: |
           sfwa-qa --manifest "${{ inputs.manifest }}" coverage \
             --config "${{ matrix.config }}" \
@@ -200,11 +232,27 @@ jobs:
     name: MISRA-C:2012 & C++ safety verification
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     outputs:
       misra_enabled: ${{ steps.gates.outputs.misra_enabled }}
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+        run: |
+          set -euo pipefail
+          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
+          echo "Container toolkit: ${ver}"
+          case "${ver}" in
+            "sfwa-qa 0.2."*) ;;
+            *)
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Inspect enabled gates in manifest
@@ -238,6 +286,9 @@ jobs:
     name: Host unit tests & SVR (${{ matrix.platform.label }})
     runs-on: ${{ matrix.platform.runner }}
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     strategy:
       fail-fast: false
       matrix:
@@ -245,6 +296,19 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+        run: |
+          set -euo pipefail
+          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
+          echo "Container toolkit: ${ver}"
+          case "${ver}" in
+            "sfwa-qa 0.2."*) ;;
+            *)
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build and run host compiler matrix
@@ -268,6 +332,9 @@ jobs:
     name: Bare-metal cross-compile, QEMU target tests, resources & DO-332
     runs-on: ${{ inputs.embedded_runner }}
     timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
     outputs:
       embedded_enabled: ${{ steps.gates.outputs.embedded_enabled }}
       resources_enabled: ${{ steps.gates.outputs.resources_enabled }}
@@ -276,6 +343,19 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+        run: |
+          set -euo pipefail
+          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
+          echo "Container toolkit: ${ver}"
+          case "${ver}" in
+            "sfwa-qa 0.2."*) ;;
+            *)
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Inspect enabled gates in manifest
@@ -343,11 +423,27 @@ jobs:
     name: Pre-Qualification Data Package (QDP) & DO-178C Scorecard
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
     container:
       image: ${{ inputs.toolchain_image }}
     env:
       SFWA_QA_IMAGE_DIGEST: ${{ inputs.toolchain_image }}
     steps:
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+        run: |
+          set -euo pipefail
+          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
+          echo "Container toolkit: ${ver}"
+          case "${ver}" in
+            "sfwa-qa 0.2."*) ;;
+            *)
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
@@ -416,7 +512,7 @@ jobs:
             --out-dir qdp-inputs/trace
 
       - name: Generate initial SCI for scorecard evaluation
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" release-pack --out-dir build-qdp
+        run: sfwa-qa --manifest "${{ inputs.manifest }}" release-pack --out-dir build-qdp --require-clean-git --require-git-commit
 
       - name: Generate DO-178C Annex A Pre-Qualification Scorecard (all 71 objectives)
         env:
@@ -426,6 +522,7 @@ jobs:
           args=(
             --out-dir qdp-inputs/scorecard
             --qdp-dir build-qdp
+            --require-git-commit
           )
           [ -d qdp-inputs/coverage ] && args+=(--coverage-dir qdp-inputs/coverage)
           [ -d qdp-inputs/misra ] && args+=(--misra-dir qdp-inputs/misra)
@@ -447,6 +544,8 @@ jobs:
             --out-dir build-qdp
             --tarball build-qdp.tar.gz
             --scorecard-dir qdp-inputs/scorecard
+            --require-clean-git
+            --require-git-commit
           )
           [ -d qdp-inputs/coverage ] && args+=(--coverage-dir qdp-inputs/coverage)
           [ -d qdp-inputs/misra ] && args+=(--misra-dir qdp-inputs/misra)

@@ -28,38 +28,64 @@ def _load_json_if_exists(path: Path | None) -> dict[str, Any] | None:
 def _verify_provenance(
     head_commit: str | None,
     artifacts: dict[str, dict[str, Any] | None],
+    *,
+    require_git_commit: bool = False,
 ) -> list[str]:
-    """Verify every loaded evidence artifact matches current HEAD (and each other) on git_commit."""
+    """Verify every loaded evidence artifact matches current HEAD, is not dirty, and agrees on revision (N17)."""
     violations: list[str] = []
     observed_commits: dict[str, str] = {}
+    missing_commits: list[str] = []
+
+    if require_git_commit and head_commit is None:
+        violations.append(
+            "Repository git HEAD commit could not be determined (--require-git-commit / CI provenance check)."
+        )
+
     for label, doc in artifacts.items():
         if doc is None:
             continue
         if label == "svr.json" and doc.get("provenance_mode") == "imported_reused_with_justification":
             continue
+        if doc.get("git_dirty") is True:
+            violations.append(
+                f"Dirty working-tree evidence rejected: {label} was generated with git_dirty=true "
+                "(commit tracked changes and re-run verification)."
+            )
         ev_commit = doc.get("git_commit")
         if head_commit is not None:
             if not commits_match(head_commit, ev_commit):
                 violations.append(
                     f"Evidence provenance mismatch: {label} recorded git_commit={ev_commit!r}, expected HEAD={head_commit!r}"
                 )
+        elif require_git_commit and not (isinstance(ev_commit, str) and ev_commit.strip()):
+            violations.append(
+                f"Evidence provenance missing: {label} recorded no git_commit (required by --require-git-commit)."
+            )
         if isinstance(ev_commit, str) and ev_commit.strip():
             observed_commits[label] = ev_commit.strip()
+        elif "git_commit" in doc:
+            missing_commits.append(label)
 
-    if head_commit is None and len(observed_commits) >= 2:
-        items = list(observed_commits.items())
-        ref_label, ref_commit = items[0]
-        for other_label, other_commit in items[1:]:
-            if not commits_match(ref_commit, other_commit):
-                violations.append(
-                    f"Cross-artifact revision mismatch: {ref_label} ({ref_commit}) vs {other_label} ({other_commit})"
-                )
+    if head_commit is None and observed_commits:
+        if missing_commits:
+            violations.append(
+                f"Cross-artifact provenance gap: {missing_commits} lacked git_commit while "
+                f"{sorted(observed_commits)} recorded revisions."
+            )
+        if len(observed_commits) >= 2:
+            items = list(observed_commits.items())
+            ref_label, ref_commit = items[0]
+            for other_label, other_commit in items[1:]:
+                if not commits_match(ref_commit, other_commit):
+                    violations.append(
+                        f"Cross-artifact revision mismatch: {ref_label} ({ref_commit}) vs {other_label} ({other_commit})"
+                    )
     return violations
 
 
 def _rtm_level_svr_verified(rtm: dict[str, Any], svr: dict[str, Any], level: str) -> tuple[int, int]:
     """Return (verified_count, required_count) for requirements of `level` ('HLR' or 'LLR') against `svr`."""
-    passed_ids, bin_stems = _build_passed_svr_index(svr)
+    svr_index = _build_passed_svr_index(svr)
     required = 0
     verified = 0
     for req in rtm.get("requirements") or []:
@@ -85,7 +111,7 @@ def _rtm_level_svr_verified(rtm: dict[str, Any], svr: dict[str, Any], level: str
                 test_types=tuple(v.get("test_types") or ()),
                 test_case=v.get("test_case"),
             )
-            if _link_matches_passed_svr(lk, passed_ids, bin_stems):
+            if _link_matches_passed_svr(lk, svr_index):
                 matched = True
                 break
         if matched:
@@ -236,17 +262,52 @@ def _evaluate_objective(
                 f"Live `misra.json` PASS in `ratchet` mode (undeviated={misra_res.get('undeviated_count')}); "
                 "burn down to `strict` for full compliance",
             )
-        # User decision #1: cap DO-178C A-5.4 at PARTIAL for C++ unless an external MISRA C++:2023 checker ran.
-        if manifest.project.has_cpp and misra_res.get("cpp_standard") != "external-cpp2023":
+        analyzers_map = misra_res.get("analyzers") or {}
+        ext_c = analyzers_map.get("external_c") or {}
+        ext_cpp = analyzers_map.get("external_cpp") or {}
+
+        # Policy (N7): Open-source cppcheck (~131 rules, 0 directives) and clang-tidy-safety are both
+        # capped at PARTIAL for DO-178C A-5.4. PREQUALIFIED requires a full external checker
+        # (`external-c2012` / `external-cpp2023`) with parsed SARIF/JSON output + recorded tool/version.
+        partial_reasons: list[str] = []
+        verified_tools: list[str] = []
+        if manifest.project.has_c and manifest.misra.c_standard != "none":
+            if (
+                misra_res.get("c_standard") == "external-c2012"
+                and ext_c.get("sarif_parsed")
+                and ext_c.get("tool_name")
+                and ext_c.get("tool_version")
+            ):
+                verified_tools.append(f"C: {ext_c['tool_name']} {ext_c['tool_version']}")
+            else:
+                partial_reasons.append(
+                    f"C uses `{misra_res.get('c_standard')}` (open-source cppcheck checks ~131 rules, 0 directives — "
+                    "not full MISRA C:2012)"
+                )
+        if manifest.project.has_cpp and manifest.misra.cpp_standard != "none":
+            if (
+                misra_res.get("cpp_standard") == "external-cpp2023"
+                and ext_cpp.get("sarif_parsed")
+                and ext_cpp.get("tool_name")
+                and ext_cpp.get("tool_version")
+            ):
+                verified_tools.append(f"C++: {ext_cpp['tool_name']} {ext_cpp['tool_version']}")
+            else:
+                partial_reasons.append(
+                    f"C++ uses `{misra_res.get('cpp_standard')}` (not a certified MISRA C++:2023 checker — "
+                    "see `configs/misra-cpp2023-coverage-matrix.md`)"
+                )
+
+        if partial_reasons or not verified_tools:
+            reason_txt = "; ".join(partial_reasons) if partial_reasons else "no verified external MISRA checker recorded"
             return (
                 "PARTIAL",
-                f"Live `misra.json` PASS (`strict`, 0 undeviated); C++ uses `{misra_res.get('cpp_standard')}` "
-                "(not a certified MISRA C++:2023 checker — see `configs/misra-cpp2023-coverage-matrix.md`)",
+                f"Live `misra.json` PASS (`strict`, 0 undeviated); {reason_txt}",
             )
         return (
             "PREQUALIFIED",
-            f"Live `misra.json` PASS (`strict`, `c={misra_res.get('c_standard')}`, `cpp={misra_res.get('cpp_standard')}`, "
-            f"0 undeviated, {misra_res.get('deviated_count', 0)} audited deviation(s))",
+            f"Live `misra.json` PASS (`strict`, 0 undeviated, {misra_res.get('deviated_count', 0)} audited deviation(s), "
+            f"external SARIF/JSON verified: {', '.join(verified_tools)})",
         )
 
     if key == "resources_and_do332":
@@ -255,9 +316,11 @@ def _evaluate_objective(
         has_d3 = do332 is not None and not do332.get("violations")
         if has_res:
             ss = resources["stack_summary"]
+            cg = resources.get("callgraph_summary") or {}
+            lb_note = ", LOWER BOUND — unresolved calls remain" if cg.get("is_lower_bound") else ""
             parts.append(
                 f"`resources.json` (max frame {ss['max_function_stack_bytes']} B, "
-                f"call-path {ss.get('max_call_path_stack_bytes', ss['max_function_stack_bytes'])} B, "
+                f"call-path {ss.get('max_call_path_stack_bytes', ss['max_function_stack_bytes'])} B{lb_note}, "
                 f"{ss['dynamic_count']} dynamic, {ss.get('recursion_count', 0)} recursion)"
             )
         if has_d3:
@@ -364,7 +427,6 @@ def _evaluate_objective(
         return "MISSING", f"Run `sfwa-qa test-report` and `sfwa-qa trace --svr-dir ...` to link {target_level}s to passing tests"
 
     if key in ("coverage_mcdc", "coverage_branch", "coverage_region"):
-        metric = {"coverage_mcdc": "mcdc", "coverage_branch": "branches", "coverage_region": "regions"}[key]
         if cov_res is None:
             return "MISSING", "Run `sfwa-qa coverage` and pass `--coverage-dir` to attach live `coverage_result.json`"
         if cov_res.get("status") != "PASS":
@@ -373,6 +435,11 @@ def _evaluate_objective(
             return "MISSING", "Live `coverage_result.json` reported unmapped sources or uninstantiated templates"
         if manifest.do332.enabled and (do332 is None or bool(do332.get("violations"))):
             return "MISSING", "Deactivated code audit (`sfwa-qa do332`) must pass for DO-178C §6.4.4.3.d coverage resolution"
+        cov_tc = cov_res.get("toolchain", "clang")
+        tc_disp = "GCC 14" if cov_tc == "gcc" else "Clang"
+        metric = {"coverage_mcdc": "mcdc", "coverage_branch": "branches", "coverage_region": "regions"}[key]
+        if metric == "regions" and cov_tc == "gcc":
+            metric = "lines"
         pcfg = cov_res.get("configs", {}).get(cov_res.get("primary_config", "default"), {})
         m = pcfg.get("totals", {}).get(metric, {})
         cnt = int(m.get("count", 0))
@@ -383,7 +450,7 @@ def _evaluate_objective(
             if metric == "mcdc":
                 return (
                     "PARTIAL",
-                    "Host Clang MC/DC: n/a (0 multi-condition decisions); target execution + DO-330 review by integrator",
+                    f"Host {tc_disp} MC/DC: n/a (0 multi-condition decisions); target execution + DO-330 review by integrator",
                 )
             return "MISSING", f"Live `coverage_result.json` has 0 instrumented {metric}"
         if missed == 0:
@@ -394,11 +461,11 @@ def _evaluate_objective(
             )
             return (
                 "PARTIAL",
-                f"Live host Clang {metric} = 100.00% ({m['covered']}/{cnt}, 0 missed{deact_note}); "
+                f"Live host {tc_disp} {metric} = 100.00% ({m['covered']}/{cnt}, 0 missed{deact_note}); "
                 "target execution + DO-330 TQL-5 or manual review by integrator",
             )
-        raw_pct = 100.0 * int(m.get("covered", 0)) / cnt
-        return "MISSING", f"Live host {metric} = {m.get('covered', 0)}/{cnt} ({raw_pct:.4f}%, missed={missed})"
+        raw_pct = min(99.9999, 100.0 * int(m.get("covered", 0)) / cnt)
+        return "MISSING", f"Live host {tc_disp} {metric} = {m.get('covered', 0)}/{cnt} ({raw_pct:.4f}%, missed={missed})"
 
     if key == "coupling":
         if coupling is not None and not coupling.get("violations"):
@@ -506,6 +573,7 @@ def run_scorecard(
     do332_dir: Path | None = None,
     qdp_dir: Path | None = None,
     fail_on_missing: bool = False,
+    require_git_commit: bool = False,
 ) -> int:
     eff_dal = (dal or manifest.scorecard.default_dal).upper()
     if eff_dal not in ("A", "B", "C", "D"):
@@ -541,6 +609,7 @@ def run_scorecard(
             "SCI.json": sci,
             "OPR.json": opr if (opr is not None and "git_commit" in opr) else None,
         },
+        require_git_commit=require_git_commit,
     )
 
     rows: list[dict[str, Any]] = []

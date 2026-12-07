@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .coverage import get_git_commit, probe_tool_version
+from .coverage import get_git_commit, is_git_dirty, probe_tool_version
 from .manifest import Manifest, resolve_project_files
 
 SU_LINE_RE = re.compile(r"^(.+?):(\d+):(\d+):(.+)$")
@@ -93,11 +93,27 @@ def parse_su_files(build_dir: Path, root: Path, allowed_files: set[str] | None =
     return entries
 
 
+def _match_node_key(name: str, lookup_map: dict[str, Any]) -> Any | None:
+    if name in lookup_map:
+        return lookup_map[name]
+    short = name.split("(", 1)[0].strip()
+    if short in lookup_map:
+        return lookup_map[short]
+    return None
+
+
 def parse_callgraph_files(
-    build_dir: Path, root: Path, allowed_files: set[str] | None = None
+    build_dir: Path,
+    root: Path,
+    allowed_files: set[str] | None = None,
+    *,
+    external_stack_bounds: dict[str, int] | None = None,
+    indirect_call_targets: dict[str, tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
-    """Parse GCC `-fcallgraph-info=su` `.ci` files to compute worst-case call-path stack depth and recursion (T3)."""
+    """Parse GCC `-fcallgraph-info=su` `.ci` files to compute worst-case call-path stack depth and recursion (T3, N9)."""
     root_res = root.resolve()
+    ext_bounds = dict(external_stack_bounds or {})
+    ind_targets = dict(indirect_call_targets or {})
     nodes: dict[str, dict[str, Any]] = {}
     edges: dict[str, list[tuple[str, str]]] = {}
 
@@ -107,7 +123,7 @@ def parse_callgraph_files(
             nm = CI_NODE_RE.match(line)
             if nm:
                 title, label_raw = nm.group(1), nm.group(2)
-                if title == "__indirect_call":
+                if title == "__indirect_call" or "shape : ellipse" in line or "shape: ellipse" in line:
                     continue
                 label_lines = label_raw.split("\\n")
                 disp_name = label_lines[0].strip() if label_lines else title
@@ -115,6 +131,7 @@ def parse_callgraph_files(
                 line_no = 0
                 frame_bytes = 0
                 qualifier = "unknown"
+                has_bytes = False
                 if len(label_lines) >= 2:
                     loc_m = re.match(r"^(.+?):(\d+):(\d+)$", label_lines[1].strip())
                     if loc_m:
@@ -130,7 +147,11 @@ def parse_callgraph_files(
                     if bm:
                         frame_bytes = int(bm.group(1))
                         qualifier = bm.group(2).strip()
+                        has_bytes = True
                         break
+                if not has_bytes:
+                    # External declaration node without stack frame data; leave unresolved unless defined in another TU.
+                    continue
                 is_owned = rel_file is not None and (allowed_files is None or rel_file in allowed_files)
                 prev = nodes.get(title)
                 if prev is None or (is_owned and not prev["is_owned"]) or frame_bytes > prev["bytes"]:
@@ -150,40 +171,90 @@ def parse_callgraph_files(
                 src, dst, elabel = em.group(1), em.group(2), em.group(3) or ""
                 edges.setdefault(src, []).append((dst, elabel))
 
-    # Identify indirect calls, external calls, and recursion cycles (DFS over graph).
+    # Build name -> node title index so manifest `indirect_call_targets` can name C/C++ functions cleanly.
+    name_to_titles: dict[str, list[str]] = {}
+    for title, info in nodes.items():
+        name_to_titles.setdefault(title, []).append(title)
+        name_to_titles.setdefault(info["name"], []).append(title)
+        short = info["name"].split("(", 1)[0].strip()
+        if short:
+            name_to_titles.setdefault(short, []).append(title)
+
+    # Resolve declared indirect targets & external bounds; track unresolved calls (N9).
     indirect_calls: list[dict[str, Any]] = []
+    unresolved_indirect: list[dict[str, Any]] = []
     external_calls: list[dict[str, Any]] = []
+    unresolved_external: list[dict[str, Any]] = []
+    resolved_edges: dict[str, list[tuple[str, str]]] = {src: list(elist) for src, elist in edges.items()}
+
     seen_ind: set[tuple[str, str]] = set()
     seen_ext: set[tuple[str, str]] = set()
     for src, elist in sorted(edges.items()):
         src_node = nodes.get(src)
         if src_node is not None and not src_node["is_owned"]:
             continue
+        caller_disp = src_node["name"] if src_node else src
         for dst, elabel in elist:
             if dst == "__indirect_call":
                 k = (src, elabel)
-                if k not in seen_ind:
-                    seen_ind.add(k)
-                    indirect_calls.append(
-                        {
-                            "caller": src_node["name"] if src_node else src,
-                            "file": src_node["file"] if src_node else None,
-                            "location": elabel,
-                        }
-                    )
+                if k in seen_ind:
+                    continue
+                seen_ind.add(k)
+                declared = _match_node_key(src, ind_targets) or _match_node_key(caller_disp, ind_targets)
+                if declared:
+                    resolved_target_names: list[str] = []
+                    missing_targets: list[str] = []
+                    for tgt in declared:
+                        matched_titles = name_to_titles.get(tgt) or name_to_titles.get(tgt.split("(", 1)[0].strip())
+                        if matched_titles:
+                            for mt in dict.fromkeys(matched_titles):
+                                resolved_edges.setdefault(src, []).append((mt, f"indirect:{elabel}"))
+                                resolved_target_names.append(nodes[mt]["name"])
+                        elif _match_node_key(tgt, ext_bounds) is not None:
+                            resolved_edges.setdefault(src, []).append((tgt, f"indirect_ext:{elabel}"))
+                            resolved_target_names.append(tgt)
+                        else:
+                            missing_targets.append(tgt)
+                    is_res = bool(resolved_target_names) and not missing_targets
+                    rec = {
+                        "caller": caller_disp,
+                        "file": src_node["file"] if src_node else None,
+                        "location": elabel,
+                        "resolved": is_res,
+                        "targets": resolved_target_names,
+                        "missing_targets": missing_targets,
+                    }
+                    indirect_calls.append(rec)
+                    if not is_res:
+                        unresolved_indirect.append(rec)
+                else:
+                    rec = {
+                        "caller": caller_disp,
+                        "file": src_node["file"] if src_node else None,
+                        "location": elabel,
+                        "resolved": False,
+                        "targets": [],
+                    }
+                    indirect_calls.append(rec)
+                    unresolved_indirect.append(rec)
             elif dst not in nodes:
                 k = (src, dst)
-                if k not in seen_ext:
-                    seen_ext.add(k)
-                    external_calls.append(
-                        {
-                            "caller": src_node["name"] if src_node else src,
-                            "callee": dst,
-                            "location": elabel,
-                        }
-                    )
+                if k in seen_ext:
+                    continue
+                seen_ext.add(k)
+                bound_val = _match_node_key(dst, ext_bounds)
+                rec = {
+                    "caller": caller_disp,
+                    "callee": dst,
+                    "location": elabel,
+                    "resolved": bound_val is not None,
+                    "bound_bytes": bound_val,
+                }
+                external_calls.append(rec)
+                if bound_val is None:
+                    unresolved_external.append(rec)
 
-    # Detect directed cycles (recursion) starting from owned nodes.
+    # Detect directed cycles (recursion) starting from owned nodes (including resolved indirect edges).
     state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
     stack_path: list[str] = []
     cycles: list[list[str]] = []
@@ -192,7 +263,7 @@ def parse_callgraph_files(
     def _dfs_cycles(u: str) -> None:
         state[u] = 1
         stack_path.append(u)
-        for v, _ in edges.get(u, []):
+        for v, _ in resolved_edges.get(u, []):
             if v not in nodes:
                 continue
             st = state.get(v, 0)
@@ -214,7 +285,7 @@ def parse_callgraph_files(
         if state.get(t, 0) == 0:
             _dfs_cycles(t)
 
-    # Compute worst-case call-path stack depth for every owned function (breaking any cycle edges safely).
+    # Compute worst-case call-path stack depth including resolved indirect targets and external bounds (N9).
     memo_depth: dict[str, tuple[int, list[str]]] = {}
 
     def _longest_path(u: str, active: set[str]) -> tuple[int, list[str]]:
@@ -224,13 +295,21 @@ def parse_callgraph_files(
         best_child_bytes = 0
         best_child_chain: list[str] = []
         next_active = active | {u}
-        for v, _ in edges.get(u, []):
-            if v not in nodes or v in next_active:
+        for v, _ in resolved_edges.get(u, []):
+            if v == "__indirect_call":
                 continue
-            cb, cc = _longest_path(v, next_active)
-            if cb > best_child_bytes:
-                best_child_bytes = cb
-                best_child_chain = cc
+            if v in nodes:
+                if v in next_active:
+                    continue
+                cb, cc = _longest_path(v, next_active)
+                if cb > best_child_bytes:
+                    best_child_bytes = cb
+                    best_child_chain = cc
+            else:
+                bval = _match_node_key(v, ext_bounds)
+                if bval is not None and bval > best_child_bytes:
+                    best_child_bytes = bval
+                    best_child_chain = [f"__ext__:{v}:{bval}"]
         res = (own_bytes + best_child_bytes, [u, *best_child_chain])
         if not active:
             memo_depth[u] = res
@@ -244,16 +323,25 @@ def parse_callgraph_files(
             worst_depth = d_bytes
             worst_chain_titles = chain
 
-    worst_chain_display = [
-        f"{nodes[t]['name']} ({nodes[t]['bytes']} B)" for t in worst_chain_titles if t in nodes
-    ]
+    worst_chain_display: list[str] = []
+    for t in worst_chain_titles:
+        if t.startswith("__ext__:"):
+            _, ename, eb = t.split(":", 2)
+            worst_chain_display.append(f"{ename} ({eb} B, external bound)")
+        elif t in nodes:
+            worst_chain_display.append(f"{nodes[t]['name']} ({nodes[t]['bytes']} B)")
+
+    is_lower_bound = bool(unresolved_indirect or unresolved_external)
     return {
         "node_count": len(owned_titles),
         "max_call_path_stack_bytes": worst_depth,
         "worst_call_path": worst_chain_display,
+        "is_lower_bound": is_lower_bound,
         "recursion_cycles": cycles,
         "indirect_calls": indirect_calls,
+        "unresolved_indirect_calls": unresolved_indirect,
         "external_calls": external_calls,
+        "unresolved_external_calls": unresolved_external,
     }
 
 
@@ -470,14 +558,17 @@ def render_resources_markdown(report: dict[str, Any]) -> str:
             f"- **Maximum single-function stack frame:** {stack['max_function_stack_bytes']} bytes"
             + (f" (`{stack['max_function']}`)" if stack.get("max_function") else ""),
             f"- **Worst-case static call-path stack depth:** {cg.get('max_call_path_stack_bytes', 0)} bytes"
+            + (" **(LOWER BOUND — unresolved indirect/external calls remain)**" if cg.get("is_lower_bound") else "")
             + (
                 f" (`{' -> '.join(cg['worst_call_path'])}`)"
                 if cg.get("worst_call_path")
                 else ""
             ),
             f"- **Recursion cycles detected:** {len(cg.get('recursion_cycles') or [])}",
-            f"- **Indirect call sites in call graph:** {len(cg.get('indirect_calls') or [])}",
-            f"- **External (unbounded) calls in call graph:** {len(cg.get('external_calls') or [])}",
+            f"- **Indirect call sites in call graph:** {len(cg.get('indirect_calls') or [])} "
+            f"({len(cg.get('unresolved_indirect_calls') or [])} unresolved)",
+            f"- **External calls in call graph:** {len(cg.get('external_calls') or [])} "
+            f"({len(cg.get('unresolved_external_calls') or [])} without stack bound)",
             "",
             "### Largest Stack Frames (Top 25)",
             "",
@@ -603,7 +694,13 @@ def run_resources_check(
     project_files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
     allowed_files = {p.relative_to(manifest.root.resolve()).as_posix() for p in project_files}
     stack_entries = parse_su_files(bdir, manifest.root, allowed_files=allowed_files)
-    callgraph = parse_callgraph_files(bdir, manifest.root, allowed_files=allowed_files)
+    callgraph = parse_callgraph_files(
+        bdir,
+        manifest.root,
+        allowed_files=allowed_files,
+        external_stack_bounds=dict(res_cfg.external_stack_bounds),
+        indirect_call_targets=dict(res_cfg.indirect_call_targets),
+    )
     dynamic_entries = [e for e in stack_entries if e.is_dynamic]
     max_entry = stack_entries[0] if stack_entries else None
 
@@ -626,9 +723,32 @@ def run_resources_check(
             )
 
     if res_cfg.max_call_path_stack_bytes is not None:
+        if res_cfg.forbid_unbounded_calls and callgraph["is_lower_bound"]:
+            for ic in callgraph["unresolved_indirect_calls"]:
+                missing = ic.get("missing_targets") or []
+                if missing:
+                    violations.append(
+                        f"Unresolved indirect call target(s) {missing} declared for `{ic['caller']}` "
+                        f"({ic.get('location') or 'call site'}): worst-case call-path stack is only a lower bound "
+                        f"(fix [resources.indirect_call_targets])"
+                    )
+                else:
+                    violations.append(
+                        f"Unbounded indirect call in `{ic['caller']}` ({ic.get('location') or 'call site'}): "
+                        f"worst-case call-path stack ({callgraph['max_call_path_stack_bytes']} B) is only a lower bound; "
+                        f"declare targets in [resources.indirect_call_targets] or disable forbid_unbounded_calls"
+                    )
+            for ec in callgraph["unresolved_external_calls"]:
+                violations.append(
+                    f"Unbounded external call `{ec['caller']}` -> `{ec['callee']}` "
+                    f"({ec.get('location') or 'call site'}): worst-case call-path stack "
+                    f"({callgraph['max_call_path_stack_bytes']} B) is only a lower bound; "
+                    f"declare a bound in [resources.external_stack_bounds] or disable forbid_unbounded_calls"
+                )
         if callgraph["max_call_path_stack_bytes"] > res_cfg.max_call_path_stack_bytes:
+            bound_note = " (lower bound)" if callgraph["is_lower_bound"] else ""
             violations.append(
-                f"Worst-case call-path stack depth {callgraph['max_call_path_stack_bytes']} B "
+                f"Worst-case call-path stack depth {callgraph['max_call_path_stack_bytes']} B{bound_note} "
                 f"({' -> '.join(callgraph['worst_call_path'])}) > budget {res_cfg.max_call_path_stack_bytes} B"
             )
 
@@ -646,9 +766,11 @@ def run_resources_check(
     compiler_ver = probe_tool_version(cxx_bin or cc_bin) or "unknown"
     report: dict[str, Any] = {
         "schema_version": 2,
+        "status": "PASS" if not violations else "FAIL",
         "project": manifest.project.name,
         "target": emb.name,
         "git_commit": get_git_commit(manifest.root),
+        "git_dirty": is_git_dirty(manifest.root),
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "compiler": compiler_ver,
         "flags": cxx_flags if manifest.project.has_cpp else c_flags,
@@ -661,6 +783,7 @@ def run_resources_check(
             "max_function": f"{max_entry.file}:{max_entry.line} {max_entry.function}" if max_entry else None,
             "max_call_path_stack_bytes": callgraph["max_call_path_stack_bytes"],
             "worst_call_path": callgraph["worst_call_path"],
+            "is_lower_bound": callgraph["is_lower_bound"],
             "recursion_count": len(callgraph["recursion_cycles"]),
         },
         "callgraph_summary": callgraph,
@@ -681,11 +804,12 @@ def run_resources_check(
     (odir / "resources.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (odir / "resources.md").write_text(render_resources_markdown(report), encoding="utf-8")
 
+    lb_note = " (LOWER BOUND)" if callgraph["is_lower_bound"] else ""
     print(
         f"[RESOURCES] {emb.name} | Flash={totals['flash']} B (.text={totals['text']}, .rodata={totals['rodata']}, .data={totals['data']}) | "
         f"RAM={totals['ram']} B (.data={totals['data']}, .bss={totals['bss']}, .noinit={totals['noinit']}, other={totals['other_ram']}) | "
         f"Max frame={report['stack_summary']['max_function_stack_bytes']} B | "
-        f"Call-path depth={callgraph['max_call_path_stack_bytes']} B | "
+        f"Call-path depth={callgraph['max_call_path_stack_bytes']} B{lb_note} | "
         f"Recursion={len(callgraph['recursion_cycles'])} ({len(stack_entries)} funcs, {len(dynamic_entries)} dynamic)"
     )
     if stack_entries and top_n > 0:

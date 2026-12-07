@@ -409,7 +409,7 @@ note = "Conditional when partitioning is used; time/space partitioning integrity
 
 # =============================================================================
 # Table A-5: Verification of Outputs of Software Coding & Integration Processes
-# (9 objectives: A=9 [5 indep], B=9 [2 indep], C=8 [0 indep], D=1 [0 indep])
+# (9 objectives: A=9 [5 indep], B=9 [3 indep], C=8 [0 indep], D=1 [0 indep])
 # =============================================================================
 
 [[objective]]
@@ -418,10 +418,10 @@ table = "A-5"
 area = "Code Verification"
 title = "Source Code complies with low-level requirements"
 dals = ["A", "B", "C"]
-independent_dals = ["A"]
+independent_dals = ["A", "B"]
 ownership = "integrator"
 evidence_key = "integrator_only"
-note = "Requires peer source code review against LLRs (with independence at DAL A); rtm.json provides supporting @implements trace links."
+note = "Requires peer source code review against LLRs (with independence for DAL A/B); rtm.json provides supporting @implements trace links."
 
 [[objective]]
 id = "A-5.2"
@@ -454,7 +454,7 @@ dals = ["A", "B", "C"]
 independent_dals = []
 ownership = "shared"
 evidence_key = "misra"
-note = "Evaluated from live misra.json run result. For C (MISRA C:2012 via whole-program cppcheck) in strict mode -> PREQUALIFIED (with DO-330/review notice). For C++ under clang-tidy-safety -> capped at PARTIAL unless a genuine MISRA C++:2023 checker is configured."
+note = "Evaluated from live misra.json run result. Open-source cppcheck (MISRA C:2012 subset, ~131 rules, 0 directives) and clang-tidy-safety (C++) are capped at PARTIAL; PREQUALIFIED requires a full/certified external checker (external-c2012 / external-cpp2023) with parsed SARIF/JSON output and recorded tool/version in strict mode."
 
 [[objective]]
 id = "A-5.5"
@@ -573,7 +573,7 @@ note = "Bare-metal Cortex-M QEMU execution with DIV_0_TRP, flight-matched flags,
 
 # =============================================================================
 # Table A-7: Verification of Verification Process Results
-# (9 objectives: A=9 [9 indep], B=7 [4 indep], C=6 [0 indep], D=1 [0 indep])
+# (9 objectives: A=9 [9 indep], B=7 [3 indep], C=6 [0 indep], D=1 [0 indep])
 # =============================================================================
 
 [[objective]]
@@ -582,10 +582,10 @@ table = "A-7"
 area = "Verification of Verification"
 title = "Test procedures are correct"
 dals = ["A", "B", "C"]
-independent_dals = ["A", "B"]
+independent_dals = ["A"]
 ownership = "integrator"
 evidence_key = "integrator_only"
-note = "Test cases and test procedures require human review (with independence for DAL A/B) confirming accurate implementation and pass/fail criteria."
+note = "Test cases and test procedures require human review (with independence at DAL A) confirming accurate implementation and pass/fail criteria."
 
 [[objective]]
 id = "A-7.2"
@@ -629,7 +629,7 @@ dals = ["A"]
 independent_dals = ["A"]
 ownership = "shared"
 evidence_key = "coverage_mcdc"
-note = "Live Clang -fcoverage-mcdc run (plus deactivated-code resolution per §6.4.4.3.d via do332.json); DAL A credit requires target execution + DO-330 TQL-5 tool or independent review."
+note = "Live Clang -fcoverage-mcdc or GCC 14 -fcondition-coverage run (per-instantiation MC/DC + deactivated-code resolution per §6.4.4.3.d via do332.json); DAL A credit requires target execution + DO-330 TQL-5 tool or independent review."
 
 [[objective]]
 id = "A-7.6"
@@ -640,7 +640,7 @@ dals = ["A", "B"]
 independent_dals = ["A", "B"]
 ownership = "shared"
 evidence_key = "coverage_branch"
-note = "Live Clang branch/decision coverage run (plus deactivated-code resolution per §6.4.4.3.d via do332.json); DAL A/B credit requires target execution + DO-330 TQL-5 tool or independent review."
+note = "Live Clang/GCC branch/decision coverage run (plus deactivated-code resolution per §6.4.4.3.d via do332.json); DAL A/B credit requires target execution + DO-330 TQL-5 tool or independent review."
 
 [[objective]]
 id = "A-7.7"
@@ -651,7 +651,7 @@ dals = ["A", "B", "C"]
 independent_dals = ["A", "B"]
 ownership = "shared"
 evidence_key = "coverage_region"
-note = "Live Clang region coverage (statement-level structural coverage, plus deactivated-code resolution per §6.4.4.3.d via do332.json); certification credit requires target execution + DO-330 TQL-5 tool or independent review."
+note = "Live Clang region coverage (or GCC 14 statement/line coverage, plus deactivated-code resolution per §6.4.4.3.d via do332.json); certification credit requires target execution + DO-330 TQL-5 tool or independent review."
 
 [[objective]]
 id = "A-7.8"
@@ -755,26 +755,37 @@ note = "Digest-pinned container image, SHA-pinned CI actions, and recorded toolc
 id = "A-9.1"
 table = "A-9"
 area = "Quality Assurance"
-title = "Assurance is obtained that software development and integral processes comply with approved software plans"
+title = "Assurance is obtained that software plans and standards are developed and reviewed for compliance with this document and for consistency amongst one another"
 dals = ["A", "B", "C"]
 independent_dals = ["A", "B", "C"]
 ownership = "integrator"
 evidence_key = "integrator_only"
-note = "Independent SQA process compliance audits must be performed by the certifying applicant."
+note = "Independent SQA review of software plans and standards for DO-178C compliance and consistency is performed by the certifying applicant."
 
 [[objective]]
 id = "A-9.2"
 table = "A-9"
 area = "Quality Assurance"
-title = "Assurance is obtained that software development and integral processes comply with approved software standards"
+title = "Assurance is obtained that software development and integral processes comply with approved software plans"
 dals = ["A", "B", "C", "D"]
 independent_dals = ["A", "B", "C", "D"]
+ownership = "integrator"
+evidence_key = "integrator_only"
+note = "Independent SQA process compliance audits against approved software plans must be performed by the certifying applicant."
+
+[[objective]]
+id = "A-9.3"
+table = "A-9"
+area = "Quality Assurance"
+title = "Assurance is obtained that software development and integral processes comply with approved software standards"
+dals = ["A", "B", "C"]
+independent_dals = ["A", "B", "C"]
 ownership = "integrator"
 evidence_key = "integrator_only"
 note = "Independent SQA standards compliance audits must be performed by the certifying applicant."
 
 [[objective]]
-id = "A-9.3"
+id = "A-9.4"
 table = "A-9"
 area = "Quality Assurance"
 title = "Assurance is obtained that transition criteria for the software life cycle processes are satisfied"
@@ -785,21 +796,10 @@ evidence_key = "integrator_only"
 note = "Independent SQA verification of transition criteria must be performed by the certifying applicant."
 
 [[objective]]
-id = "A-9.4"
-table = "A-9"
-area = "Quality Assurance"
-title = "Assurance is obtained that software conformity review is conducted"
-dals = ["A", "B", "C"]
-independent_dals = ["A", "B", "C"]
-ownership = "integrator"
-evidence_key = "integrator_only"
-note = "Independent SQA supplier oversight and conformity review activities are owned by the certifying applicant."
-
-[[objective]]
 id = "A-9.5"
 table = "A-9"
 area = "Quality Assurance"
-title = "Assurance is obtained that software life cycle data is complete and conforms to approved plans (Software Conformity Review)"
+title = "Assurance is obtained that software conformity review is conducted"
 dals = ["A", "B", "C", "D"]
 independent_dals = ["A", "B", "C", "D"]
 ownership = "integrator"

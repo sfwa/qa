@@ -50,6 +50,12 @@ runs:
             if need_cmd clang-20 || need_cmd llvm-cov-20 || [ ! -d /usr/lib/llvm-20/lib/clang ]; then
               pkgs+=(clang-20 llvm-20 libclang-rt-20-dev)
             fi
+            if ! python3 -c "import clang.cindex" >/dev/null 2>&1; then
+              pkgs+=(python3-clang-20 libclang1-20)
+            fi
+            if [ "${{ inputs.toolchain }}" = "coverage" ] && (need_cmd gcc-14 || need_cmd g++-14); then
+              pkgs+=(gcc-14 g++-14)
+            fi
             if need_cmd cmake; then pkgs+=(cmake); fi
             if need_cmd make; then pkgs+=(make); fi
             if need_cmd python3; then pkgs+=(python3); fi
@@ -73,8 +79,11 @@ runs:
             if need_cmd arm-none-eabi-gcc; then
               need_arm_gnu=1
             fi
-            if [ "${{ inputs.toolchain }}" = "do332" ] && need_cmd clang-20; then
-              pkgs+=(clang-20)
+            if [ "${{ inputs.toolchain }}" = "do332" ]; then
+              if need_cmd clang-20; then pkgs+=(clang-20); fi
+              if ! python3 -c "import clang.cindex" >/dev/null 2>&1; then
+                pkgs+=(python3-clang-20 libclang1-20)
+              fi
             fi
             if need_cmd qemu-system-arm; then pkgs+=(qemu-system-arm); fi
             if need_cmd curl; then pkgs+=(curl); fi
@@ -84,7 +93,7 @@ runs:
             if need_cmd python3; then pkgs+=(python3); fi
             ;;
           all)
-            pkgs+=(clang-20 llvm-20 libclang-rt-20-dev clang-tidy-20 cppcheck gcc-14 g++-14 qemu-system-arm curl xz-utils cmake make python3)
+            pkgs+=(clang-20 llvm-20 libclang-rt-20-dev libclang1-20 python3-clang-20 clang-tidy-20 cppcheck gcc-14 g++-14 qemu-system-arm curl xz-utils cmake make python3)
             if need_cmd arm-none-eabi-gcc; then
               need_arm_gnu=1
             fi

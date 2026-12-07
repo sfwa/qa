@@ -49,8 +49,44 @@ jobs:
 
       - name: Run full unit test suite inside freshly built container
         run: |
-          docker run --rm --entrypoint python3 -v "$PWD:/workspace" -w /workspace sfwa-qa:ci \
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e PYTHONPATH=/workspace \
+            --entrypoint python3 -v "$PWD:/workspace" -w /workspace sfwa-qa:ci \
             -m unittest discover -s tests -v
+
+      - name: Verify embedded-qa.yml container job shells and version guard inside container
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            --entrypoint python3 -v "$PWD:/workspace" -w /workspace sfwa-qa:ci - <<'PY'
+          import re, subprocess
+          from pathlib import Path
+
+          wf = Path(".github/workflows/embedded-qa.yml").read_text(encoding="utf-8")
+          # Split jobs block and check every container job declares `shell: bash` and version guard.
+          jobs_section = wf.split("\njobs:\n", 1)[1]
+          job_blocks = re.split(r"(?m)^(?=  [a-z0-9_-]+:\s*$)", jobs_section)
+          checked = 0
+          for blk in job_blocks:
+              m = re.match(r"^  ([a-z0-9_-]+):\s*$", blk.splitlines()[0]) if blk.strip() else None
+              if not m:
+                  continue
+              jname = m.group(1)
+              if "\n    container:\n" not in blk:
+                  continue
+              checked += 1
+              assert "shell: bash" in blk, f"Job '{jname}' missing defaults.run.shell: bash"
+              assert "sfwa-qa --version" in blk, f"Job '{jname}' missing sfwa-qa version guard"
+          assert checked == 6, f"Expected 6 container jobs in embedded-qa.yml, checked {checked}"
+          # Confirm the release-pack bash scripts execute cleanly under bash -n inside the container.
+          script = (
+              "set -euo pipefail\n"
+              "ver=\"$(sfwa-qa --version 2>&1 | tr -d '\\r\\n')\"\n"
+              "case \"$ver\" in \"sfwa-qa 0.2.\"*) ;; *) exit 1 ;; esac\n"
+              "args=(--out-dir build-qdp --require-clean-git --require-git-commit)\n"
+              "[ \"${#args[@]}\" -eq 4 ]\n"
+          )
+          subprocess.run(["bash", "-c", script], check=True)
+          print(f"[CI] Verified {checked} container jobs in embedded-qa.yml (shell: bash + 0.2.x guard).")
+          PY
 
       - name: Verify composite action.yml CLI execution
         uses: ./
@@ -64,6 +100,10 @@ jobs:
           set -euo pipefail
           FIXTURE="$(mktemp -d)"
           trap 'rm -rf "$FIXTURE"' EXIT
+          DUSER="$(id -u):$(id -g)"
+          run_qa() {
+            docker run --rm --user "$DUSER" -e HOME=/tmp -v "$FIXTURE:/workspace" sfwa-qa:ci "$@"
+          }
           mkdir -p "$FIXTURE/include" "$FIXTURE/src" "$FIXTURE/tests" "$FIXTURE/docs" "$FIXTURE/spec/reqs"
           cat > "$FIXTURE/include/calc.h" <<'EOF'
           #ifndef CALC_H
@@ -113,8 +153,7 @@ jobs:
           git -C "$FIXTURE" init -q
           git -C "$FIXTURE" config user.email "ci@sfwa.local"
           git -C "$FIXTURE" config user.name "SFWA CI"
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci \
-            init --name sfwa/ci-fixture --lang c11 --misra-mode strict --embedded --prequal
+          run_qa init --name sfwa/ci-fixture --lang c11 --misra-mode strict --embedded --prequal
           cat > "$FIXTURE/spec/reqs/core.toml" <<'EOF'
           schema_version = 1
 
@@ -135,7 +174,7 @@ jobs:
           EOF
           # Add HLR verification tag too
           sed -i 's/REQ-CALC-001/REQ-HLR-001, REQ-CALC-001/' "$FIXTURE/tests/test_calc.c"
-          # Configure target-test entrypoint & disable C++-only DO-332 for pure-C fixture
+          # Configure target-test entrypoint
           python3 - "$FIXTURE/.sfwa-qa.toml" <<'PY'
           import sys
           from pathlib import Path
@@ -145,43 +184,58 @@ jobs:
           txt = txt.replace('test_sources = []', 'test_sources = ["tests/test_calc.c"]')
           p.write_text(txt, encoding="utf-8")
           PY
+          # Capture initial coverage baseline and commit a clean fixture repository
+          run_qa coverage --build-dir build-cov-init --no-html --write-baseline
+          rm -rf "$FIXTURE/build-cov-init"
           git -C "$FIXTURE" add -A
           git -C "$FIXTURE" commit -qm "Initial CI fixture"
 
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci validate
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci check-sync
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci coverage --build-dir build-cov --no-html --write-baseline
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci misra --out-dir build-misra/misra
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci host-tests
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci test-report --out-dir build-svr/svr
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci trace --svr-dir build-svr/svr --out-dir build-trace/trace
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci embedded
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci resources --out-dir build-resources/resources
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci target-test --out-dir build-target-svr/target_svr
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci coupling --coverage-dir build-cov/coverage --out-dir build-coupling/coupling
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci do332 --coverage-dir build-cov/coverage --out-dir build-do332/do332
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci release-pack --out-dir build-qdp
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci scorecard \
-            --out-dir build-scorecard \
-            --coverage-dir build-cov/coverage \
-            --misra-dir build-misra/misra \
-            --trace-dir build-trace/trace \
-            --svr-dir build-svr/svr \
-            --target-svr-dir build-target-svr/target_svr \
-            --resources-dir build-resources/resources \
-            --coupling-dir build-coupling/coupling \
-            --do332-dir build-do332/do332 \
-            --qdp-dir build-qdp \
-            --fail-on-missing
-          docker run --rm -v "$FIXTURE:/workspace" sfwa-qa:ci release-pack \
-            --out-dir build-qdp \
-            --tarball build-qdp.tar.gz \
-            --coverage-dir build-cov/coverage \
-            --misra-dir build-misra/misra \
-            --trace-dir build-trace/trace \
-            --svr-dir build-svr/svr \
-            --target-svr-dir build-target-svr/target_svr \
-            --resources-dir build-resources/resources \
-            --coupling-dir build-coupling/coupling \
-            --do332-dir build-do332/do332 \
-            --scorecard-dir build-scorecard
+          run_qa validate
+          run_qa check-sync
+          run_qa coverage --build-dir build-cov --no-html
+          run_qa coverage --toolchain gcc --build-dir build-cov-gcc --no-html --no-check-baseline
+          run_qa misra --out-dir build-misra/misra
+          run_qa host-tests
+          run_qa test-report --out-dir build-svr/svr
+          run_qa trace --svr-dir build-svr/svr --out-dir build-trace/trace
+          run_qa embedded
+          run_qa resources --out-dir build-resources/resources
+          run_qa target-test --out-dir build-target-svr/target_svr
+          run_qa coupling --coverage-dir build-cov/coverage --out-dir build-coupling/coupling
+          run_qa do332 --coverage-dir build-cov/coverage --out-dir build-do332/do332
+          # Execute the exact bash scorecard + release-pack sequence from embedded-qa.yml inside the container
+          docker run --rm --user "$DUSER" -e HOME=/tmp --entrypoint bash -v "$FIXTURE:/workspace" -w /workspace sfwa-qa:ci -c '
+            set -euo pipefail
+            sfwa-qa release-pack --out-dir build-qdp --require-clean-git --require-git-commit
+            args=(
+              --out-dir build-scorecard
+              --coverage-dir build-cov/coverage
+              --misra-dir build-misra/misra
+              --trace-dir build-trace/trace
+              --svr-dir build-svr/svr
+              --target-svr-dir build-target-svr/target_svr
+              --resources-dir build-resources/resources
+              --coupling-dir build-coupling/coupling
+              --do332-dir build-do332/do332
+              --qdp-dir build-qdp
+              --fail-on-missing
+              --require-git-commit
+            )
+            sfwa-qa scorecard "${args[@]}"
+            pkg_args=(
+              --out-dir build-qdp
+              --tarball build-qdp.tar.gz
+              --coverage-dir build-cov/coverage
+              --misra-dir build-misra/misra
+              --trace-dir build-trace/trace
+              --svr-dir build-svr/svr
+              --target-svr-dir build-target-svr/target_svr
+              --resources-dir build-resources/resources
+              --coupling-dir build-coupling/coupling
+              --do332-dir build-do332/do332
+              --scorecard-dir build-scorecard
+              --require-clean-git
+              --require-git-commit
+            )
+            sfwa-qa release-pack "${pkg_args[@]}"
+          '

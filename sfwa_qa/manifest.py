@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -11,9 +12,61 @@ from typing import Any
 VALID_LANGUAGES = frozenset({"c99", "c11", "c17", "c++17", "c++20"})
 VALID_MODES = frozenset({"strict", "ratchet"})
 VALID_COVERAGE_RUNNERS = frozenset({"ctest", "executable_target", "cmake_target"})
-VALID_C_STANDARDS = frozenset({"none", "c2012"})
+VALID_COVERAGE_TOOLCHAINS = frozenset({"clang", "gcc"})
+VALID_C_STANDARDS = frozenset({"none", "c2012", "external-c2012"})
 VALID_CPP_STANDARDS = frozenset({"none", "clang-tidy-safety", "external-cpp2023"})
 VALID_HOST_COMPILERS = frozenset({"gcc", "clang"})
+
+
+def match_rel_glob(rel_path: str, pattern: str) -> bool:
+    """Segment-aware POSIX glob match where `*` and `?` never cross `/` (N16)."""
+    norm_path = rel_path.replace("\\", "/").lstrip("./")
+    norm_pat = pattern.replace("\\", "/").lstrip("./")
+    parts: list[str] = ["^"]
+    i = 0
+    n = len(norm_pat)
+    while i < n:
+        ch = norm_pat[i]
+        if ch == "*":
+            if i + 1 < n and norm_pat[i + 1] == "*":
+                if i + 2 < n and norm_pat[i + 2] == "/":
+                    parts.append("(?:.+/)?")
+                    i += 3
+                else:
+                    parts.append(".*")
+                    i += 2
+            else:
+                parts.append("[^/]*")
+                i += 1
+        elif ch == "?":
+            parts.append("[^/]")
+            i += 1
+        elif ch == "[":
+            j = i + 1
+            if j < n and norm_pat[j] in ("!", "^"):
+                j += 1
+            if j < n and norm_pat[j] == "]":
+                j += 1
+            while j < n and norm_pat[j] != "]":
+                j += 1
+            if j >= n:
+                parts.append(re.escape(ch))
+                i += 1
+            else:
+                body = norm_pat[i + 1 : j]
+                if body.startswith("!"):
+                    body = "^" + body[1:]
+                # Never match '/' inside a character class.
+                if body.startswith("^"):
+                    parts.append(f"[{body}/]")
+                else:
+                    parts.append(f"(?!/)([{body}])")
+                i = j + 1
+        else:
+            parts.append(re.escape(ch))
+            i += 1
+    parts.append("$")
+    return re.match("".join(parts), norm_path) is not None
 
 # Official MISRA C:2012 (+ Amendment 1/2) Mandatory rules — cannot be deviated
 # under MISRA Compliance:2020.
@@ -96,6 +149,7 @@ class CoverageMatrixEntry:
 class CoverageConfig:
     enabled: bool = True
     mode: str = "strict"
+    toolchain: str = "clang"
     runner: str = "ctest"
     target: str | None = None
     build_targets: tuple[str, ...] = ()
@@ -129,7 +183,10 @@ class MisraConfig:
     require_all_sources_analyzed: bool = True
     cppcheck_platform: str = "auto"
     fail_on_loose_baseline: bool = False
+    external_c_checker: tuple[str, ...] = ()
+    external_c_sarif: str | None = None
     external_cpp_checker: tuple[str, ...] = ()
+    external_cpp_sarif: str | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +231,7 @@ class ResourcesConfig:
     readelf_tool: str = "arm-none-eabi-readelf"
     forbid_dynamic_stack: bool = True
     forbid_recursion: bool = True
+    forbid_unbounded_calls: bool = True
     max_function_stack_bytes: int | None = None
     max_call_path_stack_bytes: int | None = None
     max_text_bytes: int | None = None
@@ -182,6 +240,8 @@ class ResourcesConfig:
     max_bss_bytes: int | None = None
     max_flash_bytes: int | None = None
     max_ram_bytes: int | None = None
+    external_stack_bounds: tuple[tuple[str, int], ...] = ()
+    indirect_call_targets: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -299,7 +359,7 @@ class Deviation:
     def matches(self, rel_file: str, rule_id: str, line: int | None, message: str) -> bool:
         if rule_id != self.rule:
             return False
-        if not any(fnmatch.fnmatchcase(rel_file, pat) for pat in self.files):
+        if not any(match_rel_glob(rel_file, pat) for pat in self.files):
             return False
         if self.lines and (line is None or line not in self.lines):
             return False
@@ -375,6 +435,11 @@ def load_manifest(manifest_path: Path) -> Manifest:
     cov_mode = cov_raw.get("mode", "strict")
     if cov_mode not in VALID_MODES:
         raise ManifestError(f"Invalid coverage.mode {cov_mode!r} (valid: {sorted(VALID_MODES)})")
+    cov_toolchain = cov_raw.get("toolchain", "clang")
+    if cov_toolchain not in VALID_COVERAGE_TOOLCHAINS:
+        raise ManifestError(
+            f"Invalid coverage.toolchain {cov_toolchain!r} (valid: {sorted(VALID_COVERAGE_TOOLCHAINS)})"
+        )
     cov_runner = cov_raw.get("runner", "ctest")
     if cov_runner not in VALID_COVERAGE_RUNNERS:
         raise ManifestError(
@@ -417,6 +482,7 @@ def load_manifest(manifest_path: Path) -> Manifest:
     coverage = CoverageConfig(
         enabled=bool(cov_raw.get("enabled", True)),
         mode=cov_mode,
+        toolchain=cov_toolchain,
         runner=cov_runner,
         target=cov_target,
         build_targets=_as_str_tuple(cov_raw.get("build_targets"), "coverage.build_targets"),
@@ -450,7 +516,7 @@ def load_manifest(manifest_path: Path) -> Manifest:
     if c_std == "c2023":
         raise ManifestError(
             "misra.c_standard='c2023' is not supported by open-source cppcheck (which checks MISRA C:2012 only). "
-            "Use 'c2012' or 'none'."
+            "Use 'c2012', 'external-c2012', or 'none'."
         )
     if c_std not in VALID_C_STANDARDS:
         raise ManifestError(f"Invalid misra.c_standard {c_std!r} (valid: {sorted(VALID_C_STANDARDS)})")
@@ -462,7 +528,10 @@ def load_manifest(manifest_path: Path) -> Manifest:
         )
     if cpp_std not in VALID_CPP_STANDARDS:
         raise ManifestError(f"Invalid misra.cpp_standard {cpp_std!r} (valid: {sorted(VALID_CPP_STANDARDS)})")
+    external_c_checker = _as_str_tuple(misra_raw.get("external_c_checker"), "misra.external_c_checker")
+    external_c_sarif = _as_opt_str(misra_raw.get("external_c_sarif"), "misra.external_c_sarif")
     external_cpp_checker = _as_str_tuple(misra_raw.get("external_cpp_checker"), "misra.external_cpp_checker")
+    external_cpp_sarif = _as_opt_str(misra_raw.get("external_cpp_sarif"), "misra.external_cpp_sarif")
     misra = MisraConfig(
         enabled=bool(misra_raw.get("enabled", True)),
         mode=misra_mode,
@@ -477,10 +546,17 @@ def load_manifest(manifest_path: Path) -> Manifest:
         require_all_sources_analyzed=bool(misra_raw.get("require_all_sources_analyzed", True)),
         cppcheck_platform=_as_opt_str(misra_raw.get("cppcheck_platform"), "misra.cppcheck_platform") or "auto",
         fail_on_loose_baseline=bool(misra_raw.get("fail_on_loose_baseline", False)),
+        external_c_checker=external_c_checker,
+        external_c_sarif=external_c_sarif,
         external_cpp_checker=external_cpp_checker,
+        external_cpp_sarif=external_cpp_sarif,
     )
     if misra.enabled and misra.mode == "ratchet" and not misra.baseline:
         raise ManifestError("misra.mode='ratchet' requires 'misra.baseline' path")
+    if misra.enabled and misra.c_standard == "external-c2012" and not misra.external_c_checker:
+        raise ManifestError(
+            "misra.c_standard='external-c2012' requires non-empty 'misra.external_c_checker' command"
+        )
     if misra.enabled and misra.cpp_standard == "external-cpp2023" and not misra.external_cpp_checker:
         raise ManifestError(
             "misra.cpp_standard='external-cpp2023' requires non-empty 'misra.external_cpp_checker' command"
@@ -562,12 +638,30 @@ def load_manifest(manifest_path: Path) -> Manifest:
             raise ManifestError(f"Field '{fname}' must be a non-negative integer")
         return val
 
+    ext_bounds_raw = res_raw.get("external_stack_bounds", {})
+    if not isinstance(ext_bounds_raw, dict):
+        raise ManifestError("resources.external_stack_bounds must be a table mapping symbol -> bytes")
+    ext_bounds: list[tuple[str, int]] = []
+    for k, v in sorted(ext_bounds_raw.items()):
+        bv = _opt_nonneg_int(v, f"resources.external_stack_bounds.{k}")
+        assert bv is not None
+        ext_bounds.append((str(k).strip(), bv))
+
+    ind_targets_raw = res_raw.get("indirect_call_targets", {})
+    if not isinstance(ind_targets_raw, dict):
+        raise ManifestError("resources.indirect_call_targets must be a table mapping caller -> [callees]")
+    ind_targets: list[tuple[str, tuple[str, ...]]] = []
+    for k, v in sorted(ind_targets_raw.items()):
+        callees = _as_str_tuple(v, f"resources.indirect_call_targets.{k}", required=True)
+        ind_targets.append((str(k).strip(), callees))
+
     resources = ResourcesConfig(
         enabled=bool(res_raw.get("enabled", embedded.enabled)),
         size_tool=_as_opt_str(res_raw.get("size_tool"), "resources.size_tool") or "arm-none-eabi-size",
         readelf_tool=_as_opt_str(res_raw.get("readelf_tool"), "resources.readelf_tool") or "arm-none-eabi-readelf",
         forbid_dynamic_stack=bool(res_raw.get("forbid_dynamic_stack", True)),
         forbid_recursion=bool(res_raw.get("forbid_recursion", True)),
+        forbid_unbounded_calls=bool(res_raw.get("forbid_unbounded_calls", True)),
         max_function_stack_bytes=_opt_nonneg_int(
             res_raw.get("max_function_stack_bytes"), "resources.max_function_stack_bytes"
         ),
@@ -580,6 +674,8 @@ def load_manifest(manifest_path: Path) -> Manifest:
         max_bss_bytes=_opt_nonneg_int(res_raw.get("max_bss_bytes"), "resources.max_bss_bytes"),
         max_flash_bytes=_opt_nonneg_int(res_raw.get("max_flash_bytes"), "resources.max_flash_bytes"),
         max_ram_bytes=_opt_nonneg_int(res_raw.get("max_ram_bytes"), "resources.max_ram_bytes"),
+        external_stack_bounds=tuple(ext_bounds),
+        indirect_call_targets=tuple(ind_targets),
     )
 
     pq_raw = data.get("prequal", {})
@@ -709,14 +805,24 @@ def validate_safety_manual(path: Path) -> None:
 
 
 def _is_repo_wide_file_pattern(pattern: str) -> bool:
-    norm = pattern.strip().lstrip("./")
+    norm = pattern.strip().replace("\\", "/").lstrip("./")
     if not norm:
         return True
-    if norm in ("*", "**", "**/*", "*/*", "*.*"):
+    if "**" in norm:
         return True
-    if norm.startswith("**/") or norm.startswith("*/"):
+    if norm in ("*", "*/*", "*.*"):
         return True
-    return all(ch in "*?/.[]" for ch in norm)
+    if norm.startswith("*/"):
+        return True
+    if all(ch in "*?/.[]" for ch in norm):
+        return True
+    # Reject directory-wide or extension-wide wildcards like `*.c`, `src/*`, `src/*.c`, `include/*.hpp`.
+    basename = norm.rsplit("/", 1)[-1]
+    if not basename or basename in ("*", "*.*") or basename.startswith("*."):
+        return True
+    if all(ch in "*?.[]" for ch in basename):
+        return True
+    return False
 
 
 def load_deviations(path: Path) -> tuple[Deviation, ...]:
