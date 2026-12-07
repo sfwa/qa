@@ -3462,6 +3462,275 @@ class PR6ReReviewRegressionTests(unittest.TestCase):
             )
             self.assertEqual(rc_gcc, 0)
 
+    def test_n37_header_only_c_library_is_checked_by_cppcheck(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "tests").mkdir()
+            # Header-only C library with MISRA C:2012 Rule 14.4 (`if (x)` on int)!
+            (root / "include" / "lib.h").write_text(
+                "#ifndef LIB_H\n"
+                "#define LIB_H\n"
+                "#include <stdint.h>\n"
+                "static inline int32_t lib_pos(int32_t x) {\n"
+                "    if (x) {\n"
+                "        return x;\n"
+                "    }\n"
+                "    return 0;\n"
+                "}\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            # Test TU includes lib.h AND has its own Rule 14.4 (must be ignored since tests/ is not in sources).
+            (root / "tests" / "test_lib.c").write_text(
+                '#include "lib.h"\n'
+                "int main(void) {\n"
+                "    int32_t r = lib_pos(1);\n"
+                "    if (r) { return 0; }\n"
+                "    return 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n37 LANGUAGES C)\n"
+                "add_executable(test_lib tests/test_lib.c)\n"
+                "target_include_directories(test_lib PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)\n"
+                "target_compile_features(test_lib PRIVATE c_std_99)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n37"\nlanguages = ["c99"]\nsources = ["include/**/*.h"]\n'
+                '[misra]\nenabled = true\nmode = "strict"\nc_standard = "c2012"\ncpp_standard = "none"\n',
+                encoding="utf-8",
+            )
+            out_dir = root / "misra-out"
+            rc_fail = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n37"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_fail, 1)
+            rep_f = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep_f["analyzers"]["cppcheck"]["completed"])
+            rules = {(f["file"], f["rule"]) for f in rep_f["findings"]}
+            self.assertTrue(any(fl == "include/lib.h" and "14.4" in rl for fl, rl in rules), rules)
+            # Non-owned test file findings must NOT leak into findings.
+            self.assertFalse(any(fl == "tests/test_lib.c" for fl, _ in rules), rules)
+
+            # Fix include/lib.h -> strict mode PASSES with 1 file analyzed and 0 findings!
+            (root / "include" / "lib.h").write_text(
+                "#ifndef LIB_H\n"
+                "#define LIB_H\n"
+                "#include <stdint.h>\n"
+                "static inline int32_t lib_pos(int32_t x) {\n"
+                "    int32_t res = 0;\n"
+                "    if (x != 0) {\n"
+                "        res = x;\n"
+                "    }\n"
+                "    return res;\n"
+                "}\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            rc_ok = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n37"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_ok, 0, (out_dir / "misra.json").read_text(encoding="utf-8"))
+            rep_ok = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_ok["analyzers"]["cppcheck"]["files_analyzed"], 1)
+            self.assertEqual(rep_ok["mapped_sources_missing"], [])
+
+            # Adding an unincluded header with Rule 14.4 must ALSO be probed and caught!
+            (root / "include" / "orphan.h").write_text(
+                "#ifndef ORPHAN_H\n"
+                "#define ORPHAN_H\n"
+                "static inline int orphan_bad(int x) {\n"
+                "    if (x) { return 1; }\n"
+                "    return 0;\n"
+                "}\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            rc_orph = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n37"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_orph, 1)
+            rep_o = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertTrue(any(f["file"] == "include/orphan.h" and "14.4" in f["rule"] for f in rep_o["findings"]))
+
+    def test_n38_template_statement_coverage_per_instantiation_clang_and_gcc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "tests").mkdir()
+            (root / "include" / "tpl_stmt.hpp").write_text(
+                "#ifndef TPL_STMT_HPP\n"
+                "#define TPL_STMT_HPP\n"
+                "#include <type_traits>\n"
+                "template <typename T>\n"
+                "T sel_noelse(T x) noexcept {\n"
+                "    T r = T(0);\n"
+                "    if (x > T(0)) {\n"
+                "        r = x;\n"
+                "    }\n"
+                "    return r;\n"
+                "}\n"
+                "template <typename T>\n"
+                "T sel_ret(T x) noexcept {\n"
+                "    if (x > T(0)) {\n"
+                "        return x;\n"
+                "    }\n"
+                "    return T(0);\n"
+                "}\n"
+                "template <typename T>\n"
+                "T ifc_scale(T x) noexcept {\n"
+                "    if constexpr (std::is_floating_point_v<T>) {\n"
+                "        return x * T(2);\n"
+                "    } else {\n"
+                "        return x + 1;\n"
+                "    }\n"
+                "}\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            # sel_noelse<int> takes true (100% of its body), sel_noelse<float> takes false (misses `r = x;`);
+            # sel_ret<int> takes true only, sel_ret<float> takes false only.
+            # Under DAL C statement-only thresholds (branch=0, mcdc=0), BOTH Clang and GCC MUST FAIL!
+            (root / "tests" / "test_stmt.cpp").write_text(
+                '#include "tpl_stmt.hpp"\n'
+                "int main() {\n"
+                "    if (sel_noelse<int>(5) != 5) return 1;\n"
+                "    if (sel_noelse<float>(-1.0f) != 0.0f) return 2;\n"
+                "    if (sel_ret<int>(5) != 5) return 3;\n"
+                "    if (sel_ret<float>(-1.0f) != 0.0f) return 4;\n"
+                "    if (ifc_scale<int>(2) != 3) return 5;\n"
+                "    if (ifc_scale<float>(2.0f) != 4.0f) return 6;\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n38 LANGUAGES CXX)\n"
+                "enable_testing()\n"
+                "add_executable(test_stmt tests/test_stmt.cpp)\n"
+                "target_include_directories(test_stmt PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)\n"
+                "target_compile_features(test_stmt PRIVATE cxx_std_17)\n"
+                "add_test(NAME test_stmt COMMAND test_stmt)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n38"\nlanguages = ["c++17"]\nsources = ["include/**/*.hpp"]\n'
+                '[coverage]\nrunner = "ctest"\nmin_region = 100.0\nmin_line = 100.0\nmin_branch = 0.0\nmin_mcdc = 0.0\n',
+                encoding="utf-8",
+            )
+            toolchains = ["clang"] + (["gcc"] if _has_gcc14_mcdc() else [])
+            for tc in toolchains:
+                bdir = root / f"b-n38-{tc}"
+                rc_fail = cli_main(["--manifest", str(manifest), "coverage", "--toolchain", tc, "--build-dir", str(bdir), "--no-html", "--no-check-baseline"])
+                self.assertEqual(rc_fail, 1, f"{tc} must fail DAL C statement gate on partial template instantiations")
+                res_f = json.loads((bdir / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                tots = res_f["configs"]["default"]["totals"]
+                self.assertGreater(tots["lines"]["missed"], 0, f"{tc} lines={tots['lines']}")
+                if tc == "clang":
+                    self.assertGreater(tots["regions"]["missed"], 0, f"clang regions={tots['regions']}")
+
+            # Covering all statements of EVERY instantiation (while if constexpr still has 1 compiled branch per type) -> PASSES under BOTH!
+            (root / "tests" / "test_stmt.cpp").write_text(
+                '#include "tpl_stmt.hpp"\n'
+                "int main() {\n"
+                "    if (sel_noelse<int>(5) != 5) return 1;\n"
+                "    if (sel_noelse<float>(-1.0f) != 0.0f) return 2;\n"
+                "    if (sel_noelse<float>(2.0f) != 2.0f) return 3;\n"
+                "    if (sel_ret<int>(5) != 5) return 4;\n"
+                "    if (sel_ret<int>(-1) != 0) return 5;\n"
+                "    if (sel_ret<float>(2.0f) != 2.0f) return 6;\n"
+                "    if (sel_ret<float>(-1.0f) != 0.0f) return 7;\n"
+                "    if (ifc_scale<int>(2) != 3) return 8;\n"
+                "    if (ifc_scale<float>(2.0f) != 4.0f) return 9;\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            for tc in toolchains:
+                bdir = root / f"b-n38-{tc}"
+                rc_ok = cli_main(["--manifest", str(manifest), "coverage", "--toolchain", tc, "--build-dir", str(bdir), "--no-html", "--no-check-baseline"])
+                self.assertEqual(rc_ok, 0, f"{tc} should pass once every instantiation covers its statements")
+
+    def test_n39_external_checker_locationless_result_recorded_as_project_finding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "docs").mkdir()
+            (root / "src" / "a.c").write_text("int fn_a(int x) { return x + 1; }\n", encoding="utf-8")
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n39 LANGUAGES C)\n"
+                "add_library(demo_n39 STATIC src/a.c)\n",
+                encoding="utf-8",
+            )
+            emit_py = root / "emit_dir41.py"
+            emit_py.write_text(
+                "import json, sys\n"
+                "out = sys.argv[1]\n"
+                "sarif = {'version': '2.1.0', 'runs': [{\n"
+                "  'tool': {'driver': {'name': 'ExtMISRA', 'version': '2026.2'}},\n"
+                "  'invocations': [{'executionSuccessful': True}],\n"
+                "  'artifacts': [{'location': {'uri': 'src/a.c'}}],\n"
+                "  'results': [\n"
+                "    {'ruleId': 'MISRA-C-2012-Dir-4.1', 'level': 'note',\n"
+                "     'message': {'text': 'Run-time failures shall be minimized (project directive)'}},\n"
+                "    {'ruleId': 'MISRA-C-2012-Info', 'level': 'none',\n"
+                "     'message': {'text': 'Informational summary with level=none'}}\n"
+                "  ],\n"
+                "}]}\n"
+                "open(out, 'w', encoding='utf-8').write(json.dumps(sarif))\n",
+                encoding="utf-8",
+            )
+            sarif_out = root / "ext_c.sarif"
+            cmd = json.dumps([sys.executable, str(emit_py), str(sarif_out)])
+            (root / "docs" / "misra_deviations.toml").write_text("schema_version = 1\n", encoding="utf-8")
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n39"\nlanguages = ["c11"]\nsources = ["src/**/*.c"]\n'
+                '[misra]\nenabled = true\nmode = "strict"\nc_standard = "external-c2012"\ncpp_standard = "none"\n'
+                f'external_c_checker = {cmd}\nexternal_c_sarif = "{sarif_out.name}"\n'
+                'deviations = "docs/misra_deviations.toml"\n',
+                encoding="utf-8",
+            )
+            out_dir = root / "misra-out"
+            rc_fail = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n39"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_fail, 1)
+            rep = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            # Must NOT crash the analyzer or blame path mapping or drop analyzed_files!
+            self.assertTrue(rep["analyzers"]["external_c"]["completed"])
+            self.assertEqual(rep["analyzers"]["external_c"]["files_analyzed"], 1)
+            self.assertEqual(rep["mapped_sources_missing"], [])
+            err_text = "\n".join(rep["errors"])
+            self.assertNotIn("could not be mapped", err_text)
+            self.assertNotIn("external_path_prefix_map", err_text)
+            self.assertIn("project-level", err_text)
+            # Only Dir-4.1 is retained (level='none' skipped) under file='<project>'.
+            self.assertEqual(rep["undeviated_count"], 1)
+            self.assertEqual(rep["findings"][0]["file"], "<project>")
+            self.assertEqual(rep["findings"][0]["rule"], "MISRA-C-2012-Dir-4.1")
+
+            # Formally deviating Dir-4.1 on `<project>` passes strict mode!
+            (root / "docs" / "misra_deviations.toml").write_text(
+                "schema_version = 1\n\n"
+                "[[deviation]]\n"
+                'id = "DEV-DIR-4.1"\n'
+                'rule = "MISRA-C-2012-Dir-4.1"\n'
+                'files = ["<project>"]\n'
+                'rationale = "Run-time failure minimization documented in safety manual"\n'
+                'mitigation = "Bounds checks and DIV_0_TRP verified on target"\n'
+                'approved_by = "Lead QA"\n',
+                encoding="utf-8",
+            )
+            rc_ok = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n39"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_ok, 0, (out_dir / "misra.json").read_text(encoding="utf-8"))
+            rep_ok = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_ok["deviated_count"], 1)
+            self.assertEqual(rep_ok["undeviated_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
