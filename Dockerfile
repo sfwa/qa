@@ -41,6 +41,9 @@ RUN printf '#!/bin/sh\nexec python3 -m sfwa_qa "$@"\n' > /usr/local/bin/sfwa-qa 
     && chmod +x /usr/local/bin/sfwa-qa \
     && git config --system --add safe.directory '*'
 
+ARG BUILD_CONTEXT_SHA256=unknown
+LABEL org.sfwa.qa.build_context_sha256="${BUILD_CONTEXT_SHA256}"
+
 WORKDIR /workspace
 ENTRYPOINT ["sfwa-qa"]
 CMD ["--help"]

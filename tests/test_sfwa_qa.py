@@ -127,6 +127,38 @@ class ManifestAndSyncTests(unittest.TestCase):
             self.assertFalse((c_root / ".clang-tidy").exists())
             self.assertEqual(cli_main(["--manifest", str(c_root / ".sfwa-qa.toml"), "validate"]), 0)
 
+    def test_docker_context_sha256_respects_dockerignore_and_detects_input_changes(self) -> None:
+        from sfwa_qa.release_pack import compute_docker_context_sha256
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".github" / "workflows").mkdir(parents=True)
+            (root / "sfwa_qa").mkdir()
+            (root / "tests").mkdir()
+            (root / ".dockerignore").write_text(".git\n.github\nREADME.md\ntests\n**/*.pyc\n", encoding="utf-8")
+            (root / "Dockerfile").write_text("FROM ubuntu:24.04\n", encoding="utf-8")
+            (root / "sfwa_qa" / "__init__.py").write_text('__version__ = "0.1.1"\n', encoding="utf-8")
+            (root / ".github" / "workflows" / "embedded-qa.yml").write_text("image: a\n", encoding="utf-8")
+            (root / "README.md").write_text("# v1\n", encoding="utf-8")
+            (root / "tests" / "test_x.py").write_text("# t1\n", encoding="utf-8")
+
+            h1 = compute_docker_context_sha256(root)
+
+            # Editing ignored workflow/doc/test files must NOT change the Docker context hash
+            (root / ".github" / "workflows" / "embedded-qa.yml").write_text("image: b\n", encoding="utf-8")
+            (root / "README.md").write_text("# v2\n", encoding="utf-8")
+            (root / "tests" / "test_x.py").write_text("# t2\n", encoding="utf-8")
+            self.assertEqual(compute_docker_context_sha256(root), h1)
+
+            # Editing Python source MUST change the hash
+            (root / "sfwa_qa" / "__init__.py").write_text('__version__ = "0.1.1"\n# fix\n', encoding="utf-8")
+            h2 = compute_docker_context_sha256(root)
+            self.assertNotEqual(h2, h1)
+
+            # Editing Dockerfile MUST change the hash
+            (root / "Dockerfile").write_text("FROM ubuntu:24.04\nRUN true\n", encoding="utf-8")
+            self.assertNotEqual(compute_docker_context_sha256(root), h2)
+
 
 class CTestCoverageIntegrationTests(unittest.TestCase):
     def test_header_only_ctest_mcdc_and_offline_from_dir_and_unmapped_source_guard(self) -> None:

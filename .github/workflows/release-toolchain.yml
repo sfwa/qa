@@ -48,6 +48,7 @@ jobs:
           fi
 
           expected_ver="sfwa-qa ${GITHUB_REF_NAME#v}"
+          expected_ctx="$(python3 -c 'from pathlib import Path; from sfwa_qa.release_pack import compute_docker_context_sha256; print(compute_docker_context_sha256(Path(".")))')"
           pinned_digest="$(grep -oE 'ghcr\.io/sfwa/qa-toolchain(:[^@[:space:]\"]+)?@sha256:[0-9a-f]{64}' .github/workflows/embedded-qa.yml | head -n 1 | grep -oE 'sha256:[0-9a-f]{64}' || true)"
 
           if [ -z "$pinned_digest" ]; then
@@ -58,6 +59,7 @@ jobs:
           fi
 
           echo "Checking pre-built pinned digest: ${IMAGE_NAME}@${pinned_digest}"
+          echo "Expected build context SHA-256  : ${expected_ctx}"
           inspect_out="$(docker buildx imagetools inspect "${IMAGE_NAME}@${pinned_digest}" 2>&1 || true)"
           if ! grep -q 'linux/amd64' <<< "$inspect_out" || ! grep -q 'linux/arm64' <<< "$inspect_out"; then
             echo "Pinned digest does not contain both linux/amd64 and linux/arm64; building fresh."
@@ -67,13 +69,25 @@ jobs:
           fi
 
           actual_ver="$(docker run --rm "${IMAGE_NAME}@${pinned_digest}" --version | tr -d '\r')"
-          echo "Container reports: '${actual_ver}' (expected: '${expected_ver}')"
-          if [ "$actual_ver" = "$expected_ver" ]; then
-            echo "Verified exact pre-built multi-arch image for ${GITHUB_REF_NAME}; using fast tag-alias."
+          actual_ctx_amd64="$(docker image inspect --format '{{index .Config.Labels "org.sfwa.qa.build_context_sha256"}}' "${IMAGE_NAME}@${pinned_digest}" | tr -d '\r')"
+          actual_ctx_arm64="$(docker buildx imagetools inspect --format '{{index (index .Image "linux/arm64").Config.Labels "org.sfwa.qa.build_context_sha256"}}' "${IMAGE_NAME}@${pinned_digest}" 2>/dev/null | tr -d '\r' || true)"
+          if [ -z "$actual_ctx_arm64" ]; then
+            docker pull --platform linux/arm64 "${IMAGE_NAME}@${pinned_digest}" >/dev/null
+            actual_ctx_arm64="$(docker image inspect --format '{{index .Config.Labels "org.sfwa.qa.build_context_sha256"}}' "${IMAGE_NAME}@${pinned_digest}" | tr -d '\r')"
+          fi
+
+          echo "Container version     : '${actual_ver}' (expected: '${expected_ver}')"
+          echo "Container ctx (amd64) : '${actual_ctx_amd64}'"
+          echo "Container ctx (arm64) : '${actual_ctx_arm64}'"
+
+          if [ "$actual_ver" = "$expected_ver" ] \
+            && [ "$actual_ctx_amd64" = "$expected_ctx" ] \
+            && [ "$actual_ctx_arm64" = "$expected_ctx" ]; then
+            echo "Verified exact pre-built multi-arch image and build context for ${GITHUB_REF_NAME}; using fast tag-alias."
             echo "mode=alias" >> "$GITHUB_OUTPUT"
             echo "pinned_digest=${pinned_digest}" >> "$GITHUB_OUTPUT"
           else
-            echo "Version mismatch between tag and pinned container; building fresh."
+            echo "Pinned container does not match tagged version or build inputs; falling back to fresh build."
             echo "mode=build" >> "$GITHUB_OUTPUT"
             echo "pinned_digest=" >> "$GITHUB_OUTPUT"
           fi
@@ -97,6 +111,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - id: ctx
+        name: Compute Docker build context SHA-256
+        run: |
+          ctx_sha="$(python3 -c 'from pathlib import Path; from sfwa_qa.release_pack import compute_docker_context_sha256; print(compute_docker_context_sha256(Path(".")))')"
+          echo "Build context SHA-256: ${ctx_sha}"
+          echo "sha256=${ctx_sha}" >> "$GITHUB_OUTPUT"
+
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -119,6 +140,8 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          build-args: |
+            BUILD_CONTEXT_SHA256=${{ steps.ctx.outputs.sha256 }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.slug }}
