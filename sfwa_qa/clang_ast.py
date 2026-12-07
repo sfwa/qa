@@ -481,250 +481,16 @@ def _extract_oot_libclang(
     return inheritance, virtuals, hazards, seen_files
 
 
-# ---------------------------------------------------------------------------
-# Corrected Clang JSON AST fallback (used only when python3-clang / libclang
-# is not installed; tracks delta-encoded locations in Clang's exact print
-# order [N20], inspects explicit specializations [N13], captures col [N14]).
-# ---------------------------------------------------------------------------
-
-
-def _update_json_loc(loc_obj: Any, state: dict[str, Any]) -> tuple[str | None, int, int]:
-    """Update Clang JSON delta-location state in Clang print order: spellingLoc then expansionLoc (N20)."""
-    if not isinstance(loc_obj, dict):
-        return state["file"], int(state["line"] or 0), int(state["col"] or 0)
-    if "spellingLoc" in loc_obj or "expansionLoc" in loc_obj:
-        # Clang's JSONNodeDumper prints spellingLoc first, then expansionLoc; track both in order
-        # and attribute the cursor to expansionLoc (where the macro was invoked) if present.
-        if isinstance(loc_obj.get("spellingLoc"), dict):
-            _update_json_loc(loc_obj["spellingLoc"], state)
-        if isinstance(loc_obj.get("expansionLoc"), dict):
-            return _update_json_loc(loc_obj["expansionLoc"], state)
-        return state["file"], int(state["line"] or 0), int(state["col"] or 0)
-    if "file" in loc_obj and isinstance(loc_obj["file"], str):
-        state["file"] = loc_obj["file"]
-    if "line" in loc_obj and isinstance(loc_obj["line"], int):
-        state["line"] = loc_obj["line"]
-    if "col" in loc_obj and isinstance(loc_obj["col"], int):
-        state["col"] = loc_obj["col"]
-    return state["file"], int(state["line"] or 0), int(state["col"] or 0)
-
-
-def _extract_templates_json_fallback(
-    ast: dict[str, Any],
-    *,
-    owned_abs: dict[str, str],
-) -> tuple[list[dict[str, Any]], set[str]]:
-    state: dict[str, Any] = {"file": None, "line": 0, "col": 0}
-    resolve_owned = _build_file_resolver(owned_abs)
-    seen_files: set[str] = set()
-    template_record_ids: set[str] = set()
-    found: dict[tuple[str, str, int, int, int, int], dict[str, Any]] = {}
-
-    def _walk(node: dict[str, Any], in_template: bool, class_stack: tuple[str, ...], parent_kind: str | None) -> None:
-        # Clang prints `loc`, then `range.begin`, then `range.end`, then `inner` (N20).
-        loc_file, loc_line, loc_col = _update_json_loc(node.get("loc"), state)
-        r = node.get("range") or {}
-        if "begin" in r:
-            b_file, b_line, b_col = _update_json_loc(r.get("begin"), state)
-            if not node.get("loc"):
-                loc_file, loc_line, loc_col = b_file, b_line, b_col
-        if "end" in r:
-            _update_json_loc(r.get("end"), state)
-
-        cur_rel = resolve_owned(loc_file)
-        if cur_rel is not None:
-            seen_files.add(cur_rel)
-
-        kind = node.get("kind")
-        # Implicit instantiations are direct children of ClassTemplateDecl; skip collecting them
-        # as templates, while still walking children to preserve Clang's delta-location stream.
-        is_implicit_spec = kind == "ClassTemplateSpecializationDecl" and parent_kind == "ClassTemplateDecl"
-
-        now_tmpl = in_template or kind in (
-            "ClassTemplateDecl",
-            "FunctionTemplateDecl",
-            "ClassTemplatePartialSpecializationDecl",
-        )
-        new_stack = class_stack
-        if kind == "CXXRecordDecl":
-            if node.get("name"):
-                new_stack = (*class_stack, str(node["name"]))
-            if now_tmpl and isinstance(node.get("id"), str):
-                template_record_ids.add(node["id"])
-
-        is_out_of_line_tmpl = (
-            isinstance(node.get("parentDeclContextId"), str)
-            and node["parentDeclContextId"] in template_record_ids
-        )
-        if (
-            not is_implicit_spec
-            and cur_rel is not None
-            and (now_tmpl or is_out_of_line_tmpl)
-            and kind in ("FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXDestructorDecl", "CXXConversionDecl")
-            and not node.get("isImplicit")
-            and not node.get("isDeleted")
-            and not node.get("isDefaulted")
-            and not node.get("isConsteval")
-            and not node.get("pure")
-        ):
-            inner = node.get("inner") or []
-            body = next((c for c in inner if isinstance(c, dict) and c.get("kind") in ("CompoundStmt", "CXXTryStmt")), None)
-            if body is not None:
-                br = body.get("range") or {}
-                b_beg = br.get("begin") or {}
-                b_end_o = br.get("end") or {}
-                b_ls = int(b_beg["line"]) if isinstance(b_beg.get("line"), int) else loc_line
-                b_cs = int(b_beg["col"]) if isinstance(b_beg.get("col"), int) else 0
-                b_le = int(b_end_o["line"]) if isinstance(b_end_o.get("line"), int) else b_ls
-                b_ce = int(b_end_o["col"]) if isinstance(b_end_o.get("col"), int) else 0
-                qual = "::".join((*class_stack, str(node.get("name") or "<anonymous>")))
-                key = (cur_rel, qual, b_ls, b_cs, b_le, b_ce)
-                if key not in found:
-                    found[key] = {
-                        "file": cur_rel,
-                        "name": qual,
-                        "kind": kind,
-                        "decl_line": loc_line,
-                        "decl_col": loc_col,
-                        "body_start": b_ls,
-                        "body_start_col": b_cs,
-                        "body_end": b_le,
-                        "body_end_col": b_ce,
-                    }
-
-        for child in node.get("inner") or []:
-            if isinstance(child, dict):
-                _walk(child, False if is_implicit_spec else now_tmpl, new_stack, kind)
-
-    _walk(ast, False, (), None)
-    return (
-        sorted(found.values(), key=lambda x: (x["file"], x["decl_line"], x["decl_col"], x["name"])),
-        seen_files,
-    )
-
-
-def _extract_oot_json_fallback(
-    ast: dict[str, Any],
-    *,
-    owned_abs: dict[str, str],
-) -> tuple[
-    dict[tuple[str, int, str], dict[str, Any]],
-    dict[tuple[str, int, str], dict[str, Any]],
-    dict[tuple[str, int, str], dict[str, Any]],
-    set[str],
-]:
-    state: dict[str, Any] = {"file": None, "line": 0, "col": 0}
-    resolve_owned = _build_file_resolver(owned_abs)
-    seen_files: set[str] = set()
-    inheritance: dict[tuple[str, int, str], dict[str, Any]] = {}
-    virtuals: dict[tuple[str, int, str], dict[str, Any]] = {}
-    hazards: dict[tuple[str, int, str], dict[str, Any]] = {}
-
-    def _walk(node: dict[str, Any], ns_stack: tuple[str, ...], parent_kind: str | None, suppressed: bool) -> None:
-        loc_file, loc_line, _ = _update_json_loc(node.get("loc"), state)
-        r = node.get("range") or {}
-        if "begin" in r:
-            b_file, b_line, _ = _update_json_loc(r.get("begin"), state)
-            if not node.get("loc"):
-                loc_file, loc_line = b_file, b_line
-        if "end" in r:
-            _update_json_loc(r.get("end"), state)
-
-        cur_rel = resolve_owned(loc_file)
-        if cur_rel is not None and not suppressed:
-            seen_files.add(cur_rel)
-
-        kind = node.get("kind")
-        # Only implicit instantiations nested under ClassTemplateDecl are suppressed (N13);
-        # source-written explicit specializations (template<> struct X<int>) sit at TU/namespace scope
-        # and ARE inspected!
-        child_suppressed = suppressed or (
-            kind == "ClassTemplateSpecializationDecl" and parent_kind == "ClassTemplateDecl"
-        )
-
-        new_ns = ns_stack
-        if not child_suppressed:
-            if kind == "NamespaceDecl" and node.get("name"):
-                new_ns = (*ns_stack, str(node["name"]))
-            elif kind in ("CXXRecordDecl", "ClassTemplateSpecializationDecl") and node.get("name"):
-                cname = str(node["name"])
-                qual_name = "::".join((*ns_stack, cname))
-                new_ns = (*ns_stack, cname)
-                if cur_rel is not None and not node.get("isImplicit") and node.get("completeDefinition"):
-                    bases_raw = node.get("bases") or []
-                    if bases_raw:
-                        bases_list: list[str] = []
-                        is_virt = False
-                        for b in bases_raw:
-                            if not isinstance(b, dict):
-                                continue
-                            bt = (b.get("type") or {}).get("qualType") or ""
-                            bases_list.append(base_class_key(str(bt)))
-                            if b.get("isVirtual"):
-                                is_virt = True
-                        key = (cur_rel, loc_line, qual_name)
-                        inheritance[key] = {
-                            "file": cur_rel,
-                            "line": loc_line,
-                            "class": qual_name,
-                            "short_name": cname,
-                            "bases": bases_list,
-                            "base_count": len(bases_list),
-                            "virtual_inheritance": is_virt,
-                        }
-            elif (
-                cur_rel is not None
-                and kind in ("CXXMethodDecl", "CXXDestructorDecl", "CXXConversionDecl")
-                and not node.get("isImplicit")
-                and (node.get("virtual") or node.get("pure"))
-            ):
-                mname = str(node.get("name") or "")
-                mtype = str((node.get("type") or {}).get("qualType") or "")
-                qual = "::".join((*ns_stack, mname)) if ns_stack else mname
-                sig = f"{qual} : {mtype}" if mtype else qual
-                vkey = (cur_rel, loc_line, sig)
-                virtuals[vkey] = {
-                    "file": cur_rel,
-                    "line": loc_line,
-                    "signature": sig,
-                    "pure_virtual": bool(node.get("pure")),
-                }
-            elif cur_rel is not None:
-                hkind: str | None = None
-                if kind == "CXXDynamicCastExpr":
-                    hkind = "dynamic_cast"
-                elif kind == "CXXTypeidExpr":
-                    hkind = "typeid"
-                elif kind in ("CXXTryStmt", "CXXCatchStmt"):
-                    hkind = "try_catch"
-                elif kind == "CXXThrowExpr":
-                    hkind = "throw"
-                if hkind is not None:
-                    hkey = (cur_rel, loc_line, hkind)
-                    hazards[hkey] = {"file": cur_rel, "line": loc_line, "kind": hkind, "snippet": kind}
-
-        for child in node.get("inner") or []:
-            if isinstance(child, dict):
-                _walk(child, new_ns, kind, child_suppressed)
-
-    _walk(ast, (), None, False)
-    return inheritance, virtuals, hazards, seen_files
-
-
-def _run_clang_json_ast(cxx_bin: str, src_path: Path, args: list[str], cwd: Path, *, context_label: str) -> dict[str, Any]:
-    cmd = [cxx_bin, *args, "-Xclang", "-ast-dump=json", "-fsyntax-only", str(src_path)]
-    res = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True)
-    if res.returncode != 0:
+def _require_libclang(context_label: str) -> Any:
+    """Return loaded `clang.cindex` module or fail closed with a clear message (N32)."""
+    cindex = load_libclang()
+    if cindex is None:
         raise RuntimeError(
-            f"Clang JSON AST dump failed for {context_label} ({src_path}, exit {res.returncode}): "
-            f"{res.stderr.strip()[:400]}"
+            f"{context_label} requires python3-clang-20 / libclang1-20 for in-process AST inspection "
+            "(whole-file JSON AST dumps are disabled because they OOM on large C++ headers such as Eigen). "
+            "Install 'python3-clang-20 libclang1-20' or run inside the sfwa/qa toolchain container."
         )
-    if not res.stdout.strip():
-        raise RuntimeError(f"Clang JSON AST dump produced empty output for {context_label} ({src_path})")
-    try:
-        return json.loads(res.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Clang JSON AST dump produced invalid JSON for {context_label} ({src_path}): {exc}") from exc
+    return cindex
 
 
 def collect_templates_from_ccdb(
@@ -734,7 +500,8 @@ def collect_templates_from_ccdb(
     mapped_owned: set[str],
     cxx_bin: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Collect all C++ template function/method bodies in owned files, failing closed on errors (N1, N14)."""
+    """Collect all C++ template function/method bodies in owned files via libclang, failing closed on errors (N1, N14, N32)."""
+    cindex = _require_libclang("Template inventory")
     if not ccdb_path.is_file():
         raise RuntimeError(
             f"Template inventory check failed: compile_commands.json not found at '{ccdb_path}'. "
@@ -747,10 +514,7 @@ def collect_templates_from_ccdb(
     if not isinstance(entries, list) or not entries:
         raise RuntimeError(f"Template inventory check failed: '{ccdb_path}' contains no compile commands.")
 
-    cindex = load_libclang()
     resolved_cxx = cxx_bin or shutil.which("clang++-20") or shutil.which("clang++")
-    if cindex is None and not resolved_cxx:
-        raise RuntimeError("Template inventory requires either python3-clang/libclang or clang++.")
 
     owned_tus: list[dict[str, Any]] = []
     other_tus: list[dict[str, Any]] = []
@@ -773,15 +537,10 @@ def collect_templates_from_ccdb(
         parsed = ccdb_entry_to_parse_args(entry, strip_no_exceptions=False, cxx_bin=resolved_cxx)
         if parsed is None:
             return
-        src_path, args, cwd = parsed
+        src_path, args, _cwd = parsed
         inspected_count += 1
-        if cindex is not None:
-            tu = _libclang_parse_tu(cindex, src_path, args, context_label="template inventory")
-            tmpls, seen = _extract_templates_libclang(cindex, tu, owned_abs=owned_abs)
-        else:
-            assert resolved_cxx is not None
-            ast = _run_clang_json_ast(resolved_cxx, src_path, args, cwd, context_label="template inventory")
-            tmpls, seen = _extract_templates_json_fallback(ast, owned_abs=owned_abs)
+        tu = _libclang_parse_tu(cindex, src_path, args, context_label="template inventory")
+        tmpls, seen = _extract_templates_libclang(cindex, tu, owned_abs=owned_abs)
         seen_owned.update(seen)
         for t in tmpls:
             key = (t["file"], t["name"], t["body_start"], t["body_start_col"], t["body_end"], t["body_end_col"])
@@ -802,6 +561,42 @@ def collect_templates_from_ccdb(
     return sorted(all_templates.values(), key=lambda x: (x["file"], x["decl_line"], x["decl_col"], x["name"]))
 
 
+def _collect_header_parse_flags(toks: list[str], out_flags: list[str]) -> None:
+    """Extract `-I`, `-isystem`, `-iquote`, and `-D` flags (separate or joined forms, N34)."""
+    i = 0
+    while i < len(toks):
+        tok = toks[i]
+        if tok in ("-I", "-isystem", "-iquote", "-D") and i + 1 < len(toks):
+            nxt = toks[i + 1]
+            if tok == "-D":
+                item = f"-D{nxt}"
+                if item not in out_flags:
+                    out_flags.append(item)
+            elif tok == "-I":
+                item = f"-I{nxt}"
+                if item not in out_flags:
+                    out_flags.append(item)
+            else:
+                # Preserve -isystem / -iquote as a two-token pair or -I fallback.
+                item = f"-I{nxt}"
+                if item not in out_flags:
+                    out_flags.append(item)
+            i += 2
+            continue
+        if tok.startswith(("-I", "-D")) and len(tok) > 2:
+            if tok not in out_flags:
+                out_flags.append(tok)
+        elif tok.startswith("-isystem") and len(tok) > len("-isystem"):
+            item = f"-I{tok[len('-isystem'):]}"
+            if item not in out_flags:
+                out_flags.append(item)
+        elif tok.startswith("-iquote") and len(tok) > len("-iquote"):
+            item = f"-I{tok[len('-iquote'):]}"
+            if item not in out_flags:
+                out_flags.append(item)
+        i += 1
+
+
 def collect_oot_from_project(
     *,
     ccdb_path: Path | None,
@@ -811,11 +606,9 @@ def collect_oot_from_project(
     std_flag: str,
     cxx_bin: str | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Extract DO-332 inheritance, virtual methods, and OOT hazards using libclang (with JSON fallback) (N1, N13, N20)."""
-    cindex = load_libclang()
+    """Extract DO-332 inheritance, virtual methods, and OOT hazards using libclang (N1, N13, N20, N32, N34)."""
+    cindex = _require_libclang("DO-332 AST inspection")
     resolved_cxx = cxx_bin or shutil.which("clang++-20") or shutil.which("clang++")
-    if cindex is None and not resolved_cxx:
-        raise RuntimeError("DO-332 AST inspection requires either python3-clang/libclang or clang++.")
 
     all_inh: dict[tuple[str, int, str], dict[str, Any]] = {}
     all_virt: dict[tuple[str, int, str], dict[str, Any]] = {}
@@ -823,14 +616,9 @@ def collect_oot_from_project(
     seen_owned: set[str] = set()
     include_flags: list[str] = []
 
-    def _inspect_tu(src_path: Path, args: list[str], cwd: Path) -> None:
-        if cindex is not None:
-            tu = _libclang_parse_tu(cindex, src_path, args, context_label="DO-332 AST")
-            inh, virt, haz, seen = _extract_oot_libclang(cindex, tu, owned_abs=owned_abs)
-        else:
-            assert resolved_cxx is not None
-            ast = _run_clang_json_ast(resolved_cxx, src_path, args, cwd, context_label="DO-332 AST")
-            inh, virt, haz, seen = _extract_oot_json_fallback(ast, owned_abs=owned_abs)
+    def _inspect_tu(src_path: Path, args: list[str], _cwd: Path) -> None:
+        tu = _libclang_parse_tu(cindex, src_path, args, context_label="DO-332 AST")
+        inh, virt, haz, seen = _extract_oot_libclang(cindex, tu, owned_abs=owned_abs)
         all_inh.update(inh)
         all_virt.update(virt)
         all_haz.update(haz)
@@ -846,14 +634,7 @@ def collect_oot_from_project(
                 continue
             parsed = ccdb_entry_to_parse_args(e, strip_no_exceptions=True, cxx_bin=resolved_cxx)
             if parsed is not None:
-                toks = parsed[1]
-                for i, tok in enumerate(toks):
-                    if tok.startswith(("-I", "-D")) and tok not in include_flags:
-                        include_flags.append(tok)
-                    elif tok in ("-I", "-isystem", "-D") and i + 1 < len(toks):
-                        pair = f"{tok}{toks[i + 1]}" if tok != "-isystem" else f"-I{toks[i + 1]}"
-                        if pair not in include_flags:
-                            include_flags.append(pair)
+                _collect_header_parse_flags(parsed[1], include_flags)
             fp = str(Path(f).resolve())
             if fp in owned_abs:
                 owned_tus.append(e)
@@ -872,7 +653,7 @@ def collect_oot_from_project(
             if parsed is not None:
                 _inspect_tu(*parsed)
 
-    # Parse any owned C++ header/source not yet seen in a TU directly with discovered -I flags.
+    # Parse any owned C++ header/source not yet seen in a TU directly with discovered -I/-D flags.
     root_res = root.resolve()
     inc_dir = root_res / "include"
     if inc_dir.is_dir() and f"-I{inc_dir}" not in include_flags:

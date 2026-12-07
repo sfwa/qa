@@ -180,7 +180,10 @@ def parse_callgraph_files(
         if short:
             name_to_titles.setdefault(short, []).append(title)
 
-    # Resolve declared indirect targets & external bounds; track unresolved calls (N9).
+    # Traverse the full call subgraph transitively reachable from owned project functions
+    # (including non-owned vendor/HAL functions compiled into the build) so unbounded indirect
+    # or external calls reached through vendor code are never silently ignored (N9, N26).
+    owned_titles = sorted(t for t, n in nodes.items() if n["is_owned"])
     indirect_calls: list[dict[str, Any]] = []
     unresolved_indirect: list[dict[str, Any]] = []
     external_calls: list[dict[str, Any]] = []
@@ -189,12 +192,15 @@ def parse_callgraph_files(
 
     seen_ind: set[tuple[str, str]] = set()
     seen_ext: set[tuple[str, str]] = set()
-    for src, elist in sorted(edges.items()):
+    reachable: set[str] = set(owned_titles)
+    worklist: list[str] = list(owned_titles)
+    idx_w = 0
+    while idx_w < len(worklist):
+        src = worklist[idx_w]
+        idx_w += 1
         src_node = nodes.get(src)
-        if src_node is not None and not src_node["is_owned"]:
-            continue
         caller_disp = src_node["name"] if src_node else src
-        for dst, elabel in elist:
+        for dst, elabel in edges.get(src, []):
             if dst == "__indirect_call":
                 k = (src, elabel)
                 if k in seen_ind:
@@ -210,6 +216,9 @@ def parse_callgraph_files(
                             for mt in dict.fromkeys(matched_titles):
                                 resolved_edges.setdefault(src, []).append((mt, f"indirect:{elabel}"))
                                 resolved_target_names.append(nodes[mt]["name"])
+                                if mt not in reachable:
+                                    reachable.add(mt)
+                                    worklist.append(mt)
                         elif _match_node_key(tgt, ext_bounds) is not None:
                             resolved_edges.setdefault(src, []).append((tgt, f"indirect_ext:{elabel}"))
                             resolved_target_names.append(tgt)
@@ -237,7 +246,11 @@ def parse_callgraph_files(
                     }
                     indirect_calls.append(rec)
                     unresolved_indirect.append(rec)
-            elif dst not in nodes:
+            elif dst in nodes:
+                if dst not in reachable:
+                    reachable.add(dst)
+                    worklist.append(dst)
+            else:
                 k = (src, dst)
                 if k in seen_ext:
                     continue
@@ -280,7 +293,6 @@ def parse_callgraph_files(
         stack_path.pop()
         state[u] = 2
 
-    owned_titles = sorted(t for t, n in nodes.items() if n["is_owned"])
     for t in owned_titles:
         if state.get(t, 0) == 0:
             _dfs_cycles(t)

@@ -735,7 +735,7 @@ def _export_llvm_cov_dir(
 
 
 def _template_span_matches(tmpl: dict[str, Any], span: tuple[int, int, int, int]) -> bool:
-    """Match an instantiated coverage function region `(r_ls, r_cs, r_le, r_ce)` to a template inventory entry (N14)."""
+    """Match an instantiated coverage function region `(r_ls, r_cs, r_le, r_ce)` to a template inventory entry (N14, N27)."""
     r_ls, r_cs, r_le, r_ce = span
     dline = int(tmpl.get("decl_line", 0))
     dcol = int(tmpl.get("decl_col", 0))
@@ -744,11 +744,18 @@ def _template_span_matches(tmpl: dict[str, Any], span: tuple[int, int, int, int]
     b2 = int(tmpl.get("body_end", b1))
     b2_col = int(tmpl.get("body_end_col", 0))
     if b1_col > 0 and b2_col > 0 and r_cs > 0 and r_ce > 0:
-        decl_pos = (dline, dcol if dcol > 0 else 1)
         body_start = (b1, b1_col)
-        body_end = (b2, b2_col + 1)
+        body_end = (b2, b2_col + 2)
         r_start = (r_ls, r_cs)
         r_end = (r_le, r_ce)
+        if r_end < body_start or r_start > body_end:
+            return False
+        # Out-of-line GCC spans start at the class qualifier before the method name (N27)
+        # while still containing the body start `{` and ending at/before body_end; same-line
+        # sibling methods (N14) remain disjoint because their body ranges do not overlap.
+        if r_start <= body_start <= r_end and r_end <= body_end:
+            return True
+        decl_pos = (dline, dcol if dcol > 0 else 1)
         return decl_pos <= r_start <= body_end and body_start <= r_end <= body_end
     return dline <= r_ls <= b2 and b1 <= r_le <= b2
 
@@ -785,14 +792,49 @@ def load_coverage_dir(
     # (e.g. band<int> vs band<float>) must EACH satisfy MC/DC in both the gate and the report.
     per_inst_raw: dict[tuple[str, str, int, int, int, int], list[bool]] = {}
     has_func_mcdc = False
+
+    # Per-instantiation branch aggregation (N30): aggregate strictly per
+    # (file, mangled_instantiation, branch_span, occurrence) from `functions[].branches` so
+    # Clang does not collapse template branches onto the best-tested instantiation.
+    per_inst_branches: dict[tuple[str, str, int, int, int, int, int], list[int]] = {}
+    has_func_branches = False
+
     for fn_entry in d0.get("functions") or []:
+        fnames = fn_entry.get("filenames") or []
+        mangled = str(fn_entry.get("name") or "<unknown>")
+
+        fn_branches = fn_entry.get("branches")
+        if isinstance(fn_branches, list) and fn_branches:
+            span_occ: dict[tuple[str, int, int, int, int], int] = {}
+            for br in fn_branches:
+                if not isinstance(br, list) or len(br) < 9:
+                    continue
+                kind = int(br[8])
+                if kind not in (4, 6):  # BranchRegion (4) or MCDCBranchRegion (6)
+                    continue
+                fid = int(br[6])
+                if not (0 <= fid < len(fnames)):
+                    continue
+                frel = normalize_rel_path(fnames[fid], manifest.root, source_roots)
+                if frel not in included_files:
+                    continue
+                has_func_branches = True
+                span_k = (frel, int(br[0]), int(br[1]), int(br[2]), int(br[3]))
+                occ = span_occ.get(span_k, 0)
+                span_occ[span_k] = occ + 1
+                bkey = (frel, mangled, span_k[1], span_k[2], span_k[3], span_k[4], occ)
+                tc, fc = int(br[4]), int(br[5])
+                if bkey not in per_inst_branches:
+                    per_inst_branches[bkey] = [tc, fc]
+                else:
+                    per_inst_branches[bkey][0] += tc
+                    per_inst_branches[bkey][1] += fc
+
         if not mcdc_enabled:
-            break
+            continue
         fn_recs = fn_entry.get("mcdc_records")
         if not isinstance(fn_recs, list) or not fn_recs:
             continue
-        fnames = fn_entry.get("filenames") or []
-        mangled = str(fn_entry.get("name") or "<unknown>")
         for rec in fn_recs:
             if not isinstance(rec, list) or len(rec) < 7 or not isinstance(rec[-1], list):
                 continue
@@ -809,6 +851,10 @@ def load_coverage_dir(
                 per_inst_raw[key] = conds
             elif len(per_inst_raw[key]) == len(conds):
                 per_inst_raw[key] = [a or b for a, b in zip(per_inst_raw[key], conds)]
+
+    per_inst_br_by_file: dict[str, list[list[int]]] = {}
+    for (frel, *_), counts in per_inst_branches.items():
+        per_inst_br_by_file.setdefault(frel, []).append(counts)
 
     demangled_map = _demangle_names([k[1] for k in per_inst_raw]) if per_inst_raw else {}
     per_inst_by_file: dict[str, list[dict[str, Any]]] = {}
@@ -833,6 +879,8 @@ def load_coverage_dir(
 
     total_mcdc_count = 0
     total_mcdc_covered = 0
+    total_br_count = 0
+    total_br_covered = 0
     used_file_records_mcdc = False
 
     for fentry in sorted(d0["files"], key=lambda x: normalize_rel_path(x["filename"], manifest.root, source_roots)):
@@ -887,6 +935,16 @@ def load_coverage_dir(
         else:
             file_mcdc = clean_metric(None)
 
+        if has_func_branches:
+            f_brs = per_inst_br_by_file.get(rel, [])
+            f_br_cnt = 2 * len(f_brs)
+            f_br_cov = sum((1 if tc > 0 else 0) + (1 if fc > 0 else 0) for tc, fc in f_brs)
+            file_branches = clean_metric({"count": f_br_cnt, "covered": f_br_cov})
+            total_br_count += f_br_cnt
+            total_br_covered += f_br_cov
+        else:
+            file_branches = clean_metric(fs.get("branches"))
+
         mcdc_decisions.extend(file_decisions)
 
         files_summary.append(
@@ -896,7 +954,7 @@ def load_coverage_dir(
                 "functions": clean_metric(fs.get("functions")),
                 "instantiations": clean_metric(fs.get("instantiations")),
                 "lines": clean_metric(fs.get("lines")),
-                "branches": clean_metric(fs.get("branches")),
+                "branches": file_branches,
                 "mcdc": file_mcdc,
                 "mcdc_decisions": summarize_mcdc_decisions(file_decisions),
             }
@@ -944,12 +1002,18 @@ def load_coverage_dir(
     else:
         totals_mcdc = clean_metric(None)
 
+    totals_branches = (
+        clean_metric({"count": total_br_count, "covered": total_br_covered})
+        if has_func_branches
+        else clean_metric(totals_raw.get("branches"))
+    )
+
     totals = {
         "regions": clean_metric(totals_raw.get("regions")),
         "functions": clean_metric(totals_raw.get("functions")),
         "instantiations": clean_metric(totals_raw.get("instantiations")),
         "lines": clean_metric(totals_raw.get("lines")),
-        "branches": clean_metric(totals_raw.get("branches")),
+        "branches": totals_branches,
         "mcdc": totals_mcdc,
     }
 
@@ -1045,7 +1109,11 @@ def render_markdown(summary: dict[str, Any]) -> str:
     lines.append(f"- **Test suite:** `{summary['suite']}`")
     lines.append(f"- **Compiler & tools:** `{summary['compiler']}` / `{summary['llvm_cov']}`")
     lines.append(f"- **Instrumentation flags:** `{inst_flags}`")
-    lines.append("- **Template MC/DC policy:** `per-instantiation` (every template instantiation must independently satisfy MC/DC)")
+    lines.append(
+        "- **Template coverage policy:** `per-instantiation` (every template instantiation must independently "
+        "satisfy decision/branch and MC/DC coverage; compile-time-only `constexpr` functions count as uncovered "
+        "unless called at runtime)"
+    )
     lines.append(f"- **Primary config:** `{summary['primary_config']}` — {primary['description']}")
     lines.append("- **Machine-readable snapshot:** [`docs/coverage_baseline.json`](coverage_baseline.json)")
     lines.append("")
@@ -1361,8 +1429,8 @@ def _export_gcc_gcov_dir(
 
     # Aggregated per-file maps (merging identical instantiations across multiple TUs/binaries,
     # while keeping distinct template instantiations separate by `function_name`, N11).
-    # lines: rel -> line_no -> execution_count
-    file_lines: dict[str, dict[int, int]] = {}
+    # lines: rel -> (fn_name, line_no) -> {count, seen_clean, tus_seen, has_branches}
+    file_lines: dict[str, dict[tuple[str, int], dict[str, Any]]] = {}
     # functions: rel -> mangled_name -> {demangled, start_line, start_col, end_line, end_col, count}
     file_funcs: dict[str, dict[str, dict[str, Any]]] = {}
     # branches: rel -> (fn_name, line_no, branch_idx) -> count
@@ -1423,8 +1491,17 @@ def _export_gcc_gcov_dir(
                 if lno <= 0:
                     continue
                 lcnt = int(ln.get("count", 0))
-                fl[lno] = fl.get(lno, 0) + lcnt
+                unexec_blk = bool(ln.get("unexecuted_block", False))
                 fn_name = str(ln.get("function_name") or "<global>")
+                lkey = (fn_name, lno)
+                l_info = fl.setdefault(
+                    lkey,
+                    {"count": 0, "seen_clean": False, "tus_seen": 0, "branch_count": 0},
+                )
+                l_info["count"] += lcnt
+                l_info["tus_seen"] += 1
+                if lcnt > 0 and not unexec_blk:
+                    l_info["seen_clean"] = True
 
                 b_idx = 0
                 for br in ln.get("branches") or []:
@@ -1433,6 +1510,8 @@ def _export_gcc_gcov_dir(
                     bkey = (fn_name, lno, b_idx)
                     fb[bkey] = fb.get(bkey, 0) + int(br.get("count", 0))
                     b_idx += 1
+                if b_idx > l_info["branch_count"]:
+                    l_info["branch_count"] = b_idx
 
                 if mcdc:
                     for c_idx, cond in enumerate(ln.get("conditions") or []):
@@ -1470,8 +1549,22 @@ def _export_gcc_gcov_dir(
         fb = file_branches.get(rel, {})
         fc = file_conds.get(rel, {})
 
-        l_cnt = len(fl)
-        l_cov = sum(1 for c in fl.values() if c > 0)
+        # A source line is covered under GCC only if EVERY function/template instantiation on that line
+        # executed all of its blocks (handling multi-TU inline functions whose branches merge across TUs, N28).
+        line_inst_status: dict[int, list[bool]] = {}
+        for (fn_name, lno), info in fl.items():
+            if info["count"] <= 0:
+                inst_cov = False
+            elif info["seen_clean"]:
+                inst_cov = True
+            elif info["tus_seen"] > 1 and info["branch_count"] > 0:
+                inst_cov = all(fb.get((fn_name, lno, bi), 0) > 0 for bi in range(info["branch_count"]))
+            else:
+                inst_cov = False
+            line_inst_status.setdefault(lno, []).append(inst_cov)
+
+        l_cnt = len(line_inst_status)
+        l_cov = sum(1 for statuses in line_inst_status.values() if statuses and all(statuses))
         # Group functions by (start_line, start_col) for `functions` vs individual `instantiations`.
         fn_locs: dict[tuple[int, int], int] = {}
         for fobj in ff.values():
@@ -1625,6 +1718,39 @@ def _export_gcc_gcov_dir(
     return gcov_ver
 
 
+def _clean_stale_cmake_cache(
+    build_dir: Path,
+    *,
+    expected_c: str | None,
+    expected_cxx: str | None,
+) -> None:
+    """Remove CMakeCache.txt and CMakeFiles when switching compilers so CMake does not drop coverage flags (N36)."""
+    cache_path = build_dir / "CMakeCache.txt"
+    if not cache_path.is_file():
+        return
+    cache = parse_cmake_cache(cache_path)
+
+    def _same_tool(cached: str | None, expected: str | None) -> bool:
+        if not cached or not expected:
+            return True
+        try:
+            return Path(cached).resolve() == Path(expected).resolve()
+        except OSError:
+            return cached == expected
+
+    c_mismatch = not _same_tool(cache.get("CMAKE_C_COMPILER"), expected_c)
+    cxx_mismatch = not _same_tool(cache.get("CMAKE_CXX_COMPILER"), expected_cxx)
+    if c_mismatch or cxx_mismatch:
+        print(f"[COV] Compiler changed in {build_dir}; clearing stale CMake cache to preserve coverage flags.")
+        try:
+            cache_path.unlink()
+        except OSError:
+            pass
+        cmf = build_dir / "CMakeFiles"
+        if cmf.is_dir():
+            shutil.rmtree(cmf, ignore_errors=True)
+
+
 def _run_single_config_build(
     manifest: Manifest,
     entry: CoverageMatrixEntry,
@@ -1638,11 +1764,13 @@ def _run_single_config_build(
     mcdc: bool,
     no_html: bool,
     extra_cmake_args: list[str],
+    parallel_jobs: int | None = None,
 ) -> tuple[Path, str, str]:
     cov_cfg = manifest.coverage
     cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
     if cmake_bin is None:
         raise RuntimeError(f"CMake executable not found: {cmake!r}")
+    jobs = str(parallel_jobs or cov_cfg.parallel_jobs or os.cpu_count() or 2)
 
     if toolchain == "gcc":
         # Auto-pick gcc-14/g++-14 if caller left the default clang compiler names.
@@ -1672,6 +1800,8 @@ def _run_single_config_build(
         if mcdc:
             cov_flags += " -fcondition-coverage"
 
+        _clean_stale_cmake_cache(build_dir, expected_c=cc_bin, expected_cxx=cxx_bin)
+
         # Clean stale .gcda files from prior runs in build_dir before executing tests.
         if build_dir.exists():
             for old_gcda in build_dir.rglob("*.gcda"):
@@ -1689,9 +1819,11 @@ def _run_single_config_build(
             "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
             "-DCMAKE_BUILD_TYPE=Debug",
         ]
-        if manifest.project.has_c and cc_bin:
+        # Always pass both C and C++ compilers when available so subprojects calling `project(foo)`
+        # without `LANGUAGES CXX` never pick a mismatched compiler (N29).
+        if cc_bin:
             cfg_cmd.extend([f"-DCMAKE_C_COMPILER={cc_bin}", f"-DCMAKE_C_FLAGS={cov_flags}"])
-        if manifest.project.has_cpp and cxx_bin:
+        if cxx_bin:
             cfg_cmd.extend([f"-DCMAKE_CXX_COMPILER={cxx_bin}", f"-DCMAKE_CXX_FLAGS={cov_flags}"])
         cfg_cmd.extend(
             [
@@ -1704,7 +1836,6 @@ def _run_single_config_build(
         )
         _run(cfg_cmd, capture=False)
 
-        jobs = str(os.cpu_count() or 2)
         if cov_cfg.runner == "executable_target":
             assert cov_cfg.target is not None
             _run([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], capture=False)
@@ -1745,12 +1876,8 @@ def _run_single_config_build(
         return cov_dir, compiler_ver, gcov_ver
 
     # Default Clang source-based coverage toolchain
-    cc_bin = shutil.which(cc) or (cc if Path(cc).is_file() else None)
-    cxx_bin = shutil.which(cxx) or (cxx if Path(cxx).is_file() else None)
-    if manifest.project.has_c and cc_bin is None:
-        cc_bin = shutil.which("clang")
-    if manifest.project.has_cpp and cxx_bin is None:
-        cxx_bin = shutil.which("clang++")
+    cc_bin = shutil.which(cc) or (cc if Path(cc).is_file() else None) or shutil.which("clang")
+    cxx_bin = shutil.which(cxx) or (cxx if Path(cxx).is_file() else None) or shutil.which("clang++")
     if manifest.project.has_c and cc_bin is None:
         raise RuntimeError(f"Clang C compiler not found: {cc!r}")
     if manifest.project.has_cpp and cxx_bin is None:
@@ -1777,6 +1904,8 @@ def _run_single_config_build(
     if mcdc:
         cov_flags += " -fcoverage-mcdc"
 
+    _clean_stale_cmake_cache(build_dir, expected_c=cc_bin, expected_cxx=cxx_bin)
+
     cfg_cmd = [
         cmake_bin,
         "-S",
@@ -1785,9 +1914,11 @@ def _run_single_config_build(
         str(build_dir),
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     ]
-    if manifest.project.has_c and cc_bin:
+    # Always pass both C and C++ Clang compilers when installed so subprojects calling `project(unittest)`
+    # without `LANGUAGES CXX` do not probe GCC with Clang's `-fprofile-instr-generate` link flag (N29).
+    if cc_bin:
         cfg_cmd.append(f"-DCMAKE_C_COMPILER={cc_bin}")
-    if manifest.project.has_cpp and cxx_bin:
+    if cxx_bin:
         cfg_cmd.append(f"-DCMAKE_CXX_COMPILER={cxx_bin}")
 
     if cov_cfg.runner == "cmake_target":
@@ -1801,7 +1932,7 @@ def _run_single_config_build(
         )
         _run(cfg_cmd, capture=False)
         assert cov_cfg.target is not None
-        _run([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target], capture=False)
+        _run([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], capture=False)
         cov_dir = build_dir / "coverage"
         if manifest.project.has_cpp and cov_cfg.check_uninstantiated_templates and cxx_bin:
             _collect_template_inventory(manifest, build_dir=build_dir, cov_dir=cov_dir, cxx_bin=cxx_bin)
@@ -1809,9 +1940,9 @@ def _run_single_config_build(
 
     # `executable_target` or `ctest`: sfwa-qa injects coverage flags and orchestrates llvm-cov directly.
     cfg_cmd.append("-DCMAKE_BUILD_TYPE=Debug")
-    if manifest.project.has_c:
+    if cc_bin:
         cfg_cmd.append(f"-DCMAKE_C_FLAGS={cov_flags}")
-    if manifest.project.has_cpp:
+    if cxx_bin:
         cfg_cmd.append(f"-DCMAKE_CXX_FLAGS={cov_flags}")
     cfg_cmd.extend(
         [
@@ -1824,7 +1955,6 @@ def _run_single_config_build(
     )
     _run(cfg_cmd, capture=False)
 
-    jobs = str(os.cpu_count() or 2)
     cov_dir = build_dir / "coverage"
     profraw_dir = cov_dir / "profraw"
     if profraw_dir.exists():
@@ -1902,6 +2032,7 @@ def run_coverage(
     cc: str = "clang-20",
     cxx: str = "clang++-20",
     toolchain: str | None = None,
+    parallel_jobs: int | None = None,
     no_mcdc: bool = False,
     no_html: bool = False,
     extra_cmake_args: list[str] | None = None,
@@ -2018,7 +2149,8 @@ def run_coverage(
             if build_dir is not None:
                 bdir = build_dir.resolve() if len(selected) == 1 else (build_dir.resolve() / entry.name)
             else:
-                bdir = (manifest.root / f"build-coverage-{entry.name}").resolve()
+                tc_tag = "gcc-" if eff_toolchain == "gcc" else ""
+                bdir = (manifest.root / f"build-coverage-{tc_tag}{entry.name}").resolve()
             cov_dir, c_ver, lc_ver = _run_single_config_build(
                 manifest,
                 entry,
@@ -2031,6 +2163,7 @@ def run_coverage(
                 mcdc=mcdc_requested,
                 no_html=no_html,
                 extra_cmake_args=extra_cmake_args or [],
+                parallel_jobs=parallel_jobs,
             )
             cov_dirs_written.append(cov_dir)
             metadata = load_coverage_metadata(cov_dir)

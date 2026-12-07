@@ -1675,51 +1675,16 @@ def _has_gcc14_mcdc() -> bool:
 class PR6ReviewRegressionTests(unittest.TestCase):
     """Regression tests for every PR #6 review finding (N1-N23) and Codex PR comment."""
 
-    def test_n1_n14_n20_template_inventory_same_line_fail_closed_and_json_delta_order(self) -> None:
-        from sfwa_qa.clang_ast import (
-            _extract_templates_json_fallback,
-            collect_templates_from_ccdb,
-        )
+    def test_n1_n14_n20_template_inventory_same_line_and_fail_closed(self) -> None:
+        from sfwa_qa.clang_ast import collect_templates_from_ccdb
 
-        # N20: verify Clang JSON AST delta-location tracking follows Clang print order
-        # (loc -> range.begin -> range.end -> inner, spellingLoc before expansionLoc).
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             inc = root / "include"
             inc.mkdir()
             hdr = inc / "same_line.hpp"
             hdr.write_text("// stub\n", encoding="utf-8")
-            other = root / "other.hpp"
-            other.write_text("// other\n", encoding="utf-8")
-            fake_ast = {
-                "kind": "TranslationUnitDecl",
-                "inner": [
-                    {
-                        "kind": "FunctionTemplateDecl",
-                        "name": "macro_tpl",
-                        "loc": {"spellingLoc": {"file": str(other), "line": 99, "col": 1}, "expansionLoc": {"file": str(hdr), "line": 4, "col": 10}},
-                        "range": {"begin": {"line": 4, "col": 1}, "end": {"line": 4, "col": 40}},
-                        "inner": [
-                            {
-                                "kind": "FunctionDecl",
-                                "name": "macro_tpl",
-                                "loc": {"line": 4, "col": 10},
-                                "range": {"begin": {"line": 4, "col": 1}, "end": {"line": 4, "col": 40}},
-                                "inner": [
-                                    {"kind": "CompoundStmt", "range": {"begin": {"line": 4, "col": 25}, "end": {"line": 4, "col": 40}}},
-                                ],
-                            }
-                        ],
-                    }
-                ],
-            }
             owned_abs = {str(hdr.resolve()): "include/same_line.hpp"}
-            found, seen_files = _extract_templates_json_fallback(fake_ast, owned_abs=owned_abs)
-            self.assertEqual(len(found), 1)
-            self.assertIn("include/same_line.hpp", seen_files)
-            self.assertEqual(found[0]["file"], "include/same_line.hpp")
-            self.assertEqual(found[0]["decl_col"], 10)
-            self.assertEqual(found[0]["body_start_col"], 25)
 
             # N1: missing compile_commands.json MUST fail closed (RuntimeError), never return empty.
             with self.assertRaises(RuntimeError):
@@ -1825,6 +1790,11 @@ class PR6ReviewRegressionTests(unittest.TestCase):
         for line in docker_runs:
             self.assertIn("--user", line, f"docker run missing --user: {line}")
             self.assertIn("HOME=/tmp", line, f"docker run missing HOME=/tmp: {line}")
+        # S5: ci.yml calls reusable embedded-qa.yml directly on the committed ci_sample fixture
+        self.assertIn("uses: ./.github/workflows/embedded-qa.yml", ci_txt)
+        self.assertIn("tests/fixtures/ci_sample/.sfwa-qa.toml", ci_txt)
+        self.assertTrue((QA_ROOT / "tests" / "fixtures" / "ci_sample" / ".sfwa-qa.toml").is_file())
+        self.assertIn("coverage_jobs:", emb)
 
         # N12 & N1: Dockerfile uses snapshot.ubuntu.com and pins libclang1-20 + python3-clang-20
         df = (QA_ROOT / "Dockerfile").read_text(encoding="utf-8")
@@ -1989,6 +1959,7 @@ class PR6ReviewRegressionTests(unittest.TestCase):
                 '  "version": "2.1.0",\n'
                 '  "runs": [{\n'
                 '    "tool": {"driver": {"name": "MockMISRA", "version": "2026.1"}},\n'
+                '    "artifacts": [{"location": {"uri": "src/lib.cpp"}}],\n'
                 '    "results": [{\n'
                 '      "ruleId": "MISRA-CPP-2023-6.4.1",\n'
                 '      "level": "error",\n'
@@ -2654,6 +2625,842 @@ class PR6ReviewRegressionTests(unittest.TestCase):
         self.assertNotIn("100.00%", _fmt_metric(m))
         self.assertIn("99.99%", _fmt_compact(m))
         self.assertNotIn("100.00%", _fmt_compact(m))
+
+
+class PR6ReReviewRegressionTests(unittest.TestCase):
+    """Regression tests for every PR #6 re-review finding (N24-N36), constexpr policy, and --jobs."""
+
+    def test_n24_mixed_c_cpp_header_classification_and_unincluded_h_language(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            # Pure-C header included only by src/a.c
+            (root / "include" / "c_api.h").write_text(
+                "#ifndef C_API_H\n"
+                "#define C_API_H\n"
+                "#include <stdint.h>\n"
+                "int32_t c_add(int32_t a, int32_t b);\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "a.c").write_text(
+                '#include "c_api.h"\n'
+                "int32_t c_add(int32_t a, int32_t b) {\n"
+                "    return a + b;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            # C++ header named `.h` included ONLY by src/b.cpp (must NOT be probed as C by cppcheck!)
+            (root / "include" / "widget.h").write_text(
+                "#ifndef WIDGET_H\n"
+                "#define WIDGET_H\n"
+                "#include <cstdint>\n"
+                "namespace mixh {\n"
+                "class Widget {\n"
+                "  public:\n"
+                "    explicit Widget(std::int32_t v) noexcept : val_(v) {}\n"
+                "    std::int32_t value() const noexcept { return val_; }\n"
+                "  private:\n"
+                "    std::int32_t val_;\n"
+                "};\n"
+                "}  // namespace mixh\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "b.cpp").write_text(
+                '#include "widget.h"\n'
+                "std::int32_t use_widget(std::int32_t v) noexcept {\n"
+                "    const mixh::Widget w(v);\n"
+                "    return w.value();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n24 LANGUAGES C CXX)\n"
+                "add_library(demo_c STATIC src/a.c)\n"
+                "target_include_directories(demo_c PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)\n"
+                "target_compile_features(demo_c PUBLIC c_std_99)\n"
+                "add_library(demo_cpp STATIC src/b.cpp)\n"
+                "target_include_directories(demo_cpp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)\n"
+                "target_compile_features(demo_cpp PUBLIC cxx_std_17)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n24"\nlanguages = ["c99", "c++17"]\n'
+                'sources = ["include/**/*.h", "src/**/*.c", "src/**/*.cpp"]\n'
+                '[misra]\nenabled = true\nmode = "strict"\nc_standard = "c2012"\n'
+                'cpp_standard = "clang-tidy-safety"\n',
+                encoding="utf-8",
+            )
+            out_dir = root / "misra-out"
+            rc = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n24"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc, 0, (out_dir / "misra.json").read_text(encoding="utf-8"))
+            rep = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["mapped_sources_missing"], [])
+            self.assertEqual(rep["undeviated_count"], 0)
+
+            # Unincluded C++ `.h` header succeeds when `unincluded_h_language = "cpp"`.
+            (root / "include" / "orphan_cpp.h").write_text(
+                "#ifndef ORPHAN_CPP_H\n"
+                "#define ORPHAN_CPP_H\n"
+                "#include <cstdint>\n"
+                "namespace orph {\n"
+                "struct Box { std::int32_t x{0}; };\n"
+                "}  // namespace orph\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8") + 'unincluded_h_language = "cpp"\n',
+                encoding="utf-8",
+            )
+            rc2 = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n24"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc2, 0, (out_dir / "misra.json").read_text(encoding="utf-8"))
+
+    def test_n25_external_checker_unmapped_paths_prefix_map_execution_status_and_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "a.c").write_text("int fn_a(int x) { return x + 1; }\n", encoding="utf-8")
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n25 LANGUAGES C)\n"
+                "add_library(demo_n25 STATIC src/a.c)\n",
+                encoding="utf-8",
+            )
+            _git_init_and_commit(root)
+
+            # Helper script emits a configurable SARIF payload and exits 0.
+            emit_py = root / "emit.py"
+            emit_py.write_text(
+                "import json, sys\n"
+                "mode, out = sys.argv[1], sys.argv[2]\n"
+                "sarif = {'version': '2.1.0', 'runs': [{\n"
+                "  'tool': {'driver': {'name': 'ExtMISRA', 'version': '2026.2'}},\n"
+                "  'invocations': [{'executionSuccessful': mode != 'exec_fail'}],\n"
+                "  'artifacts': [] if mode == 'no_artifacts' else [{'location': {'uri': 'file:///work/src/a.c'}}],\n"
+                "  'results': [] if mode in ('exec_fail', 'no_artifacts', 'clean') else [\n"
+                "    {'ruleId': 'MISRA-C-2012-14.4', 'level': 'error', 'message': {'text': 'f1'},\n"
+                "     'locations': [{'physicalLocation': {'artifactLocation': {'uri': 'file:///work/src/a.c'}, 'region': {'startLine': 1}}}]},\n"
+                "    {'ruleId': 'MISRA-C-2012-15.5', 'level': 'warning', 'message': {'text': 'f2'},\n"
+                "     'locations': [{'physicalLocation': {'artifactLocation': {'uri': 'file:///work/src/a.c'}, 'region': {'startLine': 1}}}]}\n"
+                "  ],\n"
+                "}]}\n"
+                "open(out, 'w', encoding='utf-8').write(json.dumps(sarif))\n",
+                encoding="utf-8",
+            )
+            sarif_out = root / "ext_c.sarif"
+            manifest = root / ".sfwa-qa.toml"
+            out_dir = root / "misra-out"
+
+            def _write_manifest(mode: str, with_map: bool = False) -> None:
+                cmd = json.dumps([sys.executable, str(emit_py), mode, str(sarif_out)])
+                extra = '\n[misra.external_path_prefix_map]\n"/work" = ""\n' if with_map else ""
+                manifest.write_text(
+                    'schema_version = 1\n'
+                    '[project]\nname = "sfwa/demo-n25"\nlanguages = ["c11"]\nsources = ["src/**/*.c"]\n'
+                    '[misra]\nenabled = true\nmode = "strict"\nc_standard = "external-c2012"\ncpp_standard = "none"\n'
+                    f'external_c_checker = {cmd}\nexternal_c_sarif = "{sarif_out.name}"\n'
+                    + extra,
+                    encoding="utf-8",
+                )
+
+            # 1) Unmapped `file:///work/src/a.c` findings with exit 0 MUST FAIL CLOSED (never silently dropped!).
+            _write_manifest("findings", with_map=False)
+            rc_unmapped = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n25"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_unmapped, 1)
+            rep1 = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertFalse(rep1["analyzers"]["external_c"]["completed"])
+            self.assertIn("could not be mapped", "\n".join(rep1["errors"]))
+
+            # 2) With external_path_prefix_map, BOTH findings resolve and fail strict mode with undeviated_count == 2!
+            _write_manifest("findings", with_map=True)
+            rc_mapped = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n25"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_mapped, 1)
+            rep2 = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep2["analyzers"]["external_c"]["completed"])
+            self.assertEqual(rep2["undeviated_count"], 2)
+
+            # 3) SARIF invocations[].executionSuccessful == false MUST FAIL CLOSED!
+            _write_manifest("exec_fail", with_map=True)
+            rc_ef = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n25"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_ef, 1)
+            rep3 = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertIn("executionSuccessful=false", "\n".join(rep3["errors"]))
+
+            # 4) Empty SARIF `artifacts: []` MUST FAIL mapped_sources_missing (never faked from `sources`)!
+            _write_manifest("no_artifacts", with_map=True)
+            rc_na = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n25"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_na, 1)
+            rep4 = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertIn("src/a.c", rep4["mapped_sources_missing"])
+
+            # 5) Clean SARIF with `artifacts` mapped via prefix_map -> PASSES with files_analyzed == 1!
+            _write_manifest("clean", with_map=True)
+            rc_ok = cli_main(["--manifest", str(manifest), "misra", "--build-dir", str(root / "b-n25"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_ok, 0)
+            rep5 = json.loads((out_dir / "misra.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep5["analyzers"]["external_c"]["files_analyzed"], 1)
+
+    def test_n26_resources_unbounded_calls_through_vendor_code_outside_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "vendor").mkdir()
+            (root / "vendor" / "hal.h").write_text(
+                "#ifndef HAL_H\n#define HAL_H\n#include <stddef.h>\n"
+                "void hal_send(void (*cb)(void), void *dst, const void *src, size_t n);\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            # Vendor HAL compiled into the build, OUTSIDE [project].sources, calls memcpy + function pointer!
+            (root / "vendor" / "hal.c").write_text(
+                '#include "hal.h"\n#include <string.h>\n'
+                "__attribute__((noinline)) void hal_send(void (*cb)(void), void *dst, const void *src, size_t n) {\n"
+                "    volatile unsigned char tmp[64];\n"
+                "    memcpy(dst, src, n);\n"
+                "    tmp[0] = ((const unsigned char *)src)[0];\n"
+                "    if (cb != NULL) { cb(); }\n"
+                "    (void)tmp[0];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "app.c").write_text(
+                '#include "hal.h"\n'
+                "__attribute__((noinline)) void cb_impl(void) { volatile int k = 1; (void)k; }\n"
+                "__attribute__((noinline)) void app_step(void (*cb)(void), void *dst, const void *src, size_t n) {\n"
+                "    volatile int local[16];\n"
+                "    local[0] = (int)n;\n"
+                "    hal_send(cb, dst, src, n);\n"
+                "    (void)local[0];\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n26 LANGUAGES C)\n"
+                "add_library(demo_n26 STATIC src/app.c vendor/hal.c)\n"
+                "target_include_directories(demo_n26 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vendor)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n26"\nlanguages = ["c11"]\nsources = ["src/**/*.c"]\n'
+                '[embedded]\nenabled = true\nname = "cortex-m7"\n'
+                'c_flags = "-mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -O2"\n'
+                '[resources]\nenabled = true\nmax_call_path_stack_bytes = 2048\nforbid_unbounded_calls = true\n',
+                encoding="utf-8",
+            )
+            out_dir = root / "res-out"
+            rc_fail = cli_main(["--manifest", str(manifest), "resources", "--build-dir", str(root / "b-n26"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_fail, 1)
+            rep1 = json.loads((out_dir / "resources.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep1["callgraph_summary"]["is_lower_bound"])
+            vtxt = "\n".join(rep1["budget_violations"])
+            self.assertIn("hal_send", vtxt)
+            self.assertIn("Unbounded indirect call", vtxt)
+            self.assertIn("memcpy", vtxt)
+
+            # Declaring bounds for hal_send's indirect target and memcpy resolves is_lower_bound -> PASS!
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8")
+                + '\n[resources.indirect_call_targets]\nhal_send = ["cb_impl"]\n'
+                + '\n[resources.external_stack_bounds]\nmemcpy = 64\n',
+                encoding="utf-8",
+            )
+            rc_ok = cli_main(["--manifest", str(manifest), "resources", "--build-dir", str(root / "b-n26"), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_ok, 0)
+            rep2 = json.loads((out_dir / "resources.json").read_text(encoding="utf-8"))
+            self.assertFalse(rep2["callgraph_summary"]["is_lower_bound"])
+
+    @unittest.skipUnless(_has_gcc14_mcdc(), "requires gcc-14 / gcov-14 with -fcondition-coverage")
+    def test_n27_n14_gcc_out_of_line_template_and_same_line_sibling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "tests").mkdir()
+            (root / "include" / "box.hpp").write_text(
+                "#ifndef BOX_HPP\n"
+                "#define BOX_HPP\n"
+                "template <typename T>\n"
+                "struct Box {\n"
+                "    T v;\n"
+                "    T get() const;\n"
+                "};\n"
+                "template <typename T>\n"
+                "T Box<T>::get() const {\n"
+                "    return v;\n"
+                "}\n"
+                "template <typename T>\n"
+                "struct Pair {\n"
+                "    static T a(T x) { return x + 1; } static T b(T x) { return x + 2; }\n"
+                "};\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            # Call Box<int>::get() and Pair<int>::a(), leaving same-line Pair<int>::b() uninstantiated!
+            (root / "tests" / "test_box.cpp").write_text(
+                '#include "box.hpp"\n'
+                "int main() {\n"
+                "    Box<int> bx{7};\n"
+                "    return (bx.get() == 7 && Pair<int>::a(1) == 2) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n27 LANGUAGES CXX)\n"
+                "enable_testing()\n"
+                "add_executable(test_box tests/test_box.cpp)\n"
+                "target_include_directories(test_box PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)\n"
+                "target_compile_features(test_box PRIVATE cxx_std_17)\n"
+                "add_test(NAME test_box COMMAND test_box)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n27"\nlanguages = ["c++17"]\nsources = ["include/**/*.hpp"]\n'
+                '[coverage]\nrunner = "ctest"\ntoolchain = "gcc"\n'
+                'min_region = 0.0\nmin_line = 100.0\nmin_branch = 100.0\nmin_mcdc = 100.0\n'
+                'check_uninstantiated_templates = true\n',
+                encoding="utf-8",
+            )
+            bdir = root / "b-n27-gcc"
+            rc_fail = cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "gcc", "--build-dir", str(bdir), "--no-html", "--no-check-baseline"])
+            self.assertEqual(rc_fail, 1)
+            res = json.loads((bdir / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            uninst_names = [u["name"] for u in res["uninstantiated_templates"]["default"]]
+            # Out-of-line Box::get MUST NOT be flagged as uninstantiated (N27), while Pair::b MUST be flagged (N14)!
+            self.assertFalse(any("get" in n for n in uninst_names), f"False uninstantiated Box::get: {uninst_names}")
+            self.assertTrue(any("b" in n for n in uninst_names), f"Expected Pair::b uninstantiated: {uninst_names}")
+
+            # Calling Pair<int>::b() too -> PASSES under GCC with check_uninstantiated_templates = true!
+            (root / "tests" / "test_box.cpp").write_text(
+                '#include "box.hpp"\n'
+                "int main() {\n"
+                "    Box<int> bx{7};\n"
+                "    return (bx.get() == 7 && Pair<int>::a(1) == 2 && Pair<int>::b(1) == 3) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            rc_pass = cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "gcc", "--build-dir", str(bdir), "--no-html", "--no-check-baseline"])
+            self.assertEqual(rc_pass, 0)
+
+    @unittest.skipUnless(_has_gcc14_mcdc(), "requires gcc-14 / gcov-14 with -fcondition-coverage")
+    def test_n28_gcc_single_line_unexecuted_block_fails_statement_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "src" / "oneline.c").write_text(
+                "int sign_one_line(int x) {\n"
+                "    int r = 0;\n"
+                "    if (x > 0) { r = 1; } else { r = -1; }\n"
+                "    return r;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_one.c").write_text(
+                "int sign_one_line(int x);\n"
+                "int main(void) { return sign_one_line(5) == 1 ? 0 : 1; }\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n28 LANGUAGES C)\n"
+                "enable_testing()\n"
+                "add_library(demo_n28 STATIC src/oneline.c)\n"
+                "add_executable(test_one tests/test_one.c)\n"
+                "target_link_libraries(test_one PRIVATE demo_n28)\n"
+                "add_test(NAME test_one COMMAND test_one)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            # DAL C statement-only gate (min_branch=0, min_mcdc=0, min_region=0, min_line=100)
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n28"\nlanguages = ["c11"]\nsources = ["src/**/*.c"]\n'
+                '[coverage]\nrunner = "ctest"\ntoolchain = "gcc"\n'
+                'min_region = 0.0\nmin_line = 100.0\nmin_branch = 0.0\nmin_mcdc = 0.0\n',
+                encoding="utf-8",
+            )
+            bdir = root / "b-n28"
+            rc_fail = cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "gcc", "--build-dir", str(bdir), "--no-html", "--no-check-baseline"])
+            self.assertEqual(rc_fail, 1)
+            res_f = json.loads((bdir / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(res_f["configs"]["default"]["totals"]["lines"]["missed"], 1)
+
+            # Exercising both single-line blocks -> PASSES!
+            (root / "tests" / "test_one.c").write_text(
+                "int sign_one_line(int x);\n"
+                "int main(void) { return (sign_one_line(5) == 1 && sign_one_line(-2) == -1) ? 0 : 1; }\n",
+                encoding="utf-8",
+            )
+            rc_ok = cli_main(["--manifest", str(manifest), "coverage", "--toolchain", "gcc", "--build-dir", str(bdir), "--no-html", "--no-check-baseline"])
+            self.assertEqual(rc_ok, 0)
+
+    def test_n29_clang_coverage_configures_when_cmake_enables_c_on_cpp_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "tests").mkdir()
+            (root / "include" / "math_u.hpp").write_text(
+                "#ifndef MATH_U_HPP\n#define MATH_U_HPP\n"
+                "inline int inc_u(int x) noexcept { return x + 1; }\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_u.cpp").write_text(
+                '#include "math_u.hpp"\nint main() { return inc_u(2) == 3 ? 0 : 1; }\n',
+                encoding="utf-8",
+            )
+            # Deliberately call `project(demo_n29)` WITHOUT `LANGUAGES CXX` (enables C as well, like sfwa/ukf!).
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n29)\n"
+                "enable_testing()\n"
+                "add_executable(test_u tests/test_u.cpp)\n"
+                "target_include_directories(test_u PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)\n"
+                "target_compile_features(test_u PRIVATE cxx_std_17)\n"
+                "add_test(NAME test_u COMMAND test_u)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n29"\nlanguages = ["c++17"]\nsources = ["include/**/*.hpp"]\n'
+                '[coverage]\nrunner = "ctest"\nmin_region = 100.0\nmin_line = 100.0\nmin_branch = 100.0\nmin_mcdc = 100.0\n',
+                encoding="utf-8",
+            )
+            rc = cli_main(["--manifest", str(manifest), "coverage", "--build-dir", str(root / "b-n29"), "--no-html", "--no-check-baseline"])
+            self.assertEqual(rc, 0)
+
+    def test_n30_template_branch_coverage_per_instantiation_clang_and_gcc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "tests").mkdir()
+            (root / "include" / "sel.hpp").write_text(
+                "#ifndef SEL_HPP\n"
+                "#define SEL_HPP\n"
+                "template <typename T>\n"
+                "T sel(T x) noexcept {\n"
+                "    if (x > T(0)) {\n"
+                "        return x;\n"
+                "    }\n"
+                "    return T(0);\n"
+                "}\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            # sel<int> covers T & F, sel<float> covers ONLY T -> 3/4 branches (75%) under BOTH toolchains!
+            (root / "tests" / "test_sel.cpp").write_text(
+                '#include "sel.hpp"\n'
+                "int main() {\n"
+                "    if (sel<int>(5) != 5) return 1;\n"
+                "    if (sel<int>(-1) != 0) return 2;\n"
+                "    if (sel<float>(3.0f) != 3.0f) return 3;\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n30 LANGUAGES CXX)\n"
+                "enable_testing()\n"
+                "add_executable(test_sel tests/test_sel.cpp)\n"
+                "target_include_directories(test_sel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)\n"
+                "target_compile_features(test_sel PRIVATE cxx_std_17)\n"
+                "add_test(NAME test_sel COMMAND test_sel)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n30"\nlanguages = ["c++17"]\nsources = ["include/**/*.hpp"]\n'
+                '[coverage]\nrunner = "ctest"\nmin_region = 0.0\nmin_line = 0.0\nmin_branch = 100.0\nmin_mcdc = 100.0\n',
+                encoding="utf-8",
+            )
+            toolchains = ["clang"] + (["gcc"] if _has_gcc14_mcdc() else [])
+            for tc in toolchains:
+                bdir = root / f"b-n30-{tc}"
+                rc_fail = cli_main(["--manifest", str(manifest), "coverage", "--toolchain", tc, "--build-dir", str(bdir), "--no-html", "--no-check-baseline"])
+                self.assertEqual(rc_fail, 1, f"{tc} should fail when sel<float> false branch is uncovered")
+                res_f = json.loads((bdir / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                br = res_f["configs"]["default"]["totals"]["branches"]
+                self.assertEqual((br["covered"], br["count"], br["missed"]), (3, 4, 1), f"{tc} branches={br}")
+
+            # Covering sel<float>(-1.0f) too -> PASSES 4/4 under BOTH toolchains!
+            (root / "tests" / "test_sel.cpp").write_text(
+                '#include "sel.hpp"\n'
+                "int main() {\n"
+                "    if (sel<int>(5) != 5) return 1;\n"
+                "    if (sel<int>(-1) != 0) return 2;\n"
+                "    if (sel<float>(3.0f) != 3.0f) return 3;\n"
+                "    if (sel<float>(-1.0f) != 0.0f) return 4;\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            for tc in toolchains:
+                bdir = root / f"b-n30-{tc}"
+                rc_ok = cli_main(["--manifest", str(manifest), "coverage", "--toolchain", tc, "--build-dir", str(bdir), "--no-html", "--no-check-baseline"])
+                self.assertEqual(rc_ok, 0, f"{tc} should pass when both instantiations cover all branches")
+                res_p = json.loads((bdir / "coverage" / "coverage_result.json").read_text(encoding="utf-8"))
+                br = res_p["configs"]["default"]["totals"]["branches"]
+                self.assertEqual((br["covered"], br["count"], br["missed"]), (4, 4, 0), f"{tc} branches={br}")
+
+    def test_constexpr_compile_time_only_counts_uncovered_clang_and_gcc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "tests").mkdir()
+            (root / "include" / "ce.hpp").write_text(
+                "#ifndef CE_HPP\n"
+                "#define CE_HPP\n"
+                "template <typename T>\n"
+                "constexpr T sq(T x) noexcept { return x * x; }\n"
+                "constexpr int dbl(int x) noexcept { return x + x; }\n"
+                "inline int runtime_ok(int x) noexcept { return x + 1; }\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            # Only static_assert calls sq/dbl at compile time -> MUST count as uncovered under BOTH Clang and GCC!
+            (root / "tests" / "test_ce.cpp").write_text(
+                '#include "ce.hpp"\n'
+                "static_assert(sq(3) == 9);\n"
+                "static_assert(dbl(4) == 8);\n"
+                "int main() { return runtime_ok(1) == 2 ? 0 : 1; }\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_ce LANGUAGES CXX)\n"
+                "enable_testing()\n"
+                "add_executable(test_ce tests/test_ce.cpp)\n"
+                "target_include_directories(test_ce PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)\n"
+                "target_compile_features(test_ce PRIVATE cxx_std_17)\n"
+                "add_test(NAME test_ce COMMAND test_ce)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-ce"\nlanguages = ["c++17"]\nsources = ["include/**/*.hpp"]\n'
+                '[coverage]\nrunner = "ctest"\nmin_region = 100.0\nmin_line = 100.0\nmin_branch = 100.0\nmin_mcdc = 100.0\n'
+                'check_uninstantiated_templates = true\n',
+                encoding="utf-8",
+            )
+            toolchains = ["clang"] + (["gcc"] if _has_gcc14_mcdc() else [])
+            for tc in toolchains:
+                bdir = root / f"b-ce-{tc}"
+                rc_fail = cli_main(["--manifest", str(manifest), "coverage", "--toolchain", tc, "--build-dir", str(bdir), "--no-html", "--no-check-baseline"])
+                self.assertEqual(rc_fail, 1, f"{tc} must treat compile-time-only constexpr as uncovered")
+
+            # Calling constexpr functions at runtime satisfies both Clang and GCC!
+            (root / "tests" / "test_ce.cpp").write_text(
+                '#include "ce.hpp"\n'
+                "static_assert(sq(3) == 9);\n"
+                "static_assert(dbl(4) == 8);\n"
+                "int main() {\n"
+                "    volatile int a = 3;\n"
+                "    volatile int b = 4;\n"
+                "    return (runtime_ok(1) == 2 && sq<int>(a) == 9 && dbl(b) == 8) ? 0 : 1;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            for tc in toolchains:
+                bdir = root / f"b-ce-{tc}"
+                rc_ok = cli_main(["--manifest", str(manifest), "coverage", "--toolchain", tc, "--build-dir", str(bdir), "--no-html", "--no-check-baseline"])
+                self.assertEqual(rc_ok, 0, f"{tc} should pass once constexpr functions are called at runtime")
+
+    def test_n31_scorecard_a5_4_caps_partial_when_listed_language_standard_is_none(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src" / "a.c").write_text("int a(void) { return 1; }\n", encoding="utf-8")
+            (root / "src" / "b.cpp").write_text("int b() noexcept { return 2; }\n", encoding="utf-8")
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n31"\nlanguages = ["c11", "c++17"]\nsources = ["src/**/*.c", "src/**/*.cpp"]\n'
+                '[misra]\nmode = "strict"\nc_standard = "none"\ncpp_standard = "external-cpp2023"\n'
+                'external_cpp_checker = ["true"]\n'
+                '[scorecard]\nenabled = true\ndefault_dal = "A"\n',
+                encoding="utf-8",
+            )
+            head = _git_init_and_commit(root)
+            misra_dir = root / "misra"
+            misra_dir.mkdir()
+            (misra_dir / "misra.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "project": "sfwa/demo-n31",
+                        "git_commit": head,
+                        "git_dirty": False,
+                        "mode": "strict",
+                        "c_standard": "none",
+                        "cpp_standard": "external-cpp2023",
+                        "status": "PASS",
+                        "undeviated_count": 0,
+                        "deviated_count": 0,
+                        "mapped_sources_missing": [],
+                        "analyzers": {
+                            "external_cpp": {
+                                "enabled": True,
+                                "completed": True,
+                                "sarif_parsed": True,
+                                "tool_name": "Helix QAC",
+                                "tool_version": "2026.1",
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sc_out = root / "sc-out"
+            rc = cli_main(["--manifest", str(manifest), "scorecard", "--dal", "A", "--misra-dir", str(misra_dir), "--out-dir", str(sc_out)])
+            self.assertEqual(rc, 0)
+            sc = json.loads((sc_out / "scorecard_dal_A.json").read_text(encoding="utf-8"))
+            a54 = next(o for o in sc["objectives"] if o["id"] == "A-5.4")
+            self.assertEqual(a54["status"], "PARTIAL")
+            self.assertIn("not checked", a54["evidence"].lower())
+
+    def test_n32_missing_libclang_fails_closed_without_json_fallback(self) -> None:
+        from unittest import mock
+
+        from sfwa_qa.clang_ast import collect_oot_from_project, collect_templates_from_ccdb
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dummy_ccdb = root / "compile_commands.json"
+            dummy_ccdb.write_text("[]", encoding="utf-8")
+            with mock.patch("sfwa_qa.clang_ast.load_libclang", return_value=None):
+                with self.assertRaises(RuntimeError) as cm1:
+                    collect_templates_from_ccdb(ccdb_path=dummy_ccdb, owned_abs={}, mapped_owned=set())
+                self.assertIn("python3-clang-20", str(cm1.exception))
+
+                with self.assertRaises(RuntimeError) as cm2:
+                    collect_oot_from_project(
+                        ccdb_path=dummy_ccdb,
+                        cpp_files=[],
+                        root=root,
+                        owned_abs={},
+                        std_flag="-std=c++17",
+                    )
+                self.assertIn("python3-clang-20", str(cm2.exception))
+
+    def test_n33_trace_bare_case_name_does_not_match_other_suite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "spec" / "reqs").mkdir(parents=True)
+            (root / "src" / "a.cpp").write_text("// @implements REQ-LLR-1\nint f(int x) { return x; }\n", encoding="utf-8")
+            (root / "tests" / "test_a.cpp").write_text(
+                "// @verifies REQ-HLR-1, REQ-LLR-1 [normal, robustness] (X)\n"
+                "int main() { return 0; }\n",
+                encoding="utf-8",
+            )
+            (root / "spec" / "reqs" / "core.toml").write_text(
+                "schema_version = 1\n"
+                '[[requirement]]\nid = "REQ-HLR-1"\nlevel = "HLR"\ntitle = "H"\ntext = "H"\nverification = ["test"]\n'
+                '[[requirement]]\nid = "REQ-LLR-1"\nlevel = "LLR"\nparent = "REQ-HLR-1"\ntitle = "L"\ntext = "L"\nverification = ["test"]\n',
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n33"\nlanguages = ["c++17"]\nsources = ["src/**/*.cpp"]\n'
+                '[trace]\nenabled = true\nspecs = ["spec/reqs/*.toml"]\ntests = ["tests/**/*.cpp"]\n',
+                encoding="utf-8",
+            )
+            head = _git_init_and_commit(root)
+            svr_dir = root / "svr"
+            svr_dir.mkdir()
+            # Only B.X in another binary `test_b` passed -> bare `(X)` in `tests/test_a.cpp` MUST NOT match!
+            (svr_dir / "svr.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "project": "sfwa/demo-n33",
+                        "git_commit": head,
+                        "git_dirty": False,
+                        "summary": {"overall_status": "PASS", "total": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0},
+                        "test_binaries": [
+                            {"name": "test_a", "passed": 0, "failed": 0, "errors": 0, "skipped": 0},
+                            {"name": "test_b", "passed": 1, "failed": 0, "errors": 0, "skipped": 0},
+                        ],
+                        "test_cases": [{"name": "X", "classname": "B", "status": "passed", "binary": "test_b"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_dir = root / "rtm"
+            rc_bad = cli_main(["--manifest", str(manifest), "trace", "--svr-dir", str(svr_dir), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_bad, 1)
+
+            # Passing case `X` inside `test_a` (matching `tests/test_a.cpp` stem) -> PASSES!
+            (svr_dir / "svr.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "project": "sfwa/demo-n33",
+                        "git_commit": head,
+                        "git_dirty": False,
+                        "summary": {"overall_status": "PASS", "total": 1, "passed": 1, "failed": 0, "errors": 0, "skipped": 0},
+                        "test_binaries": [{"name": "test_a", "passed": 1, "failed": 0, "errors": 0, "skipped": 0}],
+                        "test_cases": [{"name": "X", "classname": "A", "status": "passed", "binary": "test_a"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_ok = cli_main(["--manifest", str(manifest), "trace", "--svr-dir", str(svr_dir), "--out-dir", str(out_dir)])
+            self.assertEqual(rc_ok, 0)
+
+    def test_n34_do332_header_parse_flags_preserves_separate_i_and_d(self) -> None:
+        from sfwa_qa.clang_ast import _collect_header_parse_flags, collect_oot_from_project
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inc = root / "custom_inc"
+            inc.mkdir()
+            (inc / "defs.hpp").write_text("struct BaseFlag { int x; };\n", encoding="utf-8")
+            (root / "include").mkdir()
+            # Unincluded header that depends on BOTH `-I custom_inc` and `-D NEED_DEF=1`!
+            uninc = root / "include" / "need_flags.hpp"
+            uninc.write_text(
+                "#ifndef NEED_DEF\n"
+                '#error "Missing NEED_DEF"\n'
+                "#endif\n"
+                '#include "defs.hpp"\n'
+                "struct ChildFlag : public BaseFlag { int y; };\n",
+                encoding="utf-8",
+            )
+            tu_cpp = root / "tu.cpp"
+            tu_cpp.write_text("int ok_tu() { return 0; }\n", encoding="utf-8")
+            ccdb = root / "compile_commands.json"
+            args_list = [
+                "clang++-20",
+                "-std=c++17",
+                "-I",
+                str(inc.resolve()),
+                "-D",
+                "NEED_DEF=1",
+                "-c",
+                str(tu_cpp),
+            ]
+            entries = [{"directory": str(root), "file": str(tu_cpp), "arguments": args_list}]
+            ccdb.write_text(json.dumps(entries), encoding="utf-8")
+            flags: list[str] = []
+            _collect_header_parse_flags(args_list, flags)
+            self.assertIn(f"-I{inc.resolve()}", flags)
+            self.assertIn("-DNEED_DEF=1", flags)
+
+            # End-to-end DO-332 AST parse of unincluded header succeeds using those separate flags!
+            inh, _virts, _haz = collect_oot_from_project(
+                ccdb_path=ccdb,
+                cpp_files=[uninc],
+                root=root,
+                owned_abs={str(uninc.resolve()): "include/need_flags.hpp"},
+                std_flag="-std=c++17",
+            )
+            self.assertTrue(any(item["class"] == "ChildFlag" for item in inh), inh)
+
+    def test_n35_scorecard_coverage_failure_names_non_threshold_reasons(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "include" / "a.hpp").write_text("inline int f() { return 1; }\n", encoding="utf-8")
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n35"\nlanguages = ["c++17"]\nsources = ["include/**/*.hpp"]\n'
+                '[scorecard]\nenabled = true\ndefault_dal = "A"\n',
+                encoding="utf-8",
+            )
+            head = _git_init_and_commit(root)
+            cov_dir = root / "cov"
+            cov_dir.mkdir()
+            (cov_dir / "coverage_result.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "project": "sfwa/demo-n35",
+                        "git_commit": head,
+                        "git_dirty": False,
+                        "status": "FAIL",
+                        "primary_config": "default",
+                        "mcdc_enabled": True,
+                        "threshold_failures": [],
+                        "missing_sources": {"default": ["include/orphan.hpp"]},
+                        "uninstantiated_templates": {"default": [{"file": "include/a.hpp", "decl_line": 1, "name": "Foo::bar"}]},
+                        "baseline_ok": True,
+                        "configs": {"default": {"totals": {}}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sc_out = root / "sc"
+            cli_main(["--manifest", str(manifest), "scorecard", "--dal", "A", "--coverage-dir", str(cov_dir), "--out-dir", str(sc_out)])
+            sc = json.loads((sc_out / "scorecard_dal_A.json").read_text(encoding="utf-8"))
+            a75 = next(o for o in sc["objectives"] if o["id"] == "A-7.5")
+            self.assertEqual(a75["status"], "MISSING")
+            self.assertIn("FAILED", a75["evidence"])
+            self.assertIn("unmapped_sources", a75["evidence"])
+            self.assertIn("uninstantiated_templates", a75["evidence"])
+            self.assertNotIn("threshold_failures=[]", a75["evidence"])
+
+    @unittest.skipUnless(_has_gcc14_mcdc(), "requires gcc-14 / gcov-14 with -fcondition-coverage")
+    def test_n36_toolchain_switch_in_same_build_dir_and_parallel_jobs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+            (root / "src" / "sw.c").write_text(
+                "int sw_fn(int x) { return x > 0 ? x : 0; }\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_sw.c").write_text(
+                "int sw_fn(int x);\n"
+                "int main(void) { return (sw_fn(2) == 2 && sw_fn(-1) == 0) ? 0 : 1; }\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_n36 LANGUAGES C)\n"
+                "enable_testing()\n"
+                "add_library(demo_n36 STATIC src/sw.c)\n"
+                "add_executable(test_sw tests/test_sw.c)\n"
+                "target_link_libraries(test_sw PRIVATE demo_n36)\n"
+                "add_test(NAME test_sw COMMAND test_sw)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-n36"\nlanguages = ["c11"]\nsources = ["src/**/*.c"]\n'
+                '[coverage]\nrunner = "ctest"\nmin_region = 100.0\nmin_line = 100.0\nmin_branch = 100.0\nmin_mcdc = 100.0\n'
+                'parallel_jobs = 1\n',
+                encoding="utf-8",
+            )
+            shared_dir = root / "b-shared"
+            # Run Clang first, then switch to GCC in the EXACT SAME build directory -> must clear stale cache & PASS!
+            rc_clang = cli_main(
+                ["--manifest", str(manifest), "coverage", "--toolchain", "clang", "--build-dir", str(shared_dir), "--jobs", "1", "--no-html", "--no-check-baseline"]
+            )
+            self.assertEqual(rc_clang, 0)
+            rc_gcc = cli_main(
+                ["--manifest", str(manifest), "coverage", "--toolchain", "gcc", "--build-dir", str(shared_dir), "--jobs", "1", "--no-html", "--no-check-baseline"]
+            )
+            self.assertEqual(rc_gcc, 0)
 
 
 if __name__ == "__main__":

@@ -70,6 +70,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cov.add_argument("--build-dir", type=Path, default=None, help="Override coverage build directory")
     p_cov.add_argument("--from-dir", type=Path, default=None, help="Analyze existing coverage output directory offline")
     p_cov.add_argument("--toolchain", choices=["clang", "gcc"], default=None, help="Coverage toolchain: clang (llvm-cov) or gcc (GCC 14 -fcondition-coverage)")
+    p_cov.add_argument("-j", "--jobs", type=int, default=None, help="Parallel build job cap (overrides coverage.parallel_jobs)")
     p_cov.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
     p_cov.add_argument("--ctest", default=os.environ.get("CTEST", "ctest"))
     p_cov.add_argument("--cc", default=os.environ.get("CC", "clang-20"))
@@ -391,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
                 cc=args.cc,
                 cxx=args.cxx,
                 toolchain=args.toolchain,
+                parallel_jobs=args.jobs,
                 no_mcdc=args.no_mcdc,
                 no_html=args.no_html,
                 extra_cmake_args=args.cmake_arg,

@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "project": "sfwa/ci-sample",
+  "suite": "unit",
+  "toolchain": "clang",
+  "mcdc_enabled": true,
+  "mcdc_policy": "per-instantiation",
+  "git_commit": "acdce22",
+  "compiler": "Ubuntu clang version 20.1.2 (0ubuntu1~24.04.3)",
+  "llvm_cov": "Ubuntu LLVM version 20.1.2",
+  "primary_config": "default",
+  "configs": {
+    "default": {
+      "description": "Default CI sample configuration",
+      "defines": [],
+      "ldflags": [],
+      "totals": {
+        "regions": {
+          "count": 9,
+          "covered": 9,
+          "missed": 0,
+          "percent": 100.0
+        },
+        "functions": {
+          "count": 1,
+          "covered": 1,
+          "missed": 0,
+          "percent": 100.0
+        },
+        "instantiations": {
+          "count": 1,
+          "covered": 1,
+          "missed": 0,
+          "percent": 100.0
+        },
+        "lines": {
+          "count": 11,
+          "covered": 11,
+          "missed": 0,
+          "percent": 100.0
+        },
+        "branches": {
+          "count": 6,
+          "covered": 6,
+          "missed": 0,
+          "percent": 100.0
+        },
+        "mcdc": {
+          "count": 2,
+          "covered": 2,
+          "missed": 0,
+          "percent": 100.0
+        }
+      },
+      "files": [
+        {
+          "file": "src/calc.c",
+          "regions": {
+            "count": 9,
+            "covered": 9,
+            "missed": 0,
+            "percent": 100.0
+          },
+          "functions": {
+            "count": 1,
+            "covered": 1,
+            "missed": 0,
+            "percent": 100.0
+          },
+          "instantiations": {
+            "count": 1,
+            "covered": 1,
+            "missed": 0,
+            "percent": 100.0
+          },
+          "lines": {
+            "count": 11,
+            "covered": 11,
+            "missed": 0,
+            "percent": 100.0
+          },
+          "branches": {
+            "count": 6,
+            "covered": 6,
+            "missed": 0,
+            "percent": 100.0
+          },
+          "mcdc": {
+            "count": 2,
+            "covered": 2,
+            "missed": 0,
+            "percent": 100.0
+          },
+          "mcdc_decisions": {
+            "total": 1,
+            "fully_covered": 1,
+            "partially_covered": 0,
+            "uncovered": 0
+          }
+        }
+      ],
+      "mcdc_decisions_summary": {
+        "total": 1,
+        "fully_covered": 1,
+        "partially_covered": 0,
+        "uncovered": 0
+      }
+    }
+  }
+}

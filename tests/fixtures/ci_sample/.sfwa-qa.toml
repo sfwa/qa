@@ -1,0 +1,105 @@
+schema_version = 1
+
+[project]
+name = "sfwa/ci-sample"
+languages = ["c11"]
+sources = ["include/**/*.h", "src/**/*.c"]
+exclude = []
+
+[build]
+system = "cmake"
+cmake_args = []
+
+[coverage]
+mode = "strict"
+runner = "ctest"
+suite = "ctest"
+mcdc = true
+baseline = "docs/coverage_baseline.json"
+min_region = 100.0
+min_line = 100.0
+min_branch = 100.0
+min_mcdc = 100.0
+require_all_sources_mapped = true
+check_uninstantiated_templates = false
+parallel_jobs = 2
+
+[[coverage.configs]]
+name = "default"
+description = "Default CI sample configuration"
+cmake_args = []
+
+[misra]
+enabled = true
+mode = "strict"
+c_standard = "c2012"
+cpp_standard = "none"
+deviations = "docs/misra_deviations.toml"
+fail_on_stale_deviations = true
+require_all_sources_analyzed = true
+
+[host_tests]
+enabled = true
+
+[[host_tests.matrix]]
+name = "gcc-debug"
+compiler = "gcc"
+build_type = "Debug"
+
+[[host_tests.matrix]]
+name = "clang-release"
+compiler = "clang"
+build_type = "Release"
+
+[embedded]
+enabled = true
+name = "cortex-m7"
+c_compiler = "arm-none-eabi-gcc"
+cxx_compiler = "arm-none-eabi-g++"
+nm = "arm-none-eabi-nm"
+c_flags = "-mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -ffreestanding -O2"
+cxx_flags = "-mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -ffreestanding -fno-exceptions -fno-rtti -O2"
+cmake_args = ["-DBUILD_TESTING=OFF"]
+artifacts = ["*.a"]
+forbidden_symbol_profiles = ["zero-heap", "no-exceptions"]
+
+[resources]
+enabled = true
+forbid_dynamic_stack = true
+forbid_recursion = true
+forbid_unbounded_calls = true
+max_function_stack_bytes = 256
+max_call_path_stack_bytes = 256
+max_flash_bytes = 4096
+max_ram_bytes = 1024
+
+[trace]
+enabled = true
+specs = ["spec/reqs/*.toml"]
+tests = ["tests/**/*.c"]
+require_robustness_tests = true
+
+[target_test]
+enabled = true
+mode = "qemu_cortex_m"
+machine = "mps2-an500"
+test_sources = ["tests/test_calc.c"]
+max_stack_hwm_bytes = 4096
+trap_div_zero = true
+trap_unaligned = false
+
+[coupling]
+enabled = true
+require_all_controls_covered = true
+forbid_mutable_globals = true
+
+[do332]
+enabled = true
+deactivated_code = "docs/deactivated_code.toml"
+
+[prequal]
+safety_manual = "docs/safety_manual.md"
+
+[scorecard]
+enabled = true
+default_dal = "A"
