@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "description": "Named forbidden-symbol profiles for bare-metal SFWA embedded builds (checked against `nm -u` undefined symbols).",
+  "profiles": {
+    "zero-heap": {
+      "description": "Forbid dynamic heap allocation (C malloc/free family and C++ operator new/delete).",
+      "symbols": [
+        "malloc",
+        "calloc",
+        "realloc",
+        "free",
+        "_Znwj",
+        "_Znaj",
+        "_Znwm",
+        "_Znam",
+        "_ZdlPv",
+        "_ZdaPv",
+        "_ZdlPvj",
+        "_ZdlPvm",
+        "_ZdaPvj",
+        "_ZdaPvm"
+      ]
+    },
+    "no-exceptions": {
+      "description": "Forbid C++ exception runtime and unwind tables.",
+      "symbols": [
+        "__cxa_throw",
+        "__cxa_begin_catch",
+        "__cxa_end_catch",
+        "__cxa_allocate_exception",
+        "__cxa_rethrow",
+        "__gxx_personality_v0",
+        "__aeabi_unwind_cpp_pr0",
+        "__aeabi_unwind_cpp_pr1"
+      ]
+    },
+    "no-double-softfloat": {
+      "description": "Forbid accidental double-precision software floating-point helpers on single-precision FPUs (e.g. Cortex-M7 fpv5-sp-d16).",
+      "symbols": [
+        "__aeabi_dadd",
+        "__aeabi_dsub",
+        "__aeabi_dmul",
+        "__aeabi_ddiv",
+        "__aeabi_f2d",
+        "__aeabi_d2f",
+        "__aeabi_cdcmpeq",
+        "__aeabi_cdcmple",
+        "__aeabi_cdrcmple",
+        "__aeabi_d2iz",
+        "__aeabi_d2uiz",
+        "__aeabi_i2d",
+        "__aeabi_ui2d"
+      ]
+    },
+    "no-libm": {
+      "description": "Forbid external libm transcendental math calls for self-contained MCU libraries.",
+      "symbols": [
+        "sinf",
+        "cosf",
+        "sincosf",
+        "tanf",
+        "atan2f",
+        "asinf",
+        "acosf",
+        "sqrtf",
+        "powf",
+        "expf",
+        "logf",
+        "sin",
+        "cos",
+        "tan",
+        "atan2",
+        "sqrt",
+        "pow",
+        "exp",
+        "log"
+      ]
+    }
+  }
+}

@@ -1,0 +1,107 @@
+name: SFWA Embedded QA
+description: Run centralized SFWA coverage (MC/DC), MISRA-C/C++, host-test, and embedded symbol verification.
+
+inputs:
+  command:
+    description: "sfwa-qa subcommand: validate, sync, check-sync, coverage, misra, host-tests, embedded, symbols, or setup"
+    required: true
+  manifest:
+    description: "Path to the repository .sfwa-qa.toml manifest"
+    required: false
+    default: ".sfwa-qa.toml"
+  args:
+    description: "Additional arguments passed to the sfwa-qa subcommand"
+    required: false
+    default: ""
+  toolchain:
+    description: "Toolchain bundle to ensure installed: none, coverage, misra, host-tests, embedded, all"
+    required: false
+    default: "none"
+  install-tools:
+    description: "Whether to install missing apt packages on Ubuntu runners (auto | never)"
+    required: false
+    default: "auto"
+
+outputs:
+  qa-root:
+    description: "Absolute path to the checked-out sfwa/qa toolkit on the runner"
+    value: ${{ steps.export.outputs.qa_root }}
+
+runs:
+  using: composite
+  steps:
+    - id: export
+      shell: bash
+      run: |
+        echo "qa_root=${{ github.action_path }}" >> "$GITHUB_OUTPUT"
+        echo "SFWA_QA_ROOT=${{ github.action_path }}" >> "$GITHUB_ENV"
+
+    - name: Install required QA toolchain packages (Ubuntu)
+      if: ${{ inputs.install-tools == 'auto' && inputs.toolchain != 'none' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        pkgs=()
+        need_cmd() { ! command -v "$1" >/dev/null 2>&1; }
+
+        case "${{ inputs.toolchain }}" in
+          coverage)
+            if need_cmd clang-20 || need_cmd llvm-cov-20 || [ ! -d /usr/lib/llvm-20/lib/clang ]; then
+              pkgs+=(clang-20 llvm-20 libclang-rt-20-dev)
+            fi
+            if need_cmd cmake; then pkgs+=(cmake); fi
+            if need_cmd make; then pkgs+=(make); fi
+            if need_cmd python3; then pkgs+=(python3); fi
+            ;;
+          misra)
+            if need_cmd clang-20; then pkgs+=(clang-20); fi
+            if need_cmd clang-tidy-20; then pkgs+=(clang-tidy-20); fi
+            if need_cmd cppcheck; then pkgs+=(cppcheck); fi
+            if need_cmd cmake; then pkgs+=(cmake); fi
+            if need_cmd make; then pkgs+=(make); fi
+            if need_cmd python3; then pkgs+=(python3); fi
+            ;;
+          host-tests)
+            if need_cmd gcc || need_cmd g++; then pkgs+=(gcc g++); fi
+            if need_cmd clang-20; then pkgs+=(clang-20); fi
+            if need_cmd cmake; then pkgs+=(cmake); fi
+            if need_cmd make; then pkgs+=(make); fi
+            if need_cmd python3; then pkgs+=(python3); fi
+            ;;
+          embedded)
+            if need_cmd arm-none-eabi-gcc; then pkgs+=(gcc-arm-none-eabi libnewlib-arm-none-eabi); fi
+            if need_cmd cmake; then pkgs+=(cmake); fi
+            if need_cmd make; then pkgs+=(make); fi
+            if need_cmd python3; then pkgs+=(python3); fi
+            ;;
+          all)
+            pkgs+=(clang-20 llvm-20 libclang-rt-20-dev clang-tidy-20 cppcheck gcc g++ gcc-arm-none-eabi libnewlib-arm-none-eabi cmake make python3)
+            ;;
+          *)
+            echo "Unknown toolchain bundle: ${{ inputs.toolchain }}" >&2
+            exit 1
+            ;;
+        esac
+
+        if [ "${#pkgs[@]}" -gt 0 ]; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends "${pkgs[@]}"
+        fi
+
+    - name: Run sfwa-qa
+      if: ${{ inputs.command != 'setup' }}
+      shell: bash
+      env:
+        SFWA_QA_MANIFEST: ${{ inputs.manifest }}
+        SFWA_QA_CMD: ${{ inputs.command }}
+        SFWA_QA_ARGS: ${{ inputs.args }}
+      run: |
+        set -euo pipefail
+        export PYTHONPATH="${{ github.action_path }}${PYTHONPATH:+:$PYTHONPATH}"
+        if [ "$SFWA_QA_CMD" = "symbols" ]; then
+          # shellcheck disable=SC2086
+          python3 -m sfwa_qa symbols $SFWA_QA_ARGS
+        else
+          # shellcheck disable=SC2086
+          python3 -m sfwa_qa --manifest "$SFWA_QA_MANIFEST" "$SFWA_QA_CMD" $SFWA_QA_ARGS
+        fi

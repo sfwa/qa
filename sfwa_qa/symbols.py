@@ -1,0 +1,225 @@
+"""Embedded cross-compilation and forbidden undefined-symbol verification."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+from . import CONFIGS_DIR
+from .manifest import Manifest, ManifestError
+
+
+def load_symbol_profiles(path: Path | None = None) -> dict[str, dict[str, Any]]:
+    prof_path = path or (CONFIGS_DIR / "forbidden-symbols.json")
+    data = json.loads(prof_path.read_text(encoding="utf-8"))
+    profiles = data.get("profiles")
+    if not isinstance(profiles, dict):
+        raise ManifestError(f"Invalid forbidden-symbols.json at {prof_path}")
+    return profiles
+
+
+def resolve_forbidden_symbols(
+    profile_names: tuple[str, ...],
+    extra_symbols: tuple[str, ...] = (),
+) -> tuple[set[str], dict[str, str]]:
+    """Return (forbidden_symbol_set, symbol_to_profile_map)."""
+    profiles = load_symbol_profiles()
+    forbidden: set[str] = set()
+    origin: dict[str, str] = {}
+    for pname in profile_names:
+        if pname not in profiles:
+            raise ManifestError(
+                f"Unknown forbidden symbol profile {pname!r} (valid: {sorted(profiles)})"
+            )
+        for sym in profiles[pname]["symbols"]:
+            forbidden.add(sym)
+            origin.setdefault(sym, pname)
+    for sym in extra_symbols:
+        forbidden.add(sym)
+        origin.setdefault(sym, "repo-extra")
+    return forbidden, origin
+
+
+def check_artifacts_symbols(
+    artifacts: list[Path],
+    *,
+    nm_tool: str = "arm-none-eabi-nm",
+    profiles: tuple[str, ...] = (),
+    extra_symbols: tuple[str, ...] = (),
+    forbid_all_undefined: bool = False,
+    allow_undefined: tuple[str, ...] = (),
+) -> list[dict[str, str]]:
+    """Inspect undefined symbols in `.a`/`.o`/`.elf` artifacts and return violations."""
+    nm_bin = shutil.which(nm_tool) or (nm_tool if Path(nm_tool).is_file() else None)
+    if nm_bin is None:
+        raise RuntimeError(f"Symbol inspection tool not found: {nm_tool!r}")
+    if not artifacts:
+        raise RuntimeError("No artifacts matched for symbol verification")
+
+    forbidden, origin = resolve_forbidden_symbols(profiles, extra_symbols)
+    allowed_set = set(allow_undefined)
+    violations: list[dict[str, str]] = []
+
+    for artifact in artifacts:
+        if not artifact.is_file():
+            raise RuntimeError(f"Artifact not found: {artifact}")
+        res = subprocess.run(
+            [nm_bin, "-u", str(artifact)],
+            capture_output=True,
+            text=True,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"{nm_bin} -u {artifact} failed (exit {res.returncode}):\n{res.stderr.strip()}"
+            )
+        current_member = artifact.name
+        for raw_line in res.stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.endswith(":"):
+                current_member = line[:-1]
+                continue
+            # Typical `nm -u` line: "         U malloc" or "U __aeabi_dadd"
+            parts = line.split()
+            if len(parts) >= 2 and parts[0] in ("U", "w"):
+                sym = parts[1]
+            elif len(parts) == 1:
+                sym = parts[0]
+            else:
+                continue
+            # Strip leading underscore for Mach-O / C ABI portability if needed while checking exact match first.
+            matched_sym = sym if sym in forbidden else (sym[1:] if sym.startswith("_") and sym[1:] in forbidden else None)
+            if matched_sym is not None:
+                violations.append(
+                    {
+                        "artifact": str(artifact),
+                        "member": current_member,
+                        "symbol": sym,
+                        "profile": origin.get(matched_sym, "forbidden"),
+                    }
+                )
+            elif forbid_all_undefined and sym not in allowed_set:
+                violations.append(
+                    {
+                        "artifact": str(artifact),
+                        "member": current_member,
+                        "symbol": sym,
+                        "profile": "no-undefined",
+                    }
+                )
+    return violations
+
+
+def run_embedded_check(
+    manifest: Manifest,
+    *,
+    build_dir: Path | None = None,
+    cmake: str = "cmake",
+) -> int:
+    emb = manifest.embedded
+    if not emb.enabled:
+        print(f"[EMBEDDED] Disabled in {manifest.path}; skipping.")
+        return 0
+
+    bdir = (build_dir or (manifest.root / f"build-{emb.name}")).resolve()
+    cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
+    if cmake_bin is None:
+        raise RuntimeError(f"CMake executable not found: {cmake!r}")
+
+    cc_bin = shutil.which(emb.c_compiler) or (emb.c_compiler if Path(emb.c_compiler).is_file() else None)
+    cxx_bin = shutil.which(emb.cxx_compiler) or (emb.cxx_compiler if Path(emb.cxx_compiler).is_file() else None)
+    if manifest.project.has_c and cc_bin is None:
+        raise RuntimeError(f"Embedded C compiler not found: {emb.c_compiler!r}")
+    if manifest.project.has_cpp and cxx_bin is None:
+        raise RuntimeError(f"Embedded C++ compiler not found: {emb.cxx_compiler!r}")
+
+    cfg_cmd = [
+        cmake_bin,
+        "-S",
+        str(manifest.root),
+        "-B",
+        str(bdir),
+        "-DCMAKE_SYSTEM_NAME=Generic",
+        "-DCMAKE_SYSTEM_PROCESSOR=arm",
+        "-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY",
+    ]
+    if cc_bin:
+        cfg_cmd.append(f"-DCMAKE_C_COMPILER={cc_bin}")
+    if cxx_bin:
+        cfg_cmd.append(f"-DCMAKE_CXX_COMPILER={cxx_bin}")
+    if emb.c_flags:
+        cfg_cmd.append(f"-DCMAKE_C_FLAGS={emb.c_flags}")
+    if emb.cxx_flags:
+        cfg_cmd.append(f"-DCMAKE_CXX_FLAGS={emb.cxx_flags}")
+    cfg_cmd.extend(manifest.build_cmake_args)
+    cfg_cmd.extend(emb.cmake_args)
+
+    print(f"[EMBEDDED] Configuring {emb.name} in {bdir}")
+    subprocess.run(cfg_cmd, check=True)
+
+    build_cmd = [cmake_bin, "--build", str(bdir), "--parallel", str(os.cpu_count() or 2)]
+    for target in emb.build_targets:
+        build_cmd.extend(["--target", target])
+    subprocess.run(build_cmd, check=True)
+
+    for cc in emb.compile_checks:
+        src_path = manifest.root / cc.source
+        if not src_path.is_file():
+            raise RuntimeError(f"Embedded compile_check source not found: {src_path}")
+        out_obj = bdir / f"{src_path.stem}.o"
+        compiler = cxx_bin if cc.lang == "cxx" else cc_bin
+        assert compiler is not None
+        base_flags = shlex.split(emb.cxx_flags if cc.lang == "cxx" else emb.c_flags)
+        cmd = [
+            compiler,
+            f"-std={cc.std}",
+            *base_flags,
+            *cc.extra_flags,
+            "-c",
+            str(src_path),
+            "-o",
+            str(out_obj),
+        ]
+        print(f"[EMBEDDED] Compile check: {cc.source} -> {out_obj.name}")
+        subprocess.run(cmd, cwd=str(manifest.root), check=True)
+
+    if emb.artifacts and (emb.forbidden_profiles or emb.extra_forbidden_symbols):
+        matched_artifacts: list[Path] = []
+        seen: set[Path] = set()
+        for pattern in emb.artifacts:
+            for p in sorted(bdir.glob(pattern)):
+                rp = p.resolve()
+                if rp.is_file() and rp not in seen:
+                    seen.add(rp)
+                    matched_artifacts.append(rp)
+        if not matched_artifacts:
+            raise RuntimeError(
+                f"No build artifacts matched embedded.artifacts={list(emb.artifacts)} in {bdir}"
+            )
+        print(
+            f"[EMBEDDED] Checking {len(matched_artifacts)} artifact(s) against profiles "
+            f"{list(emb.forbidden_profiles)}"
+        )
+        violations = check_artifacts_symbols(
+            matched_artifacts,
+            nm_tool=emb.nm_tool,
+            profiles=emb.forbidden_profiles,
+            extra_symbols=emb.extra_forbidden_symbols,
+        )
+        if violations:
+            print("\nERROR: Forbidden undefined symbols detected in embedded build:", flush=True)
+            for v in violations:
+                print(
+                    f"  - [{v['profile']}] {v['symbol']} in {Path(v['artifact']).name} ({v['member']})",
+                    flush=True,
+                )
+            return 1
+        print(f"[EMBEDDED] PASS: 0 forbidden symbols across {len(matched_artifacts)} artifact(s).")
+    return 0

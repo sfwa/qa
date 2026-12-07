@@ -1,0 +1,470 @@
+"""Schema parsing and strict validation for `.sfwa-qa.toml` and `misra_deviations.toml`."""
+
+from __future__ import annotations
+
+import fnmatch
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+VALID_LANGUAGES = frozenset({"c99", "c11", "c17", "c++17", "c++20"})
+VALID_MODES = frozenset({"strict", "ratchet"})
+VALID_COVERAGE_RUNNERS = frozenset({"ctest", "executable_target", "cmake_target"})
+VALID_C_STANDARDS = frozenset({"none", "c2012", "c2023"})
+VALID_CPP_STANDARDS = frozenset({"none", "cpp2023"})
+VALID_HOST_COMPILERS = frozenset({"gcc", "clang"})
+
+
+class ManifestError(ValueError):
+    """Raised when `.sfwa-qa.toml` or a deviation manifest fails validation."""
+
+
+@dataclass(frozen=True)
+class ProjectConfig:
+    name: str
+    languages: tuple[str, ...]
+    sources: tuple[str, ...]
+    exclude: tuple[str, ...] = ()
+
+    @property
+    def has_c(self) -> bool:
+        return any(lang.startswith("c") and not lang.startswith("c++") for lang in self.languages)
+
+    @property
+    def has_cpp(self) -> bool:
+        return any(lang.startswith("c++") for lang in self.languages)
+
+    @property
+    def c_std(self) -> str | None:
+        for lang in self.languages:
+            if lang in ("c99", "c11", "c17"):
+                return lang
+        return None
+
+    @property
+    def cpp_std(self) -> str | None:
+        for lang in self.languages:
+            if lang in ("c++17", "c++20"):
+                return lang
+        return None
+
+
+@dataclass(frozen=True)
+class CoverageMatrixEntry:
+    name: str
+    description: str = ""
+    cmake_args: tuple[str, ...] = ()
+    baseline_config: str | None = None
+    ctest_regex: str | None = None
+    build_targets: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CoverageConfig:
+    enabled: bool = True
+    mode: str = "strict"
+    runner: str = "ctest"
+    target: str | None = None
+    build_targets: tuple[str, ...] = ()
+    objects: tuple[str, ...] = ()
+    ctest_regex: str | None = None
+    mcdc: bool = True
+    min_line: float | None = 100.0
+    min_branch: float | None = 100.0
+    min_mcdc: float | None = 100.0
+    baseline: str | None = "docs/coverage_baseline.json"
+    baseline_md: str | None = "docs/coverage_baseline.md"
+    cmake_args: tuple[str, ...] = ()
+    require_all_sources_mapped: bool = True
+    configs: tuple[CoverageMatrixEntry, ...] = (CoverageMatrixEntry(name="default"),)
+
+
+@dataclass(frozen=True)
+class MisraConfig:
+    enabled: bool = True
+    mode: str = "strict"
+    c_standard: str = "none"
+    cpp_standard: str = "none"
+    deviations: str | None = "docs/misra_deviations.toml"
+    baseline: str | None = None
+    sync_clang_tidy: str | None = None
+    cmake_args: tuple[str, ...] = ()
+    header_filter_extra: tuple[str, ...] = ()
+    fail_on_stale_deviations: bool = True
+
+
+@dataclass(frozen=True)
+class HostTestEntry:
+    name: str
+    compiler: str
+    build_type: str = "Debug"
+    cmake_args: tuple[str, ...] = ()
+    build_targets: tuple[str, ...] = ()
+    ctest_regex: str | None = None
+
+
+@dataclass(frozen=True)
+class CompileCheck:
+    source: str
+    lang: str = "cxx"
+    std: str = "c++17"
+    extra_flags: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class EmbeddedConfig:
+    enabled: bool = False
+    name: str = "cortex-m7"
+    c_compiler: str = "arm-none-eabi-gcc"
+    cxx_compiler: str = "arm-none-eabi-g++"
+    nm_tool: str = "arm-none-eabi-nm"
+    c_flags: str = ""
+    cxx_flags: str = ""
+    cmake_args: tuple[str, ...] = ()
+    build_targets: tuple[str, ...] = ()
+    compile_checks: tuple[CompileCheck, ...] = ()
+    artifacts: tuple[str, ...] = ()
+    forbidden_profiles: tuple[str, ...] = ()
+    extra_forbidden_symbols: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Manifest:
+    root: Path
+    path: Path
+    project: ProjectConfig
+    build_cmake_args: tuple[str, ...]
+    coverage: CoverageConfig
+    misra: MisraConfig
+    host_tests: tuple[HostTestEntry, ...]
+    embedded: EmbeddedConfig
+
+
+@dataclass(frozen=True)
+class Deviation:
+    id: str
+    rule: str
+    files: tuple[str, ...]
+    rationale: str
+    mitigation: str
+    approved_by: str = ""
+    lines: tuple[int, ...] = ()
+    message_contains: str | None = None
+    allow_unused: bool = False
+    global_clang_tidy_disable: bool = False
+
+    def matches(self, rel_file: str, rule_id: str, line: int | None, message: str) -> bool:
+        if not fnmatch.fnmatchcase(rule_id, self.rule):
+            return False
+        if not any(fnmatch.fnmatchcase(rel_file, pat) for pat in self.files):
+            return False
+        if self.lines and (line is None or line not in self.lines):
+            return False
+        if self.message_contains and self.message_contains not in message:
+            return False
+        return True
+
+
+def _as_str_tuple(raw: Any, field_name: str, *, required: bool = False) -> tuple[str, ...]:
+    if raw is None:
+        if required:
+            raise ManifestError(f"Missing required list field '{field_name}'")
+        return ()
+    if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
+        raise ManifestError(f"Field '{field_name}' must be a list of non-empty strings")
+    return tuple(raw)
+
+
+def _as_opt_str(raw: Any, field_name: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ManifestError(f"Field '{field_name}' must be a string")
+    return raw.strip() or None
+
+
+def _as_opt_float(raw: Any, field_name: str) -> float | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ManifestError(f"Field '{field_name}' must be a number")
+    val = float(raw)
+    if val < 0.0 or val > 100.0:
+        raise ManifestError(f"Field '{field_name}' must be between 0 and 100, got {val}")
+    return val
+
+
+def load_manifest(manifest_path: Path) -> Manifest:
+    path = manifest_path.resolve()
+    if not path.is_file():
+        raise ManifestError(f"Manifest not found: {path}")
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ManifestError(f"Failed to parse {path}: {exc}") from exc
+
+    schema_version = data.get("schema_version")
+    if schema_version != 1:
+        raise ManifestError(f"Unsupported or missing schema_version (expected 1, got {schema_version!r})")
+
+    proj_raw = data.get("project")
+    if not isinstance(proj_raw, dict):
+        raise ManifestError("Missing required [project] table")
+    proj_name = _as_opt_str(proj_raw.get("name"), "project.name")
+    if not proj_name:
+        raise ManifestError("Missing required 'project.name'")
+    languages = _as_str_tuple(proj_raw.get("languages"), "project.languages", required=True)
+    bad_langs = [lang for lang in languages if lang not in VALID_LANGUAGES]
+    if bad_langs:
+        raise ManifestError(f"Unsupported project.languages: {bad_langs} (valid: {sorted(VALID_LANGUAGES)})")
+    sources = _as_str_tuple(proj_raw.get("sources"), "project.sources", required=True)
+    exclude = _as_str_tuple(proj_raw.get("exclude"), "project.exclude")
+    project = ProjectConfig(name=proj_name, languages=languages, sources=sources, exclude=exclude)
+
+    build_raw = data.get("build", {})
+    if not isinstance(build_raw, dict):
+        raise ManifestError("[build] must be a table")
+    build_cmake_args = _as_str_tuple(build_raw.get("cmake_args"), "build.cmake_args")
+
+    cov_raw = data.get("coverage", {})
+    if not isinstance(cov_raw, dict):
+        raise ManifestError("[coverage] must be a table")
+    cov_mode = cov_raw.get("mode", "strict")
+    if cov_mode not in VALID_MODES:
+        raise ManifestError(f"Invalid coverage.mode {cov_mode!r} (valid: {sorted(VALID_MODES)})")
+    cov_runner = cov_raw.get("runner", "ctest")
+    if cov_runner not in VALID_COVERAGE_RUNNERS:
+        raise ManifestError(
+            f"Invalid coverage.runner {cov_runner!r} (valid: {sorted(VALID_COVERAGE_RUNNERS)})"
+        )
+    cov_configs_raw = cov_raw.get("configs")
+    cov_configs: list[CoverageMatrixEntry] = []
+    if cov_configs_raw is None:
+        cov_configs.append(CoverageMatrixEntry(name="default"))
+    else:
+        if not isinstance(cov_configs_raw, list) or not cov_configs_raw:
+            raise ManifestError("coverage.configs must be a non-empty array of tables")
+        seen_names: set[str] = set()
+        for idx, item in enumerate(cov_configs_raw):
+            if not isinstance(item, dict):
+                raise ManifestError(f"coverage.configs[{idx}] must be a table")
+            cname = _as_opt_str(item.get("name"), f"coverage.configs[{idx}].name")
+            if not cname:
+                raise ManifestError(f"coverage.configs[{idx}] missing 'name'")
+            if cname in seen_names:
+                raise ManifestError(f"Duplicate coverage config name: {cname!r}")
+            seen_names.add(cname)
+            cov_configs.append(
+                CoverageMatrixEntry(
+                    name=cname,
+                    description=_as_opt_str(item.get("description"), f"coverage.configs[{idx}].description") or "",
+                    cmake_args=_as_str_tuple(item.get("cmake_args"), f"coverage.configs[{idx}].cmake_args"),
+                    baseline_config=_as_opt_str(
+                        item.get("baseline_config"), f"coverage.configs[{idx}].baseline_config"
+                    ),
+                    ctest_regex=_as_opt_str(item.get("ctest_regex"), f"coverage.configs[{idx}].ctest_regex"),
+                    build_targets=_as_str_tuple(
+                        item.get("build_targets"), f"coverage.configs[{idx}].build_targets"
+                    ),
+                )
+            )
+    cov_target = _as_opt_str(cov_raw.get("target"), "coverage.target")
+    if cov_runner in ("executable_target", "cmake_target") and not cov_target:
+        raise ManifestError(f"coverage.runner={cov_runner!r} requires 'coverage.target'")
+    coverage = CoverageConfig(
+        enabled=bool(cov_raw.get("enabled", True)),
+        mode=cov_mode,
+        runner=cov_runner,
+        target=cov_target,
+        build_targets=_as_str_tuple(cov_raw.get("build_targets"), "coverage.build_targets"),
+        objects=_as_str_tuple(cov_raw.get("objects"), "coverage.objects"),
+        ctest_regex=_as_opt_str(cov_raw.get("ctest_regex"), "coverage.ctest_regex"),
+        mcdc=bool(cov_raw.get("mcdc", True)),
+        min_line=_as_opt_float(cov_raw.get("min_line", 100.0 if cov_mode == "strict" else None), "coverage.min_line"),
+        min_branch=_as_opt_float(
+            cov_raw.get("min_branch", 100.0 if cov_mode == "strict" else None), "coverage.min_branch"
+        ),
+        min_mcdc=_as_opt_float(cov_raw.get("min_mcdc", 100.0 if cov_mode == "strict" else None), "coverage.min_mcdc"),
+        baseline=_as_opt_str(cov_raw.get("baseline", "docs/coverage_baseline.json"), "coverage.baseline"),
+        baseline_md=_as_opt_str(cov_raw.get("baseline_md", "docs/coverage_baseline.md"), "coverage.baseline_md"),
+        cmake_args=_as_str_tuple(cov_raw.get("cmake_args"), "coverage.cmake_args"),
+        require_all_sources_mapped=bool(cov_raw.get("require_all_sources_mapped", True)),
+        configs=tuple(cov_configs),
+    )
+
+    misra_raw = data.get("misra", {})
+    if not isinstance(misra_raw, dict):
+        raise ManifestError("[misra] must be a table")
+    misra_mode = misra_raw.get("mode", "strict")
+    if misra_mode not in VALID_MODES:
+        raise ManifestError(f"Invalid misra.mode {misra_mode!r} (valid: {sorted(VALID_MODES)})")
+    c_std = misra_raw.get("c_standard", "c2012" if project.has_c else "none")
+    cpp_std = misra_raw.get("cpp_standard", "cpp2023" if project.has_cpp else "none")
+    if c_std not in VALID_C_STANDARDS:
+        raise ManifestError(f"Invalid misra.c_standard {c_std!r} (valid: {sorted(VALID_C_STANDARDS)})")
+    if cpp_std not in VALID_CPP_STANDARDS:
+        raise ManifestError(f"Invalid misra.cpp_standard {cpp_std!r} (valid: {sorted(VALID_CPP_STANDARDS)})")
+    misra = MisraConfig(
+        enabled=bool(misra_raw.get("enabled", True)),
+        mode=misra_mode,
+        c_standard=c_std,
+        cpp_standard=cpp_std,
+        deviations=_as_opt_str(misra_raw.get("deviations"), "misra.deviations"),
+        baseline=_as_opt_str(misra_raw.get("baseline"), "misra.baseline"),
+        sync_clang_tidy=_as_opt_str(misra_raw.get("sync_clang_tidy"), "misra.sync_clang_tidy"),
+        cmake_args=_as_str_tuple(misra_raw.get("cmake_args"), "misra.cmake_args"),
+        header_filter_extra=_as_str_tuple(misra_raw.get("header_filter_extra"), "misra.header_filter_extra"),
+        fail_on_stale_deviations=bool(misra_raw.get("fail_on_stale_deviations", True)),
+    )
+    if misra.enabled and misra.mode == "ratchet" and not misra.baseline:
+        raise ManifestError("misra.mode='ratchet' requires 'misra.baseline' path")
+
+    host_raw = data.get("host_tests", {})
+    if not isinstance(host_raw, dict):
+        raise ManifestError("[host_tests] must be a table")
+    host_entries: list[HostTestEntry] = []
+    for idx, item in enumerate(host_raw.get("matrix", [])):
+        if not isinstance(item, dict):
+            raise ManifestError(f"host_tests.matrix[{idx}] must be a table")
+        hname = _as_opt_str(item.get("name"), f"host_tests.matrix[{idx}].name")
+        hcomp = _as_opt_str(item.get("compiler"), f"host_tests.matrix[{idx}].compiler")
+        if not hname or not hcomp:
+            raise ManifestError(f"host_tests.matrix[{idx}] requires 'name' and 'compiler'")
+        if hcomp not in VALID_HOST_COMPILERS:
+            raise ManifestError(
+                f"host_tests.matrix[{idx}].compiler must be one of {sorted(VALID_HOST_COMPILERS)}, got {hcomp!r}"
+            )
+        host_entries.append(
+            HostTestEntry(
+                name=hname,
+                compiler=hcomp,
+                build_type=_as_opt_str(item.get("build_type"), f"host_tests.matrix[{idx}].build_type") or "Debug",
+                cmake_args=_as_str_tuple(item.get("cmake_args"), f"host_tests.matrix[{idx}].cmake_args"),
+                build_targets=_as_str_tuple(item.get("build_targets"), f"host_tests.matrix[{idx}].build_targets"),
+                ctest_regex=_as_opt_str(item.get("ctest_regex"), f"host_tests.matrix[{idx}].ctest_regex"),
+            )
+        )
+
+    emb_raw = data.get("embedded", {})
+    if not isinstance(emb_raw, dict):
+        raise ManifestError("[embedded] must be a table")
+    compile_checks: list[CompileCheck] = []
+    for idx, cc_item in enumerate(emb_raw.get("compile_checks", [])):
+        if not isinstance(cc_item, dict):
+            raise ManifestError(f"embedded.compile_checks[{idx}] must be a table")
+        src = _as_opt_str(cc_item.get("source"), f"embedded.compile_checks[{idx}].source")
+        if not src:
+            raise ManifestError(f"embedded.compile_checks[{idx}] requires 'source'")
+        lang = _as_opt_str(cc_item.get("lang"), f"embedded.compile_checks[{idx}].lang") or "cxx"
+        if lang not in ("c", "cxx"):
+            raise ManifestError(f"embedded.compile_checks[{idx}].lang must be 'c' or 'cxx'")
+        compile_checks.append(
+            CompileCheck(
+                source=src,
+                lang=lang,
+                std=_as_opt_str(cc_item.get("std"), f"embedded.compile_checks[{idx}].std") or ("c++17" if lang == "cxx" else "c99"),
+                extra_flags=_as_str_tuple(cc_item.get("extra_flags"), f"embedded.compile_checks[{idx}].extra_flags"),
+            )
+        )
+    embedded = EmbeddedConfig(
+        enabled=bool(emb_raw.get("enabled", False)),
+        name=_as_opt_str(emb_raw.get("name"), "embedded.name") or "cortex-m7",
+        c_compiler=_as_opt_str(emb_raw.get("c_compiler"), "embedded.c_compiler") or "arm-none-eabi-gcc",
+        cxx_compiler=_as_opt_str(emb_raw.get("cxx_compiler"), "embedded.cxx_compiler") or "arm-none-eabi-g++",
+        nm_tool=_as_opt_str(emb_raw.get("nm_tool"), "embedded.nm_tool") or "arm-none-eabi-nm",
+        c_flags=_as_opt_str(emb_raw.get("c_flags"), "embedded.c_flags") or "",
+        cxx_flags=_as_opt_str(emb_raw.get("cxx_flags"), "embedded.cxx_flags") or "",
+        cmake_args=_as_str_tuple(emb_raw.get("cmake_args"), "embedded.cmake_args"),
+        build_targets=_as_str_tuple(emb_raw.get("build_targets"), "embedded.build_targets"),
+        compile_checks=tuple(compile_checks),
+        artifacts=_as_str_tuple(emb_raw.get("artifacts"), "embedded.artifacts"),
+        forbidden_profiles=_as_str_tuple(emb_raw.get("forbidden_profiles"), "embedded.forbidden_profiles"),
+        extra_forbidden_symbols=_as_str_tuple(
+            emb_raw.get("extra_forbidden_symbols"), "embedded.extra_forbidden_symbols"
+        ),
+    )
+
+    return Manifest(
+        root=path.parent,
+        path=path,
+        project=project,
+        build_cmake_args=build_cmake_args,
+        coverage=coverage,
+        misra=misra,
+        host_tests=tuple(host_entries),
+        embedded=embedded,
+    )
+
+
+def load_deviations(path: Path) -> tuple[Deviation, ...]:
+    if not path.is_file():
+        raise ManifestError(f"MISRA deviation manifest not found: {path}")
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ManifestError(f"Failed to parse {path}: {exc}") from exc
+
+    if data.get("schema_version") != 1:
+        raise ManifestError(f"{path}: expected schema_version = 1")
+
+    raw_list = data.get("deviation", [])
+    if not isinstance(raw_list, list):
+        raise ManifestError(f"{path}: [[deviation]] must be an array of tables")
+
+    out: list[Deviation] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_list):
+        if not isinstance(item, dict):
+            raise ManifestError(f"{path}: deviation[{idx}] must be a table")
+        dev_id = _as_opt_str(item.get("id"), f"deviation[{idx}].id")
+        rule = _as_opt_str(item.get("rule"), f"deviation[{idx}].rule")
+        rationale = _as_opt_str(item.get("rationale"), f"deviation[{idx}].rationale")
+        mitigation = _as_opt_str(item.get("mitigation"), f"deviation[{idx}].mitigation")
+        files = _as_str_tuple(item.get("files"), f"deviation[{idx}].files", required=True)
+        if not dev_id or not rule or not rationale or not mitigation:
+            raise ManifestError(
+                f"{path}: deviation[{idx}] requires non-empty id, rule, files, rationale, and mitigation"
+            )
+        if dev_id in seen_ids:
+            raise ManifestError(f"{path}: duplicate deviation id {dev_id!r}")
+        seen_ids.add(dev_id)
+
+        raw_lines = item.get("lines")
+        lines: tuple[int, ...] = ()
+        if raw_lines is not None:
+            if not isinstance(raw_lines, list) or not all(
+                isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in raw_lines
+            ):
+                raise ManifestError(f"{path}: deviation[{idx}].lines must be a list of positive integers")
+            lines = tuple(raw_lines)
+
+        out.append(
+            Deviation(
+                id=dev_id,
+                rule=rule,
+                files=files,
+                rationale=rationale,
+                mitigation=mitigation,
+                approved_by=_as_opt_str(item.get("approved_by"), f"deviation[{idx}].approved_by") or "",
+                lines=lines,
+                message_contains=_as_opt_str(item.get("message_contains"), f"deviation[{idx}].message_contains"),
+                allow_unused=bool(item.get("allow_unused", False)),
+                global_clang_tidy_disable=bool(item.get("global_clang_tidy_disable", False)),
+            )
+        )
+    return tuple(out)
+
+
+def resolve_project_files(root: Path, sources: tuple[str, ...], exclude: tuple[str, ...] = ()) -> list[Path]:
+    """Return sorted absolute paths matching `sources` globs while excluding `exclude` globs."""
+    matched: dict[str, Path] = {}
+    for pattern in sources:
+        for candidate in root.glob(pattern):
+            if not candidate.is_file():
+                continue
+            rel = candidate.resolve().relative_to(root.resolve()).as_posix()
+            if any(fnmatch.fnmatchcase(rel, ex) for ex in exclude):
+                continue
+            matched[rel] = candidate.resolve()
+    return [matched[k] for k in sorted(matched)]

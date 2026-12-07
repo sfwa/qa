@@ -1,0 +1,29 @@
+# SFWA Organization Baseline: MISRA C++:2023-Aligned clang-tidy Profile
+#
+# Single source of truth for all SFWA on-device C++17/C++20 repositories.
+# Consumer repos should NOT hand-edit `.clang-tidy`; run `sfwa-qa sync` to
+# materialize a repo-local `.clang-tidy` and enforce zero drift via
+# `sfwa-qa check-sync` in CI.
+#
+# Intentional per-repo deviations belong in `docs/misra_deviations.toml` with
+# documented rationale and mitigation (MISRA Compliance:2020).
+---
+Checks: >
+  -*,
+  bugprone-*,
+  cert-*,
+  performance-*,
+  clang-analyzer-*,
+  hicpp-signed-bitwise,
+  hicpp-multiway-paths-covered,
+  hicpp-braces-around-statements,
+  hicpp-no-array-decay,
+  hicpp-special-member-functions,
+  cppcoreguidelines-pro-type-cstyle-cast,
+  cppcoreguidelines-pro-type-const-cast,
+  cppcoreguidelines-pro-type-reinterpret-cast,
+  cppcoreguidelines-init-variables,
+  cppcoreguidelines-slicing,
+  -bugprone-easily-swappable-parameters,
+  -clang-analyzer-optin.*
+WarningsAsErrors: '*'

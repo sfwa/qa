@@ -1,0 +1,31 @@
+name: QA Toolkit CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unit-tests:
+    name: sfwa-qa self-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-20 llvm-20 libclang-rt-20-dev clang-tidy-20 cppcheck \
+            gcc g++ gcc-arm-none-eabi libnewlib-arm-none-eabi cmake make python3
+
+      - name: Run sfwa_qa test suite
+        run: python3 -m unittest discover -s tests -v
