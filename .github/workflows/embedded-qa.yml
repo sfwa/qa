@@ -85,6 +85,19 @@ jobs:
         with:
           command: check-sync
           manifest: ${{ inputs.manifest }}
+      - name: Verify bidirectional requirements traceability (RTM)
+        uses: sfwa/qa@main
+        with:
+          command: trace
+          manifest: ${{ inputs.manifest }}
+          args: "--out-dir build-trace/trace"
+      - name: Upload RTM artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: prequal-trace
+          path: build-trace/trace/
+          if-no-files-found: ignore
+          retention-days: 30
 
   coverage:
     if: ${{ inputs.run_coverage }}
@@ -116,6 +129,25 @@ jobs:
             coverage \
             --config "${{ matrix.config }}" \
             --from-dir "build-coverage-${{ matrix.config }}/coverage"
+
+      - name: Analyze cross-module Data & Control Coupling against dynamic coverage
+        if: ${{ matrix.platform.label == 'x86_64' && matrix.config == 'default' }}
+        uses: sfwa/qa@main
+        with:
+          command: coupling
+          manifest: ${{ inputs.manifest }}
+          toolchain: coupling
+          install-tools: never
+          args: "--coverage-dir build-coverage-${{ matrix.config }}/coverage --out-dir build-coupling/coupling"
+
+      - name: Upload Data & Control Coupling artifacts
+        if: ${{ matrix.platform.label == 'x86_64' && matrix.config == 'default' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: prequal-coupling
+          path: build-coupling/coupling/
+          if-no-files-found: ignore
+          retention-days: 30
 
   misra:
     if: ${{ inputs.run_misra }}
@@ -167,13 +199,14 @@ jobs:
         with:
           name: prequal-svr
           path: build-svr/svr/
+          if-no-files-found: ignore
           retention-days: 30
 
   embedded:
     if: ${{ inputs.run_embedded }}
-    name: Bare-metal cross-compile, symbols & resource bounds
+    name: Bare-metal cross-compile, QEMU target tests, resources & DO-332
     runs-on: ${{ inputs.embedded_runner }}
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -193,17 +226,52 @@ jobs:
           install-tools: never
           args: "--out-dir build-resources/resources"
 
+      - name: Run bare-metal target tests (QEMU Cortex-M / custom target)
+        uses: sfwa/qa@main
+        with:
+          command: target-test
+          manifest: ${{ inputs.manifest }}
+          toolchain: target-test
+          install-tools: never
+          args: "--out-dir build-target-svr/target_svr"
+
+      - name: Run DO-332 OOT inventory and deactivated-code audit
+        uses: sfwa/qa@main
+        with:
+          command: do332
+          manifest: ${{ inputs.manifest }}
+          toolchain: do332
+          install-tools: never
+          args: "--out-dir build-do332/do332"
+
       - name: Upload static resource & stack usage artifacts
         uses: actions/upload-artifact@v4
         with:
           name: prequal-resources
           path: build-resources/resources/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload target execution SVR artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: prequal-target-svr
+          path: build-target-svr/target_svr/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload DO-332 & deactivated-code audit artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: prequal-do332
+          path: build-do332/do332/
+          if-no-files-found: ignore
           retention-days: 30
 
   release-pack:
-    if: ${{ inputs.run_release_pack }}
-    needs: [policy-sync, host-tests, embedded]
-    name: Pre-Qualification Data Package (QDP)
+    if: ${{ !cancelled() && inputs.run_release_pack && !contains(needs.*.result, 'failure') }}
+    needs: [policy-sync, coverage, host-tests, embedded]
+    name: Pre-Qualification Data Package (QDP) & DO-178C Scorecard
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -211,12 +279,28 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Download RTM artifacts
+        if: ${{ inputs.run_sync_check }}
+        uses: actions/download-artifact@v4
+        with:
+          name: prequal-trace
+          path: qdp-inputs/trace
+        continue-on-error: true
+
       - name: Download SVR artifacts
         if: ${{ inputs.run_host_tests }}
         uses: actions/download-artifact@v4
         with:
           name: prequal-svr
           path: qdp-inputs/svr
+        continue-on-error: true
+
+      - name: Download target SVR artifacts
+        if: ${{ inputs.run_embedded }}
+        uses: actions/download-artifact@v4
+        with:
+          name: prequal-target-svr
+          path: qdp-inputs/target_svr
         continue-on-error: true
 
       - name: Download resource artifacts
@@ -227,12 +311,42 @@ jobs:
           path: qdp-inputs/resources
         continue-on-error: true
 
-      - name: Assemble Pre-Qualification Data Package (SCI, VDD, OPR, evidence, SHA256SUMS)
+      - name: Download coupling artifacts
+        if: ${{ inputs.run_coverage }}
+        uses: actions/download-artifact@v4
+        with:
+          name: prequal-coupling
+          path: qdp-inputs/coupling
+        continue-on-error: true
+
+      - name: Download DO-332 artifacts
+        if: ${{ inputs.run_embedded }}
+        uses: actions/download-artifact@v4
+        with:
+          name: prequal-do332
+          path: qdp-inputs/do332
+        continue-on-error: true
+
+      - name: Generate initial SCI for scorecard evaluation
         uses: sfwa/qa@main
         with:
           command: release-pack
           manifest: ${{ inputs.manifest }}
-          args: "--out-dir build-qdp --tarball build-qdp.tar.gz --svr-dir qdp-inputs/svr --resources-dir qdp-inputs/resources"
+          args: "--out-dir build-qdp"
+
+      - name: Generate DO-178C Annex A Pre-Qualification Scorecard
+        uses: sfwa/qa@main
+        with:
+          command: scorecard
+          manifest: ${{ inputs.manifest }}
+          args: "--out-dir qdp-inputs/scorecard --trace-dir qdp-inputs/trace --svr-dir qdp-inputs/svr --target-svr-dir qdp-inputs/target_svr --resources-dir qdp-inputs/resources --coupling-dir qdp-inputs/coupling --do332-dir qdp-inputs/do332 --qdp-dir build-qdp"
+
+      - name: Assemble final Pre-Qualification Data Package (SCI, VDD, OPR, evidence, scorecard, SHA256SUMS)
+        uses: sfwa/qa@main
+        with:
+          command: release-pack
+          manifest: ${{ inputs.manifest }}
+          args: "--out-dir build-qdp --tarball build-qdp.tar.gz --trace-dir qdp-inputs/trace --svr-dir qdp-inputs/svr --target-svr-dir qdp-inputs/target_svr --resources-dir qdp-inputs/resources --coupling-dir qdp-inputs/coupling --do332-dir qdp-inputs/do332 --scorecard-dir qdp-inputs/scorecard"
 
       - name: Upload Pre-Qualification Data Package
         uses: actions/upload-artifact@v4

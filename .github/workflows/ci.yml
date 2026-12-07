@@ -25,7 +25,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang-20 llvm-20 libclang-rt-20-dev clang-tidy-20 cppcheck \
-            gcc g++ gcc-arm-none-eabi libnewlib-arm-none-eabi cmake make python3
+            gcc g++ gcc-arm-none-eabi libnewlib-arm-none-eabi qemu-system-arm cmake make python3
 
       - name: Run sfwa_qa test suite
         run: python3 -m unittest discover -s tests -v

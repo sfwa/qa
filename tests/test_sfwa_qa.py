@@ -525,5 +525,408 @@ class Phase1PrequalificationTests(unittest.TestCase):
                 self.assertEqual(sha256_file(qdp_dir / rel_path), expected_hash)
 
 
+class Phase2And3PrequalificationTests(unittest.TestCase):
+    def test_trace_bidirectional_rtm_and_gap_detection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "spec" / "reqs").mkdir(parents=True)
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+
+            (root / "spec" / "reqs" / "core.toml").write_text(
+                'schema_version = 1\n'
+                '[[requirement]]\n'
+                'id = "REQ-HLR-001"\nlevel = "HLR"\ntitle = "Clamp value"\n'
+                'text = "The library shall clamp values into [lo, hi]."\n'
+                'verification = ["test"]\ntest_types = ["normal", "robustness"]\n'
+                '[[requirement]]\n'
+                'id = "REQ-LLR-001"\nlevel = "LLR"\nparent = "REQ-HLR-001"\ntitle = "Bound ordering"\n'
+                'text = "When lo > hi, clamp shall return lo."\n'
+                'verification = ["test"]\ntest_types = ["normal", "robustness"]\n'
+                '[[requirement]]\n'
+                'id = "CON-001"\nlevel = "CON"\ntitle = "Caller validates range"\n'
+                'text = "Integrator shall ensure deterministic invocation."\n'
+                'verification = ["inspection"]\n',
+                encoding="utf-8",
+            )
+            (root / "src" / "clamp.cpp").write_text(
+                "// @implements REQ-HLR-001, REQ-LLR-001\n"
+                "int clamp_val(int x, int lo, int hi) noexcept {\n"
+                "    if (lo > hi) { return lo; }\n"
+                "    return x < lo ? lo : (x > hi ? hi : x);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_clamp.cpp").write_text(
+                "// @verifies REQ-HLR-001 [normal, robustness]\n"
+                "// @verifies REQ-LLR-001 [normal, robustness]\n"
+                "int main() { return 0; }\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-trace"\nlanguages = ["c++17"]\nsources = ["src/**/*.cpp"]\n'
+                '[trace]\nenabled = true\nspecs = ["spec/reqs/*.toml"]\ntest_files = ["tests/**/*.cpp"]\n'
+                'require_all_sources_traced = true\nrequire_all_tests_traced = true\nrequire_robustness_tests = true\n',
+                encoding="utf-8",
+            )
+
+            out_dir = root / "trace-out"
+            self.assertEqual(cli_main(["--manifest", str(manifest), "validate"]), 0)
+            self.assertEqual(cli_main(["--manifest", str(manifest), "trace", "--out-dir", str(out_dir)]), 0)
+            rtm = json.loads((out_dir / "rtm.json").read_text(encoding="utf-8"))
+            self.assertEqual(rtm["summary"]["total_requirements"], 3)
+            self.assertEqual(rtm["summary"]["violation_count"], 0)
+            self.assertTrue((out_dir / "rtm.md").is_file())
+
+            # Remove robustness tag -> must fail
+            (root / "tests" / "test_clamp.cpp").write_text(
+                "// @verifies REQ-HLR-001 [normal]\n"
+                "// @verifies REQ-LLR-001 [normal, robustness]\n"
+                "int main() { return 0; }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(cli_main(["--manifest", str(manifest), "trace", "--out-dir", str(out_dir)]), 1)
+
+            # Restore robustness tag, add dangling anchor -> must fail
+            (root / "tests" / "test_clamp.cpp").write_text(
+                "// @verifies REQ-HLR-001 [normal, robustness]\n"
+                "// @verifies REQ-LLR-001 [normal, robustness]\n"
+                "// @verifies REQ-DOES-NOT-EXIST [normal]\n"
+                "int main() { return 0; }\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(cli_main(["--manifest", str(manifest), "trace", "--out-dir", str(out_dir)]), 1)
+
+            # Restore test file, add untraced source -> must fail
+            (root / "tests" / "test_clamp.cpp").write_text(
+                "// @verifies REQ-HLR-001 [normal, robustness]\n"
+                "// @verifies REQ-LLR-001 [normal, robustness]\n"
+                "int main() { return 0; }\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "untraced.cpp").write_text("int untraced() { return 1; }\n", encoding="utf-8")
+            self.assertEqual(cli_main(["--manifest", str(manifest), "trace", "--out-dir", str(out_dir)]), 1)
+
+    def test_target_test_qemu_cortex_m_stack_hwm_and_custom_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+
+            (root / "include" / "sum.hpp").write_text(
+                "#ifndef SUM_HPP\n#define SUM_HPP\n#include <cstdint>\n"
+                "std::uint32_t sum_two(std::uint32_t a, std::uint32_t b) noexcept;\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "sum.cpp").write_text(
+                '#include "sum.hpp"\n'
+                "std::uint32_t sum_two(std::uint32_t a, std::uint32_t b) noexcept { return a + b; }\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_a.cpp").write_text(
+                '#include "sum.hpp"\n#include <cstdio>\n'
+                'int main() { std::printf("test_a ok\\n"); return sum_two(2U, 3U) == 5U ? 0 : 1; }\n',
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_b.cpp").write_text(
+                '#include "sum.hpp"\n#include <cstdio>\n'
+                'int main() { std::printf("test_b ok\\n"); return sum_two(10U, 20U) == 30U ? 0 : 2; }\n',
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_qemu LANGUAGES CXX)\n"
+                "add_library(demo_sum STATIC src/sum.cpp)\n"
+                "target_compile_features(demo_sum PUBLIC cxx_std_17)\n"
+                "target_include_directories(demo_sum PUBLIC include)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-qemu"\nlanguages = ["c++17"]\n'
+                'sources = ["include/**/*.hpp", "src/**/*.cpp"]\n'
+                '[embedded]\nenabled = true\nname = "cortex-m7"\n'
+                'c_flags = "-mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -O2 -ffunction-sections -fdata-sections"\n'
+                'cxx_flags = "-mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics -ffunction-sections -fdata-sections"\n'
+                'artifacts = ["libdemo_sum.a"]\n'
+                '[target_test]\nenabled = true\nmode = "qemu_cortex_m"\nmachine = "mps2-an500"\ncpu = "cortex-m7"\n'
+                'trap_unaligned = true\ninclude_dirs = ["include"]\n'
+                'test_sources = ["tests/test_a.cpp", "tests/test_b.cpp"]\n'
+                'max_stack_hwm_bytes = 65536\n',
+                encoding="utf-8",
+            )
+
+            out_dir = root / "tgt-out"
+            rc_ok = cli_main(
+                [
+                    "--manifest",
+                    str(manifest),
+                    "target-test",
+                    "--build-dir",
+                    str(root / "b-tgt"),
+                    "--out-dir",
+                    str(out_dir),
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            rep = json.loads((out_dir / "target_svr.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["status"], "PASS")
+            self.assertEqual(rep["target_exit_code"], 0)
+            self.assertGreater(rep["stack_hwm_bytes"], 0)
+            self.assertIn("test_a ok", rep["console_output"])
+            self.assertIn("test_b ok", rep["console_output"])
+            self.assertEqual(len(rep["elf_sha256"]), 64)
+
+            # Impossibly small stack HWM budget must fail
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8").replace("max_stack_hwm_bytes = 65536", "max_stack_hwm_bytes = 4"),
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "target-test", "--build-dir", str(root / "b-tgt"), "--out-dir", str(out_dir)]),
+                1,
+            )
+
+            # Failing test must return non-zero
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8").replace("max_stack_hwm_bytes = 4", "max_stack_hwm_bytes = 65536"),
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_b.cpp").write_text("int main() { return 7; }\n", encoding="utf-8")
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "target-test", "--build-dir", str(root / "b-tgt"), "--out-dir", str(out_dir)]),
+                1,
+            )
+
+            # custom_command mode
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-custom"\nlanguages = ["c++17"]\nsources = ["src/**/*.cpp"]\n'
+                '[target_test]\nenabled = true\nmode = "custom_command"\n'
+                'command = ["python3", "-c", "print(\'custom target ok\')"]\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "target-test", "--out-dir", str(out_dir)]),
+                0,
+            )
+
+    def test_coupling_dynamic_coverage_and_mutable_global_guard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            (root / "tests").mkdir()
+
+            (root / "include" / "b.hpp").write_text(
+                "#ifndef B_HPP\n#define B_HPP\nint helper_b(int x) noexcept;\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "b.cpp").write_text(
+                '#include "b.hpp"\nint helper_b(int x) noexcept { return x * 2; }\n',
+                encoding="utf-8",
+            )
+            (root / "include" / "a.hpp").write_text(
+                "#ifndef A_HPP\n#define A_HPP\nint entry_a(int x, bool flag) noexcept;\n#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "a.cpp").write_text(
+                '#include "a.hpp"\n#include "b.hpp"\n'
+                "int entry_a(int x, bool flag) noexcept {\n"
+                "    if (x > 0 && flag) { return helper_b(x) + 1; }\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "test_ab.cpp").write_text(
+                '#include "a.hpp"\n'
+                "int main() {\n"
+                "    if (entry_a(3, true) != 7) return 1;\n"
+                "    if (entry_a(0, true) != 0) return 2;\n"
+                "    if (entry_a(3, false) != 0) return 3;\n"
+                "    return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_cpl LANGUAGES CXX)\n"
+                "enable_testing()\n"
+                "add_library(demo_ab STATIC src/a.cpp src/b.cpp)\n"
+                "target_compile_features(demo_ab PUBLIC cxx_std_17)\n"
+                "target_include_directories(demo_ab PUBLIC include)\n"
+                "add_executable(test_ab tests/test_ab.cpp)\n"
+                "target_link_libraries(test_ab PRIVATE demo_ab)\n"
+                "add_test(NAME test_ab COMMAND test_ab)\n",
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-cpl"\nlanguages = ["c++17"]\nsources = ["include/**/*.hpp", "src/**/*.cpp"]\n'
+                '[coverage]\nmode = "strict"\nrunner = "ctest"\nmin_line = 100\nmin_branch = 100\nmin_mcdc = 100\n'
+                '[coupling]\nenabled = true\nforbid_mutable_globals = true\nrequire_all_controls_covered = true\n',
+                encoding="utf-8",
+            )
+
+            cov_build = root / "b-cov"
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "coverage", "--build-dir", str(cov_build), "--no-html"]),
+                0,
+            )
+
+            cpl_out = root / "cpl-out"
+            rc_cpl = cli_main(
+                [
+                    "--manifest",
+                    str(manifest),
+                    "coupling",
+                    "--build-dir",
+                    str(root / "b-cpl"),
+                    "--out-dir",
+                    str(cpl_out),
+                    "--coverage-dir",
+                    str(cov_build / "coverage"),
+                ]
+            )
+            self.assertEqual(rc_cpl, 0)
+            rep = json.loads((cpl_out / "coupling.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["summary"]["control_edge_count"], 1)
+            self.assertEqual(rep["summary"]["covered_control_edges"], 1)
+            self.assertEqual(rep["summary"]["mutable_global_count"], 0)
+            self.assertEqual(rep["control_couplings"][0]["caller_module"], "src/a.cpp")
+            self.assertEqual(rep["control_couplings"][0]["callee_module"], "src/b.cpp")
+
+            # Add mutable global -> must fail forbid_mutable_globals
+            (root / "src" / "b.cpp").write_text(
+                '#include "b.hpp"\nint g_mutable_state = 0;\nint helper_b(int x) noexcept { return x * 2 + g_mutable_state; }\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cli_main(
+                    [
+                        "--manifest",
+                        str(manifest),
+                        "coupling",
+                        "--build-dir",
+                        str(root / "b-cpl"),
+                        "--out-dir",
+                        str(cpl_out),
+                    ]
+                ),
+                1,
+            )
+
+    def test_do332_oot_inventory_deactivated_code_and_scorecard(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "include").mkdir()
+            (root / "src").mkdir()
+            (root / "docs").mkdir()
+
+            (root / "include" / "iface.hpp").write_text(
+                "#ifndef IFACE_HPP\n#define IFACE_HPP\n"
+                "class Base {\n"
+                "public:\n"
+                "    virtual ~Base() = default;\n"
+                "    virtual int eval(int x) const noexcept = 0;\n"
+                "};\n"
+                "class Impl final : public Base {\n"
+                "public:\n"
+                "    int eval(int x) const noexcept override;\n"
+                "};\n"
+                "#endif\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "iface.cpp").write_text(
+                '#include "iface.hpp"\n'
+                "int Impl::eval(int x) const noexcept {\n"
+                "#ifdef DEMO_FAST_PATH\n"
+                "    return x;\n"
+                "#else\n"
+                "    return x + 1;\n"
+                "#endif\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (root / "CMakeLists.txt").write_text(
+                "cmake_minimum_required(VERSION 3.18)\n"
+                "project(demo_d3 LANGUAGES CXX)\n"
+                "add_library(demo_d3 STATIC src/iface.cpp)\n"
+                "target_compile_features(demo_d3 PUBLIC cxx_std_17)\n"
+                "target_include_directories(demo_d3 PUBLIC include)\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "deactivated_code.toml").write_text(
+                'schema_version = 1\n'
+                '[[entry]]\n'
+                'id = "DEACT-001"\nkind = "compile_option"\nsymbol = "DEMO_FAST_PATH"\nfiles = ["src/iface.cpp"]\n'
+                'rationale = "Optional fast-path configuration."\n'
+                'verification = "Disabled in flight configuration."\n',
+                encoding="utf-8",
+            )
+            manifest = root / ".sfwa-qa.toml"
+            manifest.write_text(
+                'schema_version = 1\n'
+                '[project]\nname = "sfwa/demo-d3"\nlanguages = ["c++17"]\nsources = ["include/**/*.hpp", "src/**/*.cpp"]\n'
+                '[embedded]\nenabled = true\nname = "cortex-m7"\n'
+                'cxx_flags = "-mcpu=cortex-m7 -mthumb -O2 -fno-exceptions -fno-rtti -fno-threadsafe-statics"\n'
+                'artifacts = ["libdemo_d3.a"]\n'
+                '[do332]\nenabled = true\ndeactivated_code = "docs/deactivated_code.toml"\n'
+                '[scorecard]\nenabled = true\ndefault_dal = "A"\n',
+                encoding="utf-8",
+            )
+
+            d3_out = root / "d3-out"
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "do332", "--build-dir", str(root / "b-d3"), "--out-dir", str(d3_out)]),
+                0,
+            )
+            d3 = json.loads((d3_out / "do332.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(d3["virtual_methods"]), 1)
+            self.assertEqual(len(d3["object_inspection"]["rtti_symbols"]), 0)
+            self.assertEqual(len(d3["object_inspection"]["exception_symbols"]), 0)
+            self.assertEqual(len(d3["object_inspection"]["init_array_sections"]), 0)
+            self.assertEqual(d3["deactivated_registry"][0]["matched_count"], 1)
+
+            # Scorecard DAL A vs DAL C
+            sc_out = root / "sc-out"
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "scorecard", "--dal", "A", "--do332-dir", str(d3_out), "--out-dir", str(sc_out)]),
+                0,
+            )
+            sc_a = json.loads((sc_out / "scorecard_dal_A.json").read_text(encoding="utf-8"))
+            a7_5 = next(o for o in sc_a["objectives"] if o["id"] == "A-7.5")
+            a7_9 = next(o for o in sc_a["objectives"] if o["id"] == "A-7.9")
+            self.assertEqual(a7_5["status"], "MISSING")
+            self.assertEqual(a7_9["status"], "PREQUALIFIED")
+            # --fail-on-missing must exit 1 when required objectives are missing
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "scorecard", "--dal", "A", "--do332-dir", str(d3_out), "--out-dir", str(sc_out), "--fail-on-missing"]),
+                1,
+            )
+            # DAL C marks MC/DC (A-7.5) as N/A
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "scorecard", "--dal", "C", "--do332-dir", str(d3_out), "--out-dir", str(sc_out)]),
+                0,
+            )
+            sc_c = json.loads((sc_out / "scorecard_dal_C.json").read_text(encoding="utf-8"))
+            self.assertEqual(next(o for o in sc_c["objectives"] if o["id"] == "A-7.5")["status"], "N/A")
+
+            # Undocumented #ifdef must fail do332
+            (root / "src" / "iface.cpp").write_text(
+                (root / "src" / "iface.cpp").read_text(encoding="utf-8") + "#ifdef SECRET_SWITCH\n#endif\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                cli_main(["--manifest", str(manifest), "do332", "--build-dir", str(root / "b-d3"), "--out-dir", str(d3_out)]),
+                1,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

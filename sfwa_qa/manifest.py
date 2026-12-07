@@ -164,6 +164,66 @@ REQUIRED_SAFETY_MANUAL_HEADINGS: tuple[str, ...] = (
 
 
 @dataclass(frozen=True)
+class TraceConfig:
+    enabled: bool = False
+    specs: tuple[str, ...] = ("spec/reqs/*.toml",)
+    test_files: tuple[str, ...] = ("tests/**/*.c", "tests/**/*.cpp", "test/**/*.c", "test/**/*.cpp")
+    test_exclude: tuple[str, ...] = ()
+    require_robustness_tests: bool = True
+    require_all_sources_traced: bool = True
+    require_all_tests_traced: bool = True
+
+
+@dataclass(frozen=True)
+class TargetTestConfig:
+    enabled: bool = False
+    mode: str = "qemu_cortex_m"  # "qemu_cortex_m" | "custom_command"
+    machine: str = "mps2-an500"
+    cpu: str = "cortex-m7"
+    qemu_bin: str = "qemu-system-arm"
+    c_flags: str = ""
+    cxx_flags: str = ""
+    cmake_args: tuple[str, ...] = ()
+    runner_target: str | None = None
+    test_sources: tuple[str, ...] = ()
+    library_targets: tuple[str, ...] = ()
+    include_dirs: tuple[str, ...] = ("include",)
+    trap_unaligned: bool = True
+    use_rdimon: bool = True
+    max_stack_hwm_bytes: int | None = None
+    timeout_seconds: int = 60
+    command: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class CouplingConfig:
+    enabled: bool = False
+    require_all_controls_covered: bool = True
+    forbid_mutable_globals: bool = True
+    cmake_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Do332Config:
+    enabled: bool = False
+    deactivated_code: str | None = "docs/deactivated_code.toml"
+    forbid_rtti: bool = True
+    forbid_exceptions: bool = True
+    forbid_dynamic_cast: bool = True
+    forbid_multiple_inheritance: bool = True
+    forbid_init_array: bool = True
+    max_inheritance_depth: int = 1
+    fail_on_undocumented_ifdefs: bool = True
+    fail_on_stale_deactivated: bool = True
+    cmake_args: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ScorecardConfig:
+    default_dal: str = "A"
+
+
+@dataclass(frozen=True)
 class Manifest:
     root: Path
     path: Path
@@ -175,6 +235,11 @@ class Manifest:
     embedded: EmbeddedConfig
     resources: ResourcesConfig = field(default_factory=ResourcesConfig)
     prequal: PrequalConfig = field(default_factory=PrequalConfig)
+    trace: TraceConfig = field(default_factory=TraceConfig)
+    target_test: TargetTestConfig = field(default_factory=TargetTestConfig)
+    coupling: CouplingConfig = field(default_factory=CouplingConfig)
+    do332: Do332Config = field(default_factory=Do332Config)
+    scorecard: ScorecardConfig = field(default_factory=ScorecardConfig)
 
 
 @dataclass(frozen=True)
@@ -459,6 +524,83 @@ def load_manifest(manifest_path: Path) -> Manifest:
         or ("safety-impact", "bug", "defect", "critical"),
     )
 
+    tr_raw = data.get("trace", {})
+    if not isinstance(tr_raw, dict):
+        raise ManifestError("[trace] must be a table")
+    trace = TraceConfig(
+        enabled=bool(tr_raw.get("enabled", False)),
+        specs=_as_str_tuple(tr_raw.get("specs"), "trace.specs") or ("spec/reqs/*.toml",),
+        test_files=_as_str_tuple(tr_raw.get("test_files"), "trace.test_files")
+        or ("tests/**/*.c", "tests/**/*.cpp", "test/**/*.c", "test/**/*.cpp"),
+        test_exclude=_as_str_tuple(tr_raw.get("test_exclude"), "trace.test_exclude"),
+        require_robustness_tests=bool(tr_raw.get("require_robustness_tests", True)),
+        require_all_sources_traced=bool(tr_raw.get("require_all_sources_traced", True)),
+        require_all_tests_traced=bool(tr_raw.get("require_all_tests_traced", True)),
+    )
+
+    tt_raw = data.get("target_test", {})
+    if not isinstance(tt_raw, dict):
+        raise ManifestError("[target_test] must be a table")
+    tt_mode = tt_raw.get("mode", "qemu_cortex_m")
+    if tt_mode not in ("qemu_cortex_m", "custom_command"):
+        raise ManifestError(f"Invalid target_test.mode {tt_mode!r} (valid: qemu_cortex_m, custom_command)")
+    target_test = TargetTestConfig(
+        enabled=bool(tt_raw.get("enabled", False)),
+        mode=tt_mode,
+        machine=_as_opt_str(tt_raw.get("machine"), "target_test.machine") or "mps2-an500",
+        cpu=_as_opt_str(tt_raw.get("cpu"), "target_test.cpu") or "cortex-m7",
+        qemu_bin=_as_opt_str(tt_raw.get("qemu_bin"), "target_test.qemu_bin") or "qemu-system-arm",
+        c_flags=_as_opt_str(tt_raw.get("c_flags"), "target_test.c_flags") or embedded.c_flags,
+        cxx_flags=_as_opt_str(tt_raw.get("cxx_flags"), "target_test.cxx_flags") or embedded.cxx_flags,
+        cmake_args=_as_str_tuple(tt_raw.get("cmake_args"), "target_test.cmake_args"),
+        runner_target=_as_opt_str(tt_raw.get("runner_target"), "target_test.runner_target"),
+        test_sources=_as_str_tuple(tt_raw.get("test_sources"), "target_test.test_sources"),
+        library_targets=_as_str_tuple(tt_raw.get("library_targets"), "target_test.library_targets"),
+        include_dirs=_as_str_tuple(tt_raw.get("include_dirs"), "target_test.include_dirs") or ("include",),
+        trap_unaligned=bool(tt_raw.get("trap_unaligned", True)),
+        use_rdimon=bool(tt_raw.get("use_rdimon", True)),
+        max_stack_hwm_bytes=_opt_nonneg_int(tt_raw.get("max_stack_hwm_bytes"), "target_test.max_stack_hwm_bytes"),
+        timeout_seconds=int(tt_raw.get("timeout_seconds", 60)),
+        command=_as_str_tuple(tt_raw.get("command"), "target_test.command"),
+    )
+    if target_test.enabled and target_test.mode == "custom_command" and not target_test.command:
+        raise ManifestError("target_test.mode='custom_command' requires non-empty 'target_test.command'")
+
+    cp_raw = data.get("coupling", {})
+    if not isinstance(cp_raw, dict):
+        raise ManifestError("[coupling] must be a table")
+    coupling = CouplingConfig(
+        enabled=bool(cp_raw.get("enabled", False)),
+        require_all_controls_covered=bool(cp_raw.get("require_all_controls_covered", True)),
+        forbid_mutable_globals=bool(cp_raw.get("forbid_mutable_globals", True)),
+        cmake_args=_as_str_tuple(cp_raw.get("cmake_args"), "coupling.cmake_args"),
+    )
+
+    d3_raw = data.get("do332", {})
+    if not isinstance(d3_raw, dict):
+        raise ManifestError("[do332] must be a table")
+    do332 = Do332Config(
+        enabled=bool(d3_raw.get("enabled", False)),
+        deactivated_code=_as_opt_str(d3_raw.get("deactivated_code"), "do332.deactivated_code"),
+        forbid_rtti=bool(d3_raw.get("forbid_rtti", True)),
+        forbid_exceptions=bool(d3_raw.get("forbid_exceptions", True)),
+        forbid_dynamic_cast=bool(d3_raw.get("forbid_dynamic_cast", True)),
+        forbid_multiple_inheritance=bool(d3_raw.get("forbid_multiple_inheritance", True)),
+        forbid_init_array=bool(d3_raw.get("forbid_init_array", True)),
+        max_inheritance_depth=int(d3_raw.get("max_inheritance_depth", 1)),
+        fail_on_undocumented_ifdefs=bool(d3_raw.get("fail_on_undocumented_ifdefs", True)),
+        fail_on_stale_deactivated=bool(d3_raw.get("fail_on_stale_deactivated", True)),
+        cmake_args=_as_str_tuple(d3_raw.get("cmake_args"), "do332.cmake_args"),
+    )
+
+    sc_raw = data.get("scorecard", {})
+    if not isinstance(sc_raw, dict):
+        raise ManifestError("[scorecard] must be a table")
+    dal = str(sc_raw.get("default_dal", "A")).upper()
+    if dal not in ("A", "B", "C", "D"):
+        raise ManifestError(f"Invalid scorecard.default_dal {dal!r} (valid: A, B, C, D)")
+    scorecard = ScorecardConfig(default_dal=dal)
+
     return Manifest(
         root=path.parent,
         path=path,
@@ -470,6 +612,11 @@ def load_manifest(manifest_path: Path) -> Manifest:
         embedded=embedded,
         resources=resources,
         prequal=prequal,
+        trace=trace,
+        target_test=target_test,
+        coupling=coupling,
+        do332=do332,
+        scorecard=scorecard,
     )
 
 

@@ -9,15 +9,20 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .coupling import run_coupling_analysis
 from .coverage import run_coverage
+from .do332 import load_deactivated_registry, run_do332_check
 from .host_tests import run_host_tests
 from .manifest import ManifestError, load_deviations, load_manifest, validate_safety_manual
 from .misra import run_misra_check
 from .release_pack import run_release_pack
 from .resources import run_resources_check
+from .scorecard import run_scorecard
 from .symbols import check_artifacts_symbols, run_embedded_check
 from .sync import sync_repo_configs
+from .target_test import run_target_test
 from .test_report import run_test_report
+from .trace import load_requirements, run_trace_check
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -142,7 +147,74 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qdp.add_argument("--svr-dir", type=Path, default=None, help="Include svr.json/svr.md from directory")
     p_qdp.add_argument("--resources-dir", type=Path, default=None, help="Include resources.json/resources.md from directory")
     p_qdp.add_argument("--coverage-dir", type=Path, default=None, help="Include live coverage summary from directory")
+    p_qdp.add_argument("--trace-dir", type=Path, default=None, help="Include rtm.json/rtm.md from directory")
+    p_qdp.add_argument("--target-svr-dir", type=Path, default=None, help="Include target_svr.json/target_svr.md from directory")
+    p_qdp.add_argument("--coupling-dir", type=Path, default=None, help="Include coupling.json/coupling.md from directory")
+    p_qdp.add_argument("--do332-dir", type=Path, default=None, help="Include do332.json/do332.md from directory")
+    p_qdp.add_argument("--scorecard-dir", type=Path, default=None, help="Include scorecard_dal_*.{json,md} from directory")
     p_qdp.add_argument("--require-clean-git", action="store_true", help="Fail if working tree has uncommitted changes")
+
+    # trace (Phase 2: Requirements-as-Code & Bidirectional RTM)
+    p_tr = sub.add_parser(
+        "trace",
+        help="Verify bidirectional requirements traceability (spec/reqs/*.toml <-> @implements <-> @verifies) and generate RTM",
+    )
+    p_tr.add_argument("--out-dir", type=Path, default=None, help="Output directory for rtm.json and rtm.md")
+
+    # target-test (Phase 2: Bare-metal Cortex-M QEMU or custom target verification)
+    p_tt = sub.add_parser(
+        "target-test",
+        help="Execute unit tests on bare-metal Cortex-M QEMU (with UNALIGN_TRP & stack HWM) or custom target runner",
+    )
+    p_tt.add_argument("--build-dir", type=Path, default=None)
+    p_tt.add_argument("--out-dir", type=Path, default=None)
+    p_tt.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
+
+    # coupling (Phase 3: DO-178C §6.4.4.2.c Data & Control Coupling via LLVM IR)
+    p_cp = sub.add_parser(
+        "coupling",
+        help="Analyze cross-module Data & Control Coupling via LLVM IR and optionally cross-check coverage.json",
+    )
+    p_cp.add_argument("--build-dir", type=Path, default=None)
+    p_cp.add_argument("--out-dir", type=Path, default=None)
+    p_cp.add_argument(
+        "--coverage-dir",
+        type=Path,
+        default=None,
+        help="Optional coverage output directory containing coverage.json for dynamic coupling verification",
+    )
+    p_cp.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
+    p_cp.add_argument("--cc", default=os.environ.get("CC", "clang-20"))
+    p_cp.add_argument("--cxx", default=os.environ.get("CXX", "clang++-20"))
+
+    # do332 (Phase 3: DO-332 C++ OOT Inventory & DO-178C §6.4.4.3.d Deactivated-Code Registry)
+    p_d3 = sub.add_parser(
+        "do332",
+        help="Inspect C++ OOT usage (virtuals/vtables/RTTI/exceptions/.init_array) and audit deactivated_code.toml",
+    )
+    p_d3.add_argument("--build-dir", type=Path, default=None)
+    p_d3.add_argument("--out-dir", type=Path, default=None)
+    p_d3.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
+
+    # scorecard (Phase 3: DO-178C Annex A Pre-Qualification Scorecard)
+    p_sc = sub.add_parser(
+        "scorecard",
+        help="Generate DO-178C Annex A (Tables A-1..A-10) pre-qualification compliance scorecard",
+    )
+    p_sc.add_argument("--dal", choices=["A", "B", "C", "D"], default=None, help="Target DAL (default from manifest)")
+    p_sc.add_argument("--out-dir", type=Path, default=None)
+    p_sc.add_argument("--trace-dir", type=Path, default=None)
+    p_sc.add_argument("--svr-dir", type=Path, default=None)
+    p_sc.add_argument("--target-svr-dir", type=Path, default=None)
+    p_sc.add_argument("--resources-dir", type=Path, default=None)
+    p_sc.add_argument("--coupling-dir", type=Path, default=None)
+    p_sc.add_argument("--do332-dir", type=Path, default=None)
+    p_sc.add_argument("--qdp-dir", type=Path, default=None)
+    p_sc.add_argument(
+        "--fail-on-missing",
+        action="store_true",
+        help="Exit non-zero if any pre-qualifiable DO-178C objective is MISSING",
+    )
 
     # symbols (standalone)
     p_sym = sub.add_parser("symbols", help="Inspect .a/.o/.elf artifacts directly for forbidden undefined symbols")
@@ -189,13 +261,22 @@ def main(argv: list[str] | None = None) -> int:
                 dev_path = manifest.root / manifest.misra.deviations
                 if dev_path.is_file():
                     dev_count = len(load_deviations(dev_path))
-            sm_note = ""
+            extras: list[str] = []
             if manifest.prequal.safety_manual:
                 validate_safety_manual(manifest.root / manifest.prequal.safety_manual)
-                sm_note = f", safety_manual={manifest.prequal.safety_manual}"
+                extras.append(f"safety_manual={manifest.prequal.safety_manual}")
+            if manifest.do332.deactivated_code:
+                deact_path = manifest.root / manifest.do332.deactivated_code
+                if deact_path.is_file():
+                    deact_count = len(load_deactivated_registry(deact_path))
+                    extras.append(f"deactivated={deact_count}")
+            if manifest.trace.enabled:
+                req_count = len(load_requirements(manifest))
+                extras.append(f"reqs={req_count}")
+            extra_str = (", " + ", ".join(extras)) if extras else ""
             print(
                 f"[VALIDATE] OK: {manifest.path} ({manifest.project.name}, "
-                f"languages={list(manifest.project.languages)}, deviations={dev_count}{sm_note})"
+                f"languages={list(manifest.project.languages)}, deviations={dev_count}{extra_str})"
             )
             return 0
 
@@ -314,7 +395,60 @@ def main(argv: list[str] | None = None) -> int:
                 svr_dir=args.svr_dir,
                 resources_dir=args.resources_dir,
                 coverage_dir=args.coverage_dir,
+                trace_dir=args.trace_dir,
+                target_svr_dir=args.target_svr_dir,
+                coupling_dir=args.coupling_dir,
+                do332_dir=args.do332_dir,
+                scorecard_dir=args.scorecard_dir,
                 require_clean_git=args.require_clean_git,
+            )
+
+        if args.command == "trace":
+            return run_trace_check(
+                manifest,
+                out_dir=args.out_dir,
+            )
+
+        if args.command == "target-test":
+            return run_target_test(
+                manifest,
+                build_dir=args.build_dir,
+                out_dir=args.out_dir,
+                cmake=args.cmake,
+            )
+
+        if args.command == "coupling":
+            return run_coupling_analysis(
+                manifest,
+                build_dir=args.build_dir,
+                out_dir=args.out_dir,
+                coverage_dir=args.coverage_dir,
+                cmake=args.cmake,
+                cc=args.cc,
+                cxx=args.cxx,
+            )
+
+        if args.command == "do332":
+            return run_do332_check(
+                manifest,
+                build_dir=args.build_dir,
+                out_dir=args.out_dir,
+                cmake=args.cmake,
+            )
+
+        if args.command == "scorecard":
+            return run_scorecard(
+                manifest,
+                dal=args.dal,
+                out_dir=args.out_dir,
+                trace_dir=args.trace_dir,
+                svr_dir=args.svr_dir,
+                target_svr_dir=args.target_svr_dir,
+                resources_dir=args.resources_dir,
+                coupling_dir=args.coupling_dir,
+                do332_dir=args.do332_dir,
+                qdp_dir=args.qdp_dir,
+                fail_on_missing=args.fail_on_missing,
             )
 
     except (ManifestError, RuntimeError, subprocess.CalledProcessError) as exc:

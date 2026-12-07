@@ -59,6 +59,7 @@ def _collect_build_qa_files(manifest: Manifest) -> list[dict[str, Any]]:
         manifest.misra.baseline,
         manifest.misra.sync_clang_tidy,
         manifest.prequal.safety_manual,
+        manifest.do332.deactivated_code,
     ):
         if opt:
             candidates.append(opt)
@@ -214,7 +215,7 @@ def _render_vdd_markdown(
         "- `SCI.json` / `SCI.md` — Software Configuration Index & SHA-256 inventory",
         "- `VDD.md` — Version Description Document & change history",
         "- `OPR.json` / `OPR.md` — Open Problem Reports snapshot",
-        "- `evidence/` — Coverage baselines, MISRA deviations/baseline, SVR, resource bounds, and Safety Manual",
+        "- `evidence/` — Coverage baselines, MISRA deviations/baseline, Safety Manual, deactivated-code registry, SVR, target SVR, RTM, resource bounds, data/control coupling, DO-332 audit, and DO-178C scorecard",
         "- `SHA256SUMS.txt` — Cryptographic integrity manifest of the entire package",
         "",
         "## Change History",
@@ -270,6 +271,11 @@ def run_release_pack(
     svr_dir: Path | None = None,
     resources_dir: Path | None = None,
     coverage_dir: Path | None = None,
+    trace_dir: Path | None = None,
+    target_svr_dir: Path | None = None,
+    coupling_dir: Path | None = None,
+    do332_dir: Path | None = None,
+    scorecard_dir: Path | None = None,
     require_clean_git: bool = False,
 ) -> int:
     from .manifest import validate_safety_manual
@@ -302,12 +308,15 @@ def run_release_pack(
         "clang": probe_tool_version("clang-20") or probe_tool_version("clang"),
         "gcc": probe_tool_version("gcc"),
         "arm_none_eabi_gcc": probe_tool_version(manifest.embedded.c_compiler) if manifest.embedded.enabled else None,
+        "qemu_system_arm": probe_tool_version(manifest.target_test.qemu_bin) if manifest.target_test.enabled else None,
         "llvm_cov": probe_tool_version("llvm-cov-20") or probe_tool_version("llvm-cov"),
         "clang_tidy": probe_tool_version("clang-tidy-20") or probe_tool_version("clang-tidy"),
         "cppcheck": probe_tool_version("cppcheck"),
         "cmake": probe_tool_version("cmake"),
         "python": probe_tool_version(sys.executable),
     }
+
+    spec_patterns = tuple(dict.fromkeys((*manifest.prequal.spec_files, *manifest.trace.specs)))
 
     sci: dict[str, Any] = {
         "schema_version": 1,
@@ -327,7 +336,7 @@ def run_release_pack(
         "toolchains": toolchains,
         "items": {
             "sources": _collect_category_files(manifest.root, manifest.project.sources, manifest.project.exclude),
-            "specifications": _collect_category_files(manifest.root, manifest.prequal.spec_files),
+            "specifications": _collect_category_files(manifest.root, spec_patterns),
             "tests": _collect_category_files(manifest.root, manifest.prequal.test_files),
             "build_and_qa": _collect_build_qa_files(manifest),
         },
@@ -342,6 +351,7 @@ def run_release_pack(
         manifest.misra.deviations,
         manifest.misra.baseline,
         manifest.prequal.safety_manual,
+        manifest.do332.deactivated_code,
     ]
     for rel in checked_in_evidence:
         if not rel:
@@ -353,8 +363,12 @@ def run_release_pack(
 
     for cat_name, opt_dir, names in (
         ("svr", svr_dir, ("svr.json", "svr.md", "junit.xml")),
+        ("target_svr", target_svr_dir, ("target_svr.json", "target_svr.md")),
         ("resources", resources_dir, ("resources.json", "resources.md")),
         ("coverage", coverage_dir, ("report.txt", "summary.json", "metadata.json")),
+        ("trace", trace_dir, ("rtm.json", "rtm.md")),
+        ("coupling", coupling_dir, ("coupling.json", "coupling.md")),
+        ("do332", do332_dir, ("do332.json", "do332.md")),
     ):
         if opt_dir is None:
             continue
@@ -364,6 +378,13 @@ def run_release_pack(
                 dst_sub = evidence_dir / cat_name
                 dst_sub.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst_sub / fname)
+
+    if scorecard_dir is not None and scorecard_dir.is_dir():
+        for src in sorted(scorecard_dir.glob("scorecard_dal_*.*")):
+            if src.is_file() and src.suffix in (".json", ".md"):
+                dst_sub = evidence_dir / "scorecard"
+                dst_sub.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dst_sub / src.name)
 
     (pack_dir / "SCI.json").write_text(json.dumps(sci, indent=2) + "\n", encoding="utf-8")
     (pack_dir / "SCI.md").write_text(_render_sci_markdown(sci), encoding="utf-8")
