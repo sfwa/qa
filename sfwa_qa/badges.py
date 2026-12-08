@@ -61,18 +61,25 @@ def _load_json_file(path: Path) -> dict[str, Any]:
     return data
 
 
-def _load_optional_evidence(directory: Path | None, filename: str) -> tuple[str, dict[str, Any]] | None:
+def _load_optional_evidence(
+    directory: Path | None,
+    filename: str,
+    *,
+    qdp_category: str | None = None,
+) -> tuple[str, dict[str, Any]] | None:
     if directory is None:
         return None
     if directory.is_file():
-        return directory.name, _load_json_file(directory)
-    cand = directory / filename
-    if cand.is_file():
-        return filename, _load_json_file(cand)
-    # Also support pointing at a QDP root where artifacts live under evidence/
-    ev_cand = directory / "evidence" / filename
-    if ev_cand.is_file():
-        return filename, _load_json_file(ev_cand)
+        rc = directory.resolve()
+        return f"{filename} ({rc})", _load_json_file(rc)
+    candidates = [directory / filename]
+    if qdp_category:
+        candidates.append(directory / "evidence" / qdp_category / filename)
+    candidates.append(directory / "evidence" / filename)
+    for cand in candidates:
+        if cand.is_file():
+            rc = cand.resolve()
+            return f"{filename} ({rc})", _load_json_file(rc)
     return None
 
 
@@ -87,12 +94,13 @@ def _discover_coverage_results(coverage_dirs: list[Path] | None) -> list[tuple[s
         if p.is_file():
             candidates.append(p)
         elif p.is_dir():
-            direct = p / "coverage_result.json"
-            if direct.is_file():
-                candidates.append(direct)
-            ev_direct = p / "evidence" / "coverage_result.json"
-            if ev_direct.is_file():
-                candidates.append(ev_direct)
+            for direct in (
+                p / "coverage_result.json",
+                p / "evidence" / "coverage" / "coverage_result.json",
+                p / "evidence" / "coverage_result.json",
+            ):
+                if direct.is_file():
+                    candidates.append(direct)
             for sub in sorted(p.glob("*/coverage_result.json")):
                 if sub.is_file():
                     candidates.append(sub)
@@ -101,7 +109,7 @@ def _discover_coverage_results(coverage_dirs: list[Path] | None) -> list[tuple[s
             if rc in seen_paths:
                 continue
             seen_paths.add(rc)
-            label = f"coverage_result.json ({rc.parent.name})"
+            label = f"coverage_result.json ({rc})"
             found.append((label, _load_json_file(rc)))
     return found
 
@@ -113,17 +121,20 @@ def _find_scorecard_result(
     if scorecard_dir is None:
         return None
     if scorecard_dir.is_file():
-        return scorecard_dir.name, _load_json_file(scorecard_dir)
+        rc = scorecard_dir.resolve()
+        return f"{rc.name} ({rc})", _load_json_file(rc)
     if not scorecard_dir.is_dir():
         return None
     preferred_name = f"scorecard_dal_{default_dal.upper()}.json"
-    for base in (scorecard_dir, scorecard_dir / "evidence"):
+    for base in (scorecard_dir, scorecard_dir / "evidence" / "scorecard", scorecard_dir / "evidence"):
         preferred = base / preferred_name
         if preferred.is_file():
-            return preferred.name, _load_json_file(preferred)
+            rc = preferred.resolve()
+            return f"{rc.name} ({rc})", _load_json_file(rc)
         matches = sorted(base.glob("scorecard_dal_*.json"))
         if matches:
-            return matches[0].name, _load_json_file(matches[0])
+            rc = matches[0].resolve()
+            return f"{rc.name} ({rc})", _load_json_file(rc)
     return None
 
 
@@ -291,13 +302,20 @@ def _extract_resources_gate(res_doc: dict[str, Any], manifest: Manifest) -> dict
     }
     sections = res_doc.get("sections_total") or {}
     stack = res_doc.get("stack_summary") or {}
+    callgraph = res_doc.get("callgraph_summary") or {}
+    is_lower_bound = bool(stack.get("is_lower_bound") or callgraph.get("is_lower_bound"))
 
     if isinstance(sections.get("ram"), int) and sections["ram"] >= 0:
         gate["static_ram_bytes"] = sections["ram"]
     if isinstance(sections.get("flash"), int) and sections["flash"] >= 0:
         gate["flash_bytes"] = sections["flash"]
 
-    if isinstance(stack.get("max_call_path_stack_bytes"), int) and stack["max_call_path_stack_bytes"] >= 0:
+    # Never report an unbounded call-graph lower bound as a verified upper bound (<= N B).
+    if (
+        not is_lower_bound
+        and isinstance(stack.get("max_call_path_stack_bytes"), int)
+        and stack["max_call_path_stack_bytes"] >= 0
+    ):
         gate["max_call_path_stack_bytes"] = stack["max_call_path_stack_bytes"]
     if manifest.resources.max_call_path_stack_bytes is not None:
         gate["stack_budget_bytes"] = int(manifest.resources.max_call_path_stack_bytes)
@@ -518,13 +536,13 @@ def build_badge_payload(
     head_commit = git_commit or _get_full_git_commit(manifest.root)
 
     cov_docs = _discover_coverage_results(coverage_dirs)
-    misra_pair = _load_optional_evidence(misra_dir, "misra.json")
-    emb_pair = _load_optional_evidence(embedded_dir, "embedded.json")
-    res_pair = _load_optional_evidence(resources_dir, "resources.json")
-    tt_pair = _load_optional_evidence(target_svr_dir, "target_svr.json")
-    trace_pair = _load_optional_evidence(trace_dir, "rtm.json")
-    coupling_pair = _load_optional_evidence(coupling_dir, "coupling.json")
-    do332_pair = _load_optional_evidence(do332_dir, "do332.json")
+    misra_pair = _load_optional_evidence(misra_dir, "misra.json", qdp_category="misra")
+    emb_pair = _load_optional_evidence(embedded_dir, "embedded.json", qdp_category="embedded")
+    res_pair = _load_optional_evidence(resources_dir, "resources.json", qdp_category="resources")
+    tt_pair = _load_optional_evidence(target_svr_dir, "target_svr.json", qdp_category="target_svr")
+    trace_pair = _load_optional_evidence(trace_dir, "rtm.json", qdp_category="trace")
+    coupling_pair = _load_optional_evidence(coupling_dir, "coupling.json", qdp_category="coupling")
+    do332_pair = _load_optional_evidence(do332_dir, "do332.json", qdp_category="do332")
     scorecard_pair = _find_scorecard_result(scorecard_dir, manifest.scorecard.default_dal)
 
     loaded_for_provenance: dict[str, dict[str, Any] | None] = {}
