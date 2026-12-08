@@ -12,8 +12,8 @@ on:
         description: "Pinned multi-arch SFWA QA toolchain container image (with @sha256 digest)"
         type: string
         required: false
-        # Pinned 0.2.0 multi-arch image digest (linux/amd64 + linux/arm64).
-        default: "ghcr.io/sfwa/qa-toolchain@sha256:af019c349dec427c7ab84a92e7df05ba35a7b116134d3b3ef1619f1e01f6ba9d"
+        # Pinned 0.3.0 multi-arch image digest (linux/amd64 + linux/arm64).
+        default: "ghcr.io/sfwa/qa-toolchain@sha256:eda1149ca9bd3065601f85333be12e625c667bb85653cc84dff47cbd3f8d2444"
       run_sync_check:
         description: "Validate manifest, safety manual, and synced IDE configs"
         type: boolean
