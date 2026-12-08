@@ -22,7 +22,7 @@ on:
         description: "sfwa/qa git ref used to run publish-badges (tag, branch, or SHA)"
         type: string
         required: false
-        default: "main"
+        default: "v0.3.0"
       dry_run:
         description: "Assemble and validate the badge payload without OIDC upload"
         type: boolean

@@ -24,7 +24,7 @@ Go from zero to automated QA gates and live README badges in **3 steps**.
 The fastest way is the built-in scaffolder (no local tools required — runs inside the prebuilt toolchain container):
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 \
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 \
   init --embedded --prequal --badges
 ```
 
@@ -101,7 +101,7 @@ concurrency:
 
 jobs:
   qa:
-    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.2.0
+    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.3.0
     with:
       coverage_configs: '["default"]'
 
@@ -113,14 +113,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: sfwa/qa/.github/workflows/publish-badges.yml@v0.2.0
+    uses: sfwa/qa/.github/workflows/publish-badges.yml@v0.3.0
     with:
       qa_result: ${{ needs.qa.result }}
 ```
 
 > **Why is `badges` a separate job?** Keeping `id-token: write` scoped strictly to the `badges` job on `push` events preserves least privilege: pull requests never request an OIDC token, and existing `embedded-qa.yml` users do not have to change permissions unless they opt into badges.
 
-#### Option B — Run individual gates with the Marketplace Action (`uses: sfwa/qa@v0.2.0`)
+#### Option B — Run individual gates with the Marketplace Action (`uses: sfwa/qa@v0.3.0`)
 
 Prefer to run specific gates inside your own custom job? Use the root composite action directly:
 
@@ -135,21 +135,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run MC/DC coverage
-        uses: sfwa/qa@v0.2.0
+        uses: sfwa/qa@v0.3.0
         with:
           command: coverage
           toolchain: coverage
           args: --config default --build-dir build-coverage --no-html
 
       - name: Run bare-metal symbol & stack checks
-        uses: sfwa/qa@v0.2.0
+        uses: sfwa/qa@v0.3.0
         with:
           command: embedded
           toolchain: embedded
           args: --out-dir build-embedded
 
       - name: Measure RAM & call-graph stack
-        uses: sfwa/qa@v0.2.0
+        uses: sfwa/qa@v0.3.0
         with:
           command: resources
           toolchain: embedded
@@ -157,7 +157,7 @@ jobs:
 
       - name: Publish live status badges
         if: github.event_name == 'push'
-        uses: sfwa/qa@v0.2.0
+        uses: sfwa/qa@v0.3.0
         with:
           command: publish-badges
           toolchain: none
@@ -221,7 +221,7 @@ Every optional badge uses the same URL pattern (`https://sfwa-qa.e76.ch/v1/OWNER
 - **Extra detail:**
   - `trace.svg?detail=counts` → `100% · 42/42 reqs`
   - `static.svg?detail=deviations` → `pass · 2 dev`
-  - `qa.svg?version=1` → `v0.2.0 · pass`
+  - `qa.svg?version=1` → `v0.3.0 · pass`
   - `qa.svg?color=orange` → Signal Orange passing fill
 - **Shields.io JSON:** swap `.svg` for `.json` to use any badge with Shields.io:
   ```text
@@ -251,7 +251,7 @@ Every optional badge uses the same URL pattern (`https://sfwa-qa.e76.ch/v1/OWNER
 Run from the root of any C/C++ repository:
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 \
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 \
   init --name sfwa/my-lib --lang c++17 --embedded --prequal --badges
 ```
 
@@ -277,7 +277,7 @@ Common `sfwa-qa init` flags:
 | `--prequal` | off | Scaffolds Phase 2–3 pre-qualification configs (`trace`, `target_test`, `coupling`, `do332`, `scorecard`) |
 | `--badges` | off | Adds live status badge publishing (`publish-badges.yml`) to `.github/workflows/ci.yml` and prints README badge Markdown |
 | `--dal <A\|B\|C\|D>` | `A` | Target DO-178C Design Assurance Level for the Annex A scorecard |
-| `--ci-ref <ref>` | `v0.2.0` | `sfwa/qa` tag/branch pinned in the generated `.github/workflows/ci.yml` |
+| `--ci-ref <ref>` | `v0.3.0` | `sfwa/qa` tag/branch pinned in the generated `.github/workflows/ci.yml` |
 | `--force` | off | Overwrite existing files (by default `init` skips any file that already exists) |
 
 ### Generated Repository Structure
@@ -325,9 +325,9 @@ sfwa-qa host-tests                # Run GCC/Clang × Debug/Release CTest matrix
 To run the exact same checks inside the pinned toolchain container (no host `clang-20`, `cppcheck`, `arm-none-eabi-gcc`, or `qemu-system-arm` required):
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 coverage --no-html
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 misra
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 target-test
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 coverage --no-html
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 misra
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 target-test
 ```
 
 #### Burning down static-analysis findings or adding a deviation
@@ -392,7 +392,7 @@ Multi-config C99/C++17 repositories (e.g., `sfwa/protocol`, `sfwa/TRICAL`) pass 
 ```yaml
 jobs:
   qa:
-    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.2.0
+    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.3.0
     with:
       coverage_configs: '["default", "no-exceptions"]'
 ```
@@ -400,7 +400,7 @@ jobs:
 | Input | Default | Purpose |
 | :--- | :--- | :--- |
 | `manifest` | `.sfwa-qa.toml` | Path to repository QA manifest |
-| `toolchain_image` | `ghcr.io/sfwa/qa-toolchain@sha256:af019c3...` | Pinned multi-arch `0.2.0` container digest used across all CI jobs (also recorded in QDP `SCI.json`) |
+| `toolchain_image` | `ghcr.io/sfwa/qa-toolchain@sha256:eda1149...` | Pinned multi-arch `0.3.0` container digest used across all CI jobs (also recorded in QDP `SCI.json`) |
 | `coverage_configs` | `'["default"]'` | JSON array of `[[coverage.configs]]` names to gate |
 | `coverage_jobs` | `""` *(manifest / CPU default)* | Optional positive integer cap on parallel coverage compile jobs (`--jobs`, useful on memory-bounded runners) |
 | `coverage_runners` | `x86_64` + `arm64` Ubuntu 24.04 | JSON array of `{label, runner}` for coverage matrix |
@@ -423,7 +423,7 @@ Call `sfwa/qa/.github/workflows/publish-badges.yml@<tag>` after `qa:` to publish
 | `manifest` | `.sfwa-qa.toml` | Path to repository QA manifest |
 | `qa_result` | `"success"` | Pass `${{ needs.qa.result }}` so failed QA runs update badges to `failing` |
 | `service_url` | `https://sfwa-qa.e76.ch` | Hosted badge service base URL |
-| `qa_ref` | `"main"` | `sfwa/qa` git ref used to run `publish-badges` |
+| `qa_ref` | `"v0.3.0"` | `sfwa/qa` git ref used to run `publish-badges` |
 | `dry_run` | `false` | Assemble and validate payload without OIDC upload |
 
 ### Composite Marketplace Action: `uses: sfwa/qa@<tag>`
@@ -480,7 +480,7 @@ Call `sfwa/qa/.github/workflows/publish-badges.yml@<tag>` after `qa:` to publish
 
 ```text
 sfwa/qa/
-├── action.yml                          # Root composite GitHub Action (`uses: sfwa/qa@v0.2.0`)
+├── action.yml                          # Root composite GitHub Action (`uses: sfwa/qa@v0.3.0`)
 ├── Dockerfile                          # Pinned multi-arch toolchain (Ubuntu 24.04 digest + snapshot.ubuntu.com, Clang 20 + libclang, GCC 14.2, Arm GNU 14.3.Rel1, cppcheck, QEMU)
 ├── configs/
 │   ├── clang-tidy-safety.yml           # Central C++17 safety-oriented clang-tidy profile
