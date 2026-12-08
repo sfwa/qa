@@ -166,6 +166,8 @@ class MarketplaceActionMetadataTests(unittest.TestCase):
         self.assertIn("persist-credentials: false", pub)
         self.assertIn("--require-git-commit", pub)
         self.assertIn("--skip-unsupported-ref", pub)
+        self.assertIn("build-qdp/evidence/trace/rtm.json", pub)
+        self.assertIn("build-qdp/evidence/scorecard/scorecard_dal_*.json", pub)
         self.assertIn(DEFAULT_BADGE_SERVICE_URL, pub)
         # Ensure checkout and download-artifact use 40-char pinned SHAs
         for line in pub.splitlines():
@@ -424,6 +426,76 @@ class BadgePayloadAssemblyTests(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx2:
                 build_badge_payload(manifest, coverage_dirs=[stale_dir], require_git_commit=True)
             self.assertIn("provenance mismatch", str(ctx2.exception).lower())
+
+            # Same-basename coverage dirs (e.g. build-coverage-a/coverage and build-coverage-b/coverage)
+            # must preserve unique provenance keys so a stale first input is never silently masked.
+            cov_a = root / "build-coverage-a" / "coverage"
+            cov_b = root / "build-coverage-b" / "coverage"
+            _write_json(cov_a / "coverage_result.json", _make_coverage_doc("deadbeef", config_name="default"))
+            _write_json(cov_b / "coverage_result.json", _make_coverage_doc(short_sha, config_name="no-fpu"))
+            with self.assertRaises(RuntimeError) as ctx3:
+                build_badge_payload(manifest, coverage_dirs=[cov_a, cov_b], require_git_commit=True)
+            self.assertIn("provenance mismatch", str(ctx3.exception).lower())
+
+    def test_omits_lower_bound_stack_and_reads_qdp_category_subdirs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mpath = _write_minimal_manifest(root)
+            _, short_sha = _git_init_and_commit(root)
+            manifest = load_manifest(mpath)
+
+            qdp = root / "build-qdp"
+            _write_json(
+                qdp / "evidence" / "resources" / "resources.json",
+                {
+                    "schema_version": 2,
+                    "status": "PASS",
+                    "git_commit": short_sha,
+                    "git_dirty": False,
+                    "sections_total": {"ram": 0, "flash": 1024},
+                    "stack_summary": {
+                        "max_call_path_stack_bytes": 64,
+                        "is_lower_bound": True,
+                        "recursion_count": 0,
+                        "dynamic_count": 0,
+                    },
+                },
+            )
+            _write_json(
+                qdp / "evidence" / "trace" / "rtm.json",
+                {
+                    "schema_version": 2,
+                    "status": "PASS",
+                    "git_commit": short_sha,
+                    "git_dirty": False,
+                    "summary": {"total_requirements": 1},
+                    "requirements": [{"id": "REQ-1", "status": "OK"}],
+                    "violations": [],
+                },
+            )
+            _write_json(
+                qdp / "evidence" / "scorecard" / "scorecard_dal_A.json",
+                {
+                    "schema_version": 2,
+                    "dal": "A",
+                    "git_commit": short_sha,
+                    "applicable_count": 71,
+                    "counts": {"PREQUALIFIED": 46, "PARTIAL": 2, "INTEGRATOR_OWNED": 23, "MISSING": 0},
+                    "provenance_violations": [],
+                },
+            )
+
+            payload = build_badge_payload(
+                manifest,
+                resources_dir=qdp,
+                trace_dir=qdp,
+                scorecard_dir=qdp,
+                require_git_commit=True,
+            )
+            self.assertNotIn("max_call_path_stack_bytes", payload["gates"]["resources"])
+            self.assertEqual(payload["gates"]["resources"]["static_ram_bytes"], 0)
+            self.assertEqual(payload["gates"]["trace"]["traced_percent"], 100.0)
+            self.assertEqual(payload["gates"]["scorecard"]["dal"], "A")
 
     def test_init_badges_scaffolds_publish_workflow_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

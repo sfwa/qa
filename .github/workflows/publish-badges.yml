@@ -137,8 +137,8 @@ jobs:
           fi
 
           # Prefer the SVR-linked RTM inside the QDP when release-pack ran; fall back to policy-sync's RTM.
-          if [ -f badge-artifacts/prequal/prequal-data-package/build-qdp/evidence/rtm.json ]; then
-            args+=(--trace-dir badge-artifacts/prequal/prequal-data-package/build-qdp/evidence)
+          if [ -f badge-artifacts/prequal/prequal-data-package/build-qdp/evidence/trace/rtm.json ]; then
+            args+=(--trace-dir badge-artifacts/prequal/prequal-data-package/build-qdp/evidence/trace)
             found_any=1
           elif [ -f badge-artifacts/prequal/prequal-trace/rtm.json ]; then
             args+=(--trace-dir badge-artifacts/prequal/prequal-trace)
@@ -169,9 +169,9 @@ jobs:
             args+=(--do332-dir badge-artifacts/prequal/prequal-do332)
             found_any=1
           fi
-          if [ -d badge-artifacts/prequal/prequal-data-package/build-qdp/evidence ] && \
-             compgen -G "badge-artifacts/prequal/prequal-data-package/build-qdp/evidence/scorecard_dal_*.json" >/dev/null; then
-            args+=(--scorecard-dir badge-artifacts/prequal/prequal-data-package/build-qdp/evidence)
+          if [ -d badge-artifacts/prequal/prequal-data-package/build-qdp/evidence/scorecard ] && \
+             compgen -G "badge-artifacts/prequal/prequal-data-package/build-qdp/evidence/scorecard/scorecard_dal_*.json" >/dev/null; then
+            args+=(--scorecard-dir badge-artifacts/prequal/prequal-data-package/build-qdp/evidence/scorecard)
             found_any=1
           fi
 
