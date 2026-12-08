@@ -9,7 +9,7 @@ on:
         required: false
         default: ".sfwa-qa.toml"
       qa_result:
-        description: "Result of the upstream QA job (pass ${{ needs.qa.result }})"
+        description: "Result of the upstream QA job (pass the caller's needs.qa.result expression)"
         type: string
         required: false
         default: "success"
