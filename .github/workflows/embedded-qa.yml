@@ -98,15 +98,15 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
         run: |
           set -euo pipefail
           ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
           echo "Container toolkit: ${ver}"
           case "${ver}" in
-            "sfwa-qa 0.2."*) ;;
+            "sfwa-qa 0.3."*) ;;
             *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
               exit 1
               ;;
           esac
@@ -163,15 +163,15 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
         run: |
           set -euo pipefail
           ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
           echo "Container toolkit: ${ver}"
           case "${ver}" in
-            "sfwa-qa 0.2."*) ;;
+            "sfwa-qa 0.3."*) ;;
             *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
               exit 1
               ;;
           esac
@@ -262,15 +262,15 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
         run: |
           set -euo pipefail
           ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
           echo "Container toolkit: ${ver}"
           case "${ver}" in
-            "sfwa-qa 0.2."*) ;;
+            "sfwa-qa 0.3."*) ;;
             *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
               exit 1
               ;;
           esac
@@ -318,15 +318,15 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
         run: |
           set -euo pipefail
           ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
           echo "Container toolkit: ${ver}"
           case "${ver}" in
-            "sfwa-qa 0.2."*) ;;
+            "sfwa-qa 0.3."*) ;;
             *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
               exit 1
               ;;
           esac
@@ -365,15 +365,15 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
         run: |
           set -euo pipefail
           ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
           echo "Container toolkit: ${ver}"
           case "${ver}" in
-            "sfwa-qa 0.2."*) ;;
+            "sfwa-qa 0.3."*) ;;
             *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
               exit 1
               ;;
           esac
@@ -468,15 +468,15 @@ jobs:
     env:
       SFWA_QA_IMAGE_DIGEST: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.2.x)
+      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
         run: |
           set -euo pipefail
           ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
           echo "Container toolkit: ${ver}"
           case "${ver}" in
-            "sfwa-qa 0.2."*) ;;
+            "sfwa-qa 0.3."*) ;;
             *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.2.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.2.0 digest via release-toolchain.yml first." >&2
+              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
               exit 1
               ;;
           esac

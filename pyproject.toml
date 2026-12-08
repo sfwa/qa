@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sfwa-qa"
-version = "0.2.0"
+version = "0.3.0"
 description = "Unified coverage (MC/DC), MISRA-C / C++ safety analysis, bare-metal Cortex-M verification, and DO-178C pre-qualification toolkit for SFWA C/C++ repositories."
 readme = "README.md"
 license = {text = "MIT"}
