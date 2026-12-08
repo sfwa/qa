@@ -173,6 +173,8 @@ class MarketplaceActionMetadataTests(unittest.TestCase):
         for line in pub.splitlines():
             if "uses: actions/" in line:
                 self.assertRegex(line, r"@[0-9a-f]{40}\b", f"Unpinned GitHub Action: {line}")
+            if "description:" in line:
+                self.assertNotIn("${{", line, f"Actions expression not allowed in description: {line}")
 
 
 class BadgePayloadAssemblyTests(unittest.TestCase):
