@@ -224,6 +224,15 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Upload per-config coverage summary for status badges
+        if: ${{ always() && matrix.platform.label == fromJSON(inputs.coverage_runners)[0].label }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: badge-coverage-${{ matrix.config }}
+          path: build-coverage-${{ matrix.config }}/coverage/coverage_result.json
+          if-no-files-found: ignore
+          retention-days: 7
+
       - name: Analyze cross-module Data & Control Coupling against call-site dynamic coverage
         if: ${{ steps.gates.outputs.coupling_enabled == 'true' && matrix.platform.label == fromJSON(inputs.coverage_runners)[0].label && matrix.config == fromJSON(inputs.coverage_configs)[0] }}
         run: |
@@ -389,7 +398,13 @@ jobs:
 
       - name: Cross-compile and verify forbidden symbols
         if: ${{ steps.gates.outputs.embedded_enabled == 'true' }}
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" embedded
+        run: |
+          set -euo pipefail
+          if sfwa-qa embedded --help 2>&1 | grep -q -- '--out-dir'; then
+            sfwa-qa --manifest "${{ inputs.manifest }}" embedded --out-dir build-embedded/embedded
+          else
+            sfwa-qa --manifest "${{ inputs.manifest }}" embedded
+          fi
 
       - name: Measure call-graph stack depth (-fcallgraph-info=su) and Flash/RAM footprint
         if: ${{ steps.gates.outputs.resources_enabled == 'true' }}
@@ -402,6 +417,15 @@ jobs:
       - name: Run DO-332 OOT inventory and deactivated-code audit
         if: ${{ steps.gates.outputs.do332_enabled == 'true' }}
         run: sfwa-qa --manifest "${{ inputs.manifest }}" do332 --out-dir build-do332/do332
+
+      - name: Upload embedded symbol hygiene artifacts
+        if: ${{ always() && steps.gates.outputs.embedded_enabled == 'true' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: prequal-embedded
+          path: build-embedded/embedded/
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Upload static resource & stack usage artifacts
         if: ${{ steps.gates.outputs.resources_enabled == 'true' }}

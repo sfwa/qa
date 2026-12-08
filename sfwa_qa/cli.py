@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
+from .badges import DEFAULT_BADGE_SERVICE_URL, run_publish_badges
 from .coupling import run_coupling_analysis
 from .coverage import run_coverage
 from .do332 import load_deactivated_registry, run_do332_check
@@ -55,6 +56,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--prequal", action="store_true", help="Scaffold Phase 2-3 pre-qualification configs (trace, coupling, do332, scorecard)")
     p_init.add_argument("--dal", default="A", choices=["A", "B", "C", "D"], help="Default DO-178C DAL for scorecard (default: A)")
     p_init.add_argument("--ci-ref", default=f"v{__version__}", help=f"sfwa/qa git ref pinned in generated .github/workflows/ci.yml (default: v{__version__})")
+    p_init.add_argument("--badges", action="store_true", help=f"Add live status badge publishing ({DEFAULT_BADGE_SERVICE_URL}) to generated CI workflow")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing scaffold files")
 
     # validate
@@ -132,6 +134,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # embedded
     p_emb = sub.add_parser("embedded", help="Run bare-metal cross-compile and forbidden-symbol verification")
     p_emb.add_argument("--build-dir", type=Path, default=None)
+    p_emb.add_argument("--out-dir", type=Path, default=None, help="Output directory for embedded.json")
     p_emb.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
 
     # resources (Phase 1 pre-qualification: -fstack-usage, -fcallgraph-info=su & ELF section budgets)
@@ -279,6 +282,67 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Fail if repository HEAD commit or any evidence artifact git_commit is unknown",
     )
 
+    # publish-badges (hosted OIDC-authenticated status badges)
+    p_bdg = sub.add_parser(
+        "publish-badges",
+        help=f"Assemble provenance-verified QA metrics and publish live status badges to {DEFAULT_BADGE_SERVICE_URL}",
+    )
+    p_bdg.add_argument(
+        "--service-url",
+        default=DEFAULT_BADGE_SERVICE_URL,
+        help=f"Badge service base URL (default: {DEFAULT_BADGE_SERVICE_URL})",
+    )
+    p_bdg.add_argument("--out", type=Path, default=None, help="Optional path to write the JSON payload")
+    p_bdg.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and assemble the badge payload without OIDC exchange or HTTP upload",
+    )
+    p_bdg.add_argument(
+        "--coverage-dir",
+        action="append",
+        default=None,
+        type=Path,
+        help="Coverage evidence directory or coverage_result.json (repeatable for multi-config runs)",
+    )
+    p_bdg.add_argument("--misra-dir", type=Path, default=None, help="Static-analysis evidence directory (misra.json)")
+    p_bdg.add_argument("--embedded-dir", type=Path, default=None, help="Embedded symbol evidence directory (embedded.json)")
+    p_bdg.add_argument("--resources-dir", type=Path, default=None, help="Resource/stack evidence directory (resources.json)")
+    p_bdg.add_argument("--target-svr-dir", type=Path, default=None, help="Target execution evidence directory (target_svr.json)")
+    p_bdg.add_argument("--trace-dir", type=Path, default=None, help="Requirements traceability directory (rtm.json)")
+    p_bdg.add_argument("--coupling-dir", type=Path, default=None, help="Coupling analysis directory (coupling.json)")
+    p_bdg.add_argument("--do332-dir", type=Path, default=None, help="DO-332 audit directory (do332.json)")
+    p_bdg.add_argument("--scorecard-dir", type=Path, default=None, help="DO-178C scorecard directory (scorecard_dal_*.json)")
+    p_bdg.add_argument(
+        "--gate-status",
+        action="append",
+        default=[],
+        help="Explicit gate status override (<gate>=<pass|fail|warn|skip>; repeatable, fail always wins)",
+    )
+    p_bdg.add_argument(
+        "--overall-status",
+        choices=["pass", "fail", "partial"],
+        default=None,
+        help="Optional overall status override (cannot override any failing gate)",
+    )
+    p_bdg.add_argument("--repository", default=None, help="GitHub owner/repo (defaults to GITHUB_REPOSITORY)")
+    p_bdg.add_argument(
+        "--is-default-branch",
+        choices=["true", "false"],
+        default=None,
+        help="Override default-branch detection (auto-detected from GitHub Actions event when omitted)",
+    )
+    p_bdg.add_argument(
+        "--require-git-commit",
+        action="store_true",
+        help="Fail if HEAD commit or any evidence artifact git_commit is missing or mismatched",
+    )
+    p_bdg.add_argument(
+        "--skip-unsupported-ref",
+        action="store_true",
+        help="Exit 0 without publishing when GITHUB_REF is not a branch or tag push (e.g. pull_request)",
+    )
+
     # symbols (standalone)
     p_sym = sub.add_parser("symbols", help="Inspect .a/.o/.elf artifacts directly for forbidden undefined symbols")
     p_sym.add_argument("--nm", default="arm-none-eabi-nm", help="nm executable (default: arm-none-eabi-nm)")
@@ -329,6 +393,7 @@ def main(argv: list[str] | None = None) -> int:
                 prequal=args.prequal,
                 dal=args.dal,
                 ci_ref=args.ci_ref,
+                badges=args.badges,
                 force=args.force,
             )
 
@@ -440,6 +505,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_embedded_check(
                 manifest,
                 build_dir=args.build_dir,
+                out_dir=args.out_dir,
                 cmake=args.cmake,
             )
 
@@ -543,6 +609,34 @@ def main(argv: list[str] | None = None) -> int:
                 qdp_dir=args.qdp_dir,
                 fail_on_missing=args.fail_on_missing,
                 require_git_commit=args.require_git_commit,
+            )
+
+        if args.command == "publish-badges":
+            is_default = None
+            if args.is_default_branch == "true":
+                is_default = True
+            elif args.is_default_branch == "false":
+                is_default = False
+            return run_publish_badges(
+                manifest,
+                service_url=args.service_url,
+                out_path=args.out,
+                dry_run=args.dry_run,
+                coverage_dirs=args.coverage_dir,
+                misra_dir=args.misra_dir,
+                embedded_dir=args.embedded_dir,
+                resources_dir=args.resources_dir,
+                target_svr_dir=args.target_svr_dir,
+                trace_dir=args.trace_dir,
+                coupling_dir=args.coupling_dir,
+                do332_dir=args.do332_dir,
+                scorecard_dir=args.scorecard_dir,
+                gate_status=args.gate_status,
+                overall_status=args.overall_status,
+                repository=args.repository,
+                is_default_branch=is_default,
+                require_git_commit=args.require_git_commit,
+                skip_unsupported_ref=args.skip_unsupported_ref,
             )
 
     except (ManifestError, RuntimeError, subprocess.CalledProcessError) as exc:

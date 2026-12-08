@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 from . import CONFIGS_DIR
+from .badges import DEFAULT_BADGE_SERVICE_URL, render_badge_markdown
 from .manifest import VALID_COVERAGE_RUNNERS, VALID_LANGUAGES, ManifestError, load_manifest
 from .sync import sync_repo_configs
 
@@ -250,16 +251,33 @@ def _render_manifest(
     return "\n".join(lines) + "\n"
 
 
-def _render_ci_workflow(*, embedded: bool, ci_ref: str) -> str:
+def _render_ci_workflow(*, embedded: bool, ci_ref: str, badges: bool = False) -> str:
     emb_line = "" if embedded else "\n      run_embedded: false"
+    tags_line = '\n    tags: ["v*"]' if badges else ""
+    badges_job = ""
+    if badges:
+        badges_job = (
+            "\n"
+            "  badges:\n"
+            "    needs: qa\n"
+            "    if: ${{ !cancelled() && github.event_name == 'push' && needs.qa.result != 'cancelled' && needs.qa.result != 'skipped' }}\n"
+            "    permissions:\n"
+            "      contents: read\n"
+            "      id-token: write\n"
+            f"    uses: sfwa/qa/.github/workflows/publish-badges.yml@{ci_ref}\n"
+            "    with:\n"
+            "      qa_result: ${{ needs.qa.result }}\n"
+        )
     return (
         "name: CI\n\n"
         "on:\n"
         "  push:\n"
-        "    branches: [main]\n"
+        "    branches: [main]"
+        f"{tags_line}\n"
         "  pull_request:\n\n"
         "permissions:\n"
-        "  contents: read\n\n"
+        "  contents: read\n"
+        "  packages: read\n\n"
         "concurrency:\n"
         "  group: ci-${{ github.workflow }}-${{ github.ref }}\n"
         "  cancel-in-progress: true\n\n"
@@ -269,6 +287,7 @@ def _render_ci_workflow(*, embedded: bool, ci_ref: str) -> str:
         "    with:\n"
         "      coverage_configs: '[\"default\"]'"
         f"{emb_line}\n"
+        f"{badges_job}"
     )
 
 
@@ -353,6 +372,7 @@ def run_init(
     prequal: bool = False,
     dal: str = "A",
     ci_ref: str = "main",
+    badges: bool = False,
     force: bool = False,
 ) -> int:
     root_res = root.resolve()
@@ -406,7 +426,7 @@ def run_init(
     _write_if_allowed(root_res / "docs" / "safety_manual.md", sm_rendered, force=force)
     _write_if_allowed(
         root_res / ".github" / "workflows" / "ci.yml",
-        _render_ci_workflow(embedded=embedded, ci_ref=ci_ref),
+        _render_ci_workflow(embedded=embedded, ci_ref=ci_ref, badges=badges),
         force=force,
     )
 
@@ -425,11 +445,21 @@ def run_init(
     if manifest.misra.sync_clang_tidy:
         sync_repo_configs(manifest, check_only=False)
 
+    badge_tip = ""
+    if badges and "/" in eff_name:
+        badge_tip = (
+            f"\n  4. Add live status badges ({DEFAULT_BADGE_SERVICE_URL}) to README.md:\n\n"
+            + "\n".join(f"     {ln}" for ln in render_badge_markdown(eff_name).splitlines())
+        )
+    elif not badges:
+        badge_tip = f"\n  Tip: pass `--badges` to also scaffold live status badges ({DEFAULT_BADGE_SERVICE_URL})."
+
     print(
         f"\n[INIT] Ready for {eff_name} ({', '.join(eff_langs)}). Next steps:\n"
         "  1. Review .sfwa-qa.toml and docs/safety_manual.md\n"
         "  2. Run `sfwa-qa validate && sfwa-qa check-sync`\n"
         "  3. Capture baselines: `sfwa-qa coverage --write-baseline --write-baseline-md`"
         + (" && `sfwa-qa misra --write-baseline`" if misra_mode == "ratchet" else "")
+        + badge_tip
     )
     return 0

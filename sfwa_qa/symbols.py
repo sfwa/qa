@@ -9,10 +9,12 @@ import re
 import shlex
 import shutil
 import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import CONFIGS_DIR
+from .coverage import get_git_commit, is_git_dirty
 from .manifest import Manifest, ManifestError
 
 _GLOB_CHARS = frozenset({"*", "?", "["})
@@ -150,6 +152,7 @@ def run_embedded_check(
     manifest: Manifest,
     *,
     build_dir: Path | None = None,
+    out_dir: Path | None = None,
     cmake: str = "cmake",
 ) -> int:
     emb = manifest.embedded
@@ -219,8 +222,9 @@ def run_embedded_check(
         print(f"[EMBEDDED] Compile check: {cc.source} -> {out_obj.name}")
         subprocess.run(cmd, cwd=str(manifest.root), check=True)
 
+    matched_artifacts: list[Path] = []
+    violations: list[dict[str, str]] = []
     if emb.artifacts and (emb.forbidden_profiles or emb.extra_forbidden_symbols):
-        matched_artifacts: list[Path] = []
         seen: set[Path] = set()
         for pattern in emb.artifacts:
             for p in sorted(bdir.glob(pattern)):
@@ -242,13 +246,41 @@ def run_embedded_check(
             profiles=emb.forbidden_profiles,
             extra_symbols=emb.extra_forbidden_symbols,
         )
-        if violations:
-            print("\nERROR: Forbidden undefined symbols detected in embedded build:", flush=True)
-            for v in violations:
-                print(
-                    f"  - [{v['profile']}] {v['symbol']} in {Path(v['artifact']).name} ({v['member']})",
-                    flush=True,
-                )
-            return 1
+
+    def _profile_verified(profile_name: str) -> bool | None:
+        if not matched_artifacts or profile_name not in emb.forbidden_profiles:
+            return None
+        return not any(v.get("profile") == profile_name for v in violations)
+
+    odir = (out_dir or (bdir / "embedded")).resolve()
+    odir.mkdir(parents=True, exist_ok=True)
+    report: dict[str, Any] = {
+        "schema_version": 1,
+        "status": "PASS" if not violations else "FAIL",
+        "project": manifest.project.name,
+        "target": emb.name,
+        "git_commit": get_git_commit(manifest.root),
+        "git_dirty": is_git_dirty(manifest.root),
+        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "profiles": list(emb.forbidden_profiles),
+        "artifacts_checked": [p.name for p in matched_artifacts],
+        "zero_heap": _profile_verified("zero-heap"),
+        "no_libm": _profile_verified("no-libm"),
+        "no_exceptions": _profile_verified("no-exceptions"),
+        "no_double_softfloat": _profile_verified("no-double-softfloat"),
+        "violations": violations,
+    }
+    (odir / "embedded.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"[EMBEDDED] Wrote {odir / 'embedded.json'}")
+
+    if violations:
+        print("\nERROR: Forbidden undefined symbols detected in embedded build:", flush=True)
+        for v in violations:
+            print(
+                f"  - [{v['profile']}] {v['symbol']} in {Path(v['artifact']).name} ({v['member']})",
+                flush=True,
+            )
+        return 1
+    if matched_artifacts:
         print(f"[EMBEDDED] PASS: 0 forbidden symbols across {len(matched_artifacts)} artifact(s).")
     return 0
