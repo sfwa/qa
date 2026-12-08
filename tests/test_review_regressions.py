@@ -1784,9 +1784,9 @@ class PR6ReviewRegressionTests(unittest.TestCase):
             container_jobs += 1
             # N2: every container job sets defaults.run.shell: bash
             self.assertIn("shell: bash", blk, f"Job {m.group(1)} missing shell: bash")
-            # N3: every container job checks sfwa-qa --version against 0.2.x
+            # N3: every container job checks sfwa-qa --version against 0.3.x
             self.assertIn("sfwa-qa --version", blk, f"Job {m.group(1)} missing sfwa-qa version guard")
-            self.assertIn("sfwa-qa 0.2.", blk, f"Job {m.group(1)} missing 0.2.x version check")
+            self.assertIn("sfwa-qa 0.3.", blk, f"Job {m.group(1)} missing 0.3.x version check")
         self.assertEqual(container_jobs, 6)
         self.assertIn("--require-git-commit", emb)
         self.assertIn("--require-clean-git", emb)

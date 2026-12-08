@@ -56,12 +56,12 @@ enabled = true
 name = "cortex-m7"
 c_compiler = "arm-none-eabi-gcc"
 cxx_compiler = "arm-none-eabi-g++"
-nm = "arm-none-eabi-nm"
+nm_tool = "arm-none-eabi-nm"
 c_flags = "-mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -ffreestanding -O2"
 cxx_flags = "-mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -ffreestanding -fno-exceptions -fno-rtti -O2"
 cmake_args = ["-DBUILD_TESTING=OFF"]
 artifacts = ["*.a"]
-forbidden_symbol_profiles = ["zero-heap", "no-exceptions"]
+forbidden_profiles = ["zero-heap", "no-exceptions"]
 
 [resources]
 enabled = true

@@ -79,12 +79,12 @@ jobs:
           script = (
               "set -euo pipefail\n"
               "ver=\"$(sfwa-qa --version 2>&1 | tr -d '\\r\\n')\"\n"
-              "case \"$ver\" in \"sfwa-qa 0.2.\"*) ;; *) exit 1 ;; esac\n"
+              "case \"$ver\" in \"sfwa-qa 0.3.\"*) ;; *) exit 1 ;; esac\n"
               "args=(--out-dir build-qdp --require-clean-git --require-git-commit)\n"
               "[ \"${#args[@]}\" -eq 4 ]\n"
           )
           subprocess.run(["bash", "-c", script], check=True)
-          print(f"[CI] Verified {checked} container jobs in embedded-qa.yml (shell: bash + 0.2.x guard).")
+          print(f"[CI] Verified {checked} container jobs in embedded-qa.yml (shell: bash + 0.3.x guard).")
           PY
 
       - name: Verify composite action.yml CLI execution
@@ -203,7 +203,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Check whether embedded-qa.yml default toolchain_image has moved off 0.1.1
+      - name: Check whether embedded-qa.yml default toolchain_image has moved off 0.2.0
         id: check
         run: |
           set -euo pipefail
@@ -215,9 +215,9 @@ jobs:
           print(m.group(1) if m else "")
           ')"
           echo "Default toolchain_image: ${img}"
-          if [[ "${img}" == *"795674b4f8840ee33b678b54f9aaad021076b9505477d720489366c83c4384bb"* ]]; then
+          if [[ "${img}" == *"af019c349dec427c7ab84a92e7df05ba35a7b116134d3b3ef1619f1e01f6ba9d"* ]]; then
             echo "image_ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping live reusable-workflow-e2e until the 0.2.0 digest is pinned in embedded-qa.yml (N3 release step)."
+            echo "::notice::Skipping live reusable-workflow-e2e until the 0.3.0 digest is pinned in embedded-qa.yml (N3 release step)."
           else
             echo "image_ready=true" >> "$GITHUB_OUTPUT"
           fi
