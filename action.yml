@@ -1,9 +1,13 @@
 name: SFWA Embedded QA
-description: Run centralized SFWA coverage (region/branch/MC/DC), MISRA-C:2012 & C++ safety checks, host tests, Cortex-M symbol/stack/QEMU verification, and DO-178C pre-qualification packaging.
+author: SFWA
+description: "Embedded C/C++ QA gates: MC/DC coverage, traceability, static analysis, zero-heap RAM, stack bounds & Cortex-M QEMU."
+branding:
+  icon: shield
+  color: orange
 
 inputs:
   command:
-    description: "sfwa-qa subcommand: init, validate, sync, check-sync, coverage, misra, host-tests, embedded, resources, test-report, trace, target-test, coupling, do332, scorecard, release-pack, symbols, or setup"
+    description: "sfwa-qa subcommand: init, validate, sync, check-sync, coverage, misra, host-tests, embedded, resources, test-report, trace, target-test, coupling, do332, scorecard, release-pack, publish-badges, symbols, or setup"
     required: true
   manifest:
     description: "Path to the repository .sfwa-qa.toml manifest"

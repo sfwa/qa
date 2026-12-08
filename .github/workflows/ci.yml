@@ -114,7 +114,7 @@ jobs:
           run_qa host-tests
           run_qa test-report --out-dir build-svr/svr
           run_qa trace --svr-dir build-svr/svr --out-dir build-trace/trace
-          run_qa embedded
+          run_qa embedded --out-dir build-embedded/embedded
           run_qa resources --out-dir build-resources/resources
           run_qa target-test --out-dir build-target-svr/target_svr
           run_qa coupling --coverage-dir build-coverage-default/coverage --out-dir build-coupling/coupling
@@ -156,6 +156,43 @@ jobs:
             )
             sfwa-qa --manifest "$MANIFEST" release-pack "${pkg_args[@]}"
           '
+
+      - name: Verify composite action.yml publish-badges --dry-run on live ci_sample evidence
+        uses: ./
+        with:
+          command: publish-badges
+          manifest: tests/fixtures/ci_sample/.sfwa-qa.toml
+          toolchain: none
+          install-tools: never
+          args: >-
+            --dry-run
+            --out build-badges/payload.json
+            --require-git-commit
+            --coverage-dir build-coverage-default/coverage
+            --misra-dir build-misra/misra
+            --embedded-dir build-embedded/embedded
+            --resources-dir build-resources/resources
+            --target-svr-dir build-target-svr/target_svr
+            --trace-dir build-trace/trace
+            --coupling-dir build-coupling/coupling
+            --do332-dir build-do332/do332
+            --scorecard-dir build-scorecard
+
+      - name: Verify generated badge payload schema
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          payload = json.loads(Path("build-badges/payload.json").read_text(encoding="utf-8"))
+          assert payload["schema_version"] == 1
+          assert payload["overall_status"] == "pass", payload
+          expected = {"coverage", "static_analysis", "embedded", "resources", "target_test", "trace", "coupling", "do332", "scorecard"}
+          assert expected.issubset(payload["gates"].keys()), f"Missing gates: {expected - set(payload['gates'])}"
+          assert payload["gates"]["coverage"]["mcdc_percent"] == 100.0, payload["gates"]["coverage"]
+          assert payload["gates"]["embedded"]["zero_heap"] is True, payload["gates"]["embedded"]
+          assert payload["gates"]["trace"]["traced_percent"] == 100.0, payload["gates"]["trace"]
+          print("[CI] Verified live badge payload:", sorted(payload["gates"].keys()))
+          PY
 
   workflow-preflight:
     name: Check reusable workflow image readiness

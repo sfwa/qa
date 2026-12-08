@@ -1,0 +1,190 @@
+name: SFWA Publish Status Badges
+
+on:
+  workflow_call:
+    inputs:
+      manifest:
+        description: "Path to the repository .sfwa-qa.toml manifest"
+        type: string
+        required: false
+        default: ".sfwa-qa.toml"
+      qa_result:
+        description: "Result of the upstream QA job (pass ${{ needs.qa.result }})"
+        type: string
+        required: false
+        default: "success"
+      service_url:
+        description: "Hosted sfwa-qa badge service URL"
+        type: string
+        required: false
+        default: "https://sfwa-qa.e76.ch"
+      qa_ref:
+        description: "sfwa/qa git ref used to run publish-badges (tag, branch, or SHA)"
+        type: string
+        required: false
+        default: "main"
+      dry_run:
+        description: "Assemble and validate the badge payload without OIDC upload"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-badges:
+    name: Publish live status badges
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check publishing eligibility
+        id: eligibility
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          EVENT_NAME: ${{ github.event_name }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+          if [ "${DRY_RUN}" = "true" ]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${IS_PRIVATE}" = "true" ]; then
+            echo "::notice::Skipping status badge publish: repository is private (only public repositories are accepted)."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${EVENT_NAME}" != "push" ]; then
+            echo "::notice::Skipping status badge publish on '${EVENT_NAME}' event (only branch/tag pushes update live badges)."
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "${GITHUB_REF}" in
+            refs/heads/*|refs/tags/*)
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::notice::Skipping status badge publish for ref '${GITHUB_REF}'."
+              echo "should_publish=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+      - name: Checkout repository
+        if: ${{ steps.eligibility.outputs.should_publish == 'true' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: repo
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout sfwa/qa toolkit
+        if: ${{ steps.eligibility.outputs.should_publish == 'true' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: sfwa/qa
+          ref: ${{ inputs.qa_ref }}
+          path: sfwa-qa-toolkit
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Download QA evidence artifacts
+        if: ${{ steps.eligibility.outputs.should_publish == 'true' }}
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: prequal-*
+          path: badge-artifacts/prequal
+
+      - name: Download per-config coverage artifacts
+        if: ${{ steps.eligibility.outputs.should_publish == 'true' }}
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: badge-coverage-*
+          path: badge-artifacts/coverage
+
+      - name: Assemble and publish live status badges via GitHub OIDC
+        if: ${{ steps.eligibility.outputs.should_publish == 'true' }}
+        env:
+          MANIFEST_PATH: repo/${{ inputs.manifest }}
+          QA_RESULT: ${{ inputs.qa_result }}
+          SERVICE_URL: ${{ inputs.service_url }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="${GITHUB_WORKSPACE}/sfwa-qa-toolkit${PYTHONPATH:+:$PYTHONPATH}"
+
+          args=(
+            --service-url "${SERVICE_URL}"
+            --require-git-commit
+            --skip-unsupported-ref
+          )
+          found_any=0
+
+          if [ -d badge-artifacts/coverage ] && compgen -G "badge-artifacts/coverage/*/coverage_result.json" >/dev/null; then
+            args+=(--coverage-dir badge-artifacts/coverage)
+            found_any=1
+          fi
+          if [ -f badge-artifacts/prequal/prequal-coverage/coverage_result.json ]; then
+            args+=(--coverage-dir badge-artifacts/prequal/prequal-coverage)
+            found_any=1
+          fi
+
+          # Prefer the SVR-linked RTM inside the QDP when release-pack ran; fall back to policy-sync's RTM.
+          if [ -f badge-artifacts/prequal/prequal-data-package/build-qdp/evidence/rtm.json ]; then
+            args+=(--trace-dir badge-artifacts/prequal/prequal-data-package/build-qdp/evidence)
+            found_any=1
+          elif [ -f badge-artifacts/prequal/prequal-trace/rtm.json ]; then
+            args+=(--trace-dir badge-artifacts/prequal/prequal-trace)
+            found_any=1
+          fi
+
+          if [ -f badge-artifacts/prequal/prequal-misra/misra.json ]; then
+            args+=(--misra-dir badge-artifacts/prequal/prequal-misra)
+            found_any=1
+          fi
+          if [ -f badge-artifacts/prequal/prequal-embedded/embedded.json ]; then
+            args+=(--embedded-dir badge-artifacts/prequal/prequal-embedded)
+            found_any=1
+          fi
+          if [ -f badge-artifacts/prequal/prequal-resources/resources.json ]; then
+            args+=(--resources-dir badge-artifacts/prequal/prequal-resources)
+            found_any=1
+          fi
+          if [ -f badge-artifacts/prequal/prequal-target-svr/target_svr.json ]; then
+            args+=(--target-svr-dir badge-artifacts/prequal/prequal-target-svr)
+            found_any=1
+          fi
+          if [ -f badge-artifacts/prequal/prequal-coupling/coupling.json ]; then
+            args+=(--coupling-dir badge-artifacts/prequal/prequal-coupling)
+            found_any=1
+          fi
+          if [ -f badge-artifacts/prequal/prequal-do332/do332.json ]; then
+            args+=(--do332-dir badge-artifacts/prequal/prequal-do332)
+            found_any=1
+          fi
+          if [ -d badge-artifacts/prequal/prequal-data-package/build-qdp/evidence ] && \
+             compgen -G "badge-artifacts/prequal/prequal-data-package/build-qdp/evidence/scorecard_dal_*.json" >/dev/null; then
+            args+=(--scorecard-dir badge-artifacts/prequal/prequal-data-package/build-qdp/evidence)
+            found_any=1
+          fi
+
+          if [ "${found_any}" -eq 0 ]; then
+            echo "::warning::No QA evidence artifacts were uploaded by the upstream job (qa_result=${QA_RESULT}); skipping badge publish."
+            exit 0
+          fi
+
+          if [ "${QA_RESULT}" != "success" ]; then
+            args+=(--overall-status fail)
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            args+=(--dry-run)
+          fi
+
+          python3 -m sfwa_qa --manifest "${MANIFEST_PATH}" publish-badges "${args[@]}"

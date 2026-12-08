@@ -1,12 +1,250 @@
 # sfwa/qa
 
-Centralized verification, **100% region/line/branch/MC/DC coverage**, **MISRA-C:2012 & C++ safety checks**, bare-metal **Cortex-M** symbol/call-graph stack/QEMU testing, and **DO-178C / FAA AC 20-148 pre-qualification** tooling for SFWA on-device C and C++ libraries.
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-SFWA%20Embedded%20QA-d46200?logo=github)](https://github.com/marketplace/actions/sfwa-embedded-qa)
 
-Instead of duplicating coverage scripts, `.clang-tidy` configs, `cppcheck` rules, QEMU harnesses, and CI YAML across every repo, each repository declares **what it is** in a small `.sfwa-qa.toml` manifest and calls `sfwa/qa` locally and in GitHub Actions.
+Centralized verification for embedded C and C++ libraries: **100% region/line/branch/MC/DC coverage**, **bidirectional requirements traceability**, **static analysis**, **zero-heap & call-graph stack budgets**, **bare-metal Cortex-M QEMU tests**, **DO-178C / FAA AC 20-148 pre-qualification packaging**, and **live status badges** at [`sfwa-qa.e76.ch`](https://sfwa-qa.e76.ch).
+
+Instead of duplicating coverage scripts, `.clang-tidy` configs, `cppcheck` rules, QEMU harnesses, and CI YAML across every repository, each repo declares **what it is** in a small `.sfwa-qa.toml` manifest and calls `sfwa/qa` locally or in GitHub Actions.
+
+- [Quick Start (GitHub Actions)](#quick-start-github-actions)
+- [Live Status Badges (`sfwa-qa.e76.ch`)](#live-status-badges-sfwa-qae76ch)
+- [Local CLI & One-Command Onboarding](#local-cli--one-command-onboarding)
+- [GitHub Actions Reference](#github-actions-reference)
+- [Technical Reference (Coverage, Static Analysis & Pre-Qualification)](#technical-reference-coverage-static-analysis--pre-qualification)
+- [Repository Layout & Cutting a Release](#repository-layout-sfwaqa)
 
 ---
 
-## Quickstart: Onboard a Repository in One Command
+## Quick Start (GitHub Actions)
+
+Go from zero to automated QA gates and live README badges in **3 steps**.
+
+### 1. Create `.sfwa-qa.toml`
+
+The fastest way is the built-in scaffolder (no local tools required — runs inside the prebuilt toolchain container):
+
+```sh
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 \
+  init --embedded --prequal --badges
+```
+
+Or create a minimal `.sfwa-qa.toml` by hand:
+
+```toml
+schema_version = 1
+
+[project]
+name = "your-org/your-lib"
+languages = ["c++17"]
+sources = ["include/**/*.hpp", "src/**/*.cpp"]
+
+[coverage]
+mode = "strict"
+runner = "ctest"          # ctest | executable_target | cmake_target
+mcdc = true
+min_region = 100.0
+min_line = 100.0
+min_branch = 100.0
+min_mcdc = 100.0
+
+[[coverage.configs]]
+name = "default"
+description = "Default build"
+
+[misra]
+enabled = true
+mode = "ratchet"          # switch to "strict" once findings reach 0
+baseline = "docs/misra_baseline.json"
+deviations = "docs/misra_deviations.toml"
+
+[embedded]
+enabled = true
+name = "cortex-m7"
+c_compiler = "arm-none-eabi-gcc"
+cxx_compiler = "arm-none-eabi-g++"
+nm_tool = "arm-none-eabi-nm"
+c_flags = "-mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -O2"
+cxx_flags = "-mcpu=cortex-m7 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -O2 -fno-exceptions -fno-rtti"
+artifacts = ["lib*.a"]
+forbidden_profiles = ["zero-heap", "no-exceptions", "no-double-softfloat"]
+
+[resources]
+enabled = true
+forbid_dynamic_stack = true
+forbid_recursion = true
+max_call_path_stack_bytes = 4096
+max_ram_bytes = 32768
+```
+
+### 2. Add `.github/workflows/ci.yml`
+
+#### Option A — Recommended: Full parallel pipeline + live badges
+
+Call the reusable workflow `embedded-qa.yml` to run all gates in parallel inside the pinned multi-arch toolchain container, followed by `publish-badges.yml` on branch/tag pushes:
+
+```yaml
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qa:
+    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.2.0
+    with:
+      coverage_configs: '["default"]'
+
+  # Optional: publishes live SVG badges & report page to https://sfwa-qa.e76.ch
+  # Uses GitHub Actions OIDC — zero secrets, tokens, or extra branches required.
+  badges:
+    needs: qa
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.qa.result != 'cancelled' && needs.qa.result != 'skipped' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: sfwa/qa/.github/workflows/publish-badges.yml@v0.2.0
+    with:
+      qa_result: ${{ needs.qa.result }}
+```
+
+> **Why is `badges` a separate job?** Keeping `id-token: write` scoped strictly to the `badges` job on `push` events preserves least privilege: pull requests never request an OIDC token, and existing `embedded-qa.yml` users do not have to change permissions unless they opt into badges.
+
+#### Option B — Run individual gates with the Marketplace Action (`uses: sfwa/qa@v0.2.0`)
+
+Prefer to run specific gates inside your own custom job? Use the root composite action directly:
+
+```yaml
+jobs:
+  qa:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write   # only needed if you run `publish-badges`
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run MC/DC coverage
+        uses: sfwa/qa@v0.2.0
+        with:
+          command: coverage
+          toolchain: coverage
+          args: --config default --build-dir build-coverage --no-html
+
+      - name: Run bare-metal symbol & stack checks
+        uses: sfwa/qa@v0.2.0
+        with:
+          command: embedded
+          toolchain: embedded
+          args: --out-dir build-embedded
+
+      - name: Measure RAM & call-graph stack
+        uses: sfwa/qa@v0.2.0
+        with:
+          command: resources
+          toolchain: embedded
+          args: --out-dir build-resources
+
+      - name: Publish live status badges
+        if: github.event_name == 'push'
+        uses: sfwa/qa@v0.2.0
+        with:
+          command: publish-badges
+          toolchain: none
+          args: >-
+            --require-git-commit
+            --skip-unsupported-ref
+            --coverage-dir build-coverage/coverage
+            --embedded-dir build-embedded
+            --resources-dir build-resources
+```
+
+### 3. Paste the status badges into your `README.md`
+
+Replace `OWNER/REPO` with your GitHub repository (for example `sfwa/TRICAL`):
+
+```markdown
+[![sfwa/qa](https://sfwa-qa.e76.ch/v1/OWNER/REPO/qa.svg)](https://github.com/sfwa/qa)
+[![MC/DC](https://sfwa-qa.e76.ch/v1/OWNER/REPO/mcdc.svg)](https://sfwa-qa.e76.ch/OWNER/REPO)
+[![Traceability](https://sfwa-qa.e76.ch/v1/OWNER/REPO/trace.svg)](https://sfwa-qa.e76.ch/OWNER/REPO)
+[![RAM](https://sfwa-qa.e76.ch/v1/OWNER/REPO/ram.svg)](https://sfwa-qa.e76.ch/OWNER/REPO)
+[![Stack](https://sfwa-qa.e76.ch/v1/OWNER/REPO/stack.svg)](https://sfwa-qa.e76.ch/OWNER/REPO)
+```
+
+Push to your default branch (or tag a release) and your badges and live report page at `https://sfwa-qa.e76.ch/OWNER/REPO` update automatically.
+
+---
+
+## Live Status Badges (`sfwa-qa.e76.ch`)
+
+The hosted badge service at **[`https://sfwa-qa.e76.ch`](https://sfwa-qa.e76.ch)** is free and open to **any public GitHub repository** running `sfwa/qa`. Every badge includes the SFWA Signal Orange mark and links to a full verification report showing the exact commit SHA, gate breakdown, and workflow provenance.
+
+### Core 5 Badges
+
+| Badge | Slug | What it shows | Example |
+| :--- | :--- | :--- | :--- |
+| **`sfwa/qa`** | `qa` | Overall QA pass/fail status (links to `sfwa/qa`) | `sfwa/qa \| passing` |
+| **`MC/DC`** | `mcdc` | Exact MC/DC coverage across all configs (never rounded up to 100%) | `MC/DC \| 100% · 4 configs` |
+| **`Traceability`** | `trace` | Bidirectional requirements-to-code-to-test traceability | `Traceability \| 100%` |
+| **`RAM`** | `ram` | Verified zero-heap symbol hygiene + static RAM (`.data` + `.bss`) | `RAM \| 0 heap · 0 B static` |
+| **`Stack`** | `stack` | Worst-case `-fcallgraph-info=su` call-path stack depth | `Stack \| ≤ 384 B` |
+
+### Optional Additional Badges
+
+Every optional badge uses the same URL pattern (`https://sfwa-qa.e76.ch/v1/OWNER/REPO/<slug>.svg`):
+
+| Slug | Label | What it shows |
+| :--- | :--- | :--- |
+| `mcu` | `MCU` | Bare-metal target execution status (e.g. `Cortex-M7 pass`) |
+| `static` | `Static` | Static analysis summary (`clean`, `0 undeviated`, or failing count) |
+| `libm` | `libm` | Self-contained math check (`none` when `no-libm` profile passes) |
+| `heap` | `heap` | Standalone zero-heap symbol check (`zero` / `allocated`) |
+| `coverage` | `coverage` | Headline coverage metric (`100% MC/DC`, branch, or line fallback) |
+| `coupling` | `coupling` | Dynamic call-site control coupling coverage |
+| `do332` | `DO-332` | C++ OOT safety & deactivated-code registry audit |
+| `scorecard` | `DO-178C` | Pre-qualification scorecard status (`DAL A evidence`) |
+
+### Query Parameters & Shields.io Endpoints
+
+- **Style:** append `?style=flat-square` (default is `flat`).
+- **Pin to a ref or release:** append `?ref=release` (latest tag) or `?ref=<branch-or-tag>`.
+- **Extra detail:**
+  - `trace.svg?detail=counts` → `100% · 42/42 reqs`
+  - `static.svg?detail=deviations` → `pass · 2 dev`
+  - `qa.svg?version=1` → `v0.2.0 · pass`
+  - `qa.svg?color=orange` → Signal Orange passing fill
+- **Shields.io JSON:** swap `.svg` for `.json` to use any badge with Shields.io:
+  ```text
+  https://img.shields.io/endpoint?url=https://sfwa-qa.e76.ch/v1/OWNER/REPO/mcdc.json
+  ```
+
+### Security & Evidence Integrity
+
+- **Zero secrets:** Authentication uses GitHub Actions' built-in OIDC token (`id-token: write`, audience `https://sfwa-qa.e76.ch`). No repository secrets, PATs, GitHub Apps, Gists, or badge branches are needed.
+- **Commit-bound & tamper-resistant:** The badge service cryptographically verifies the OIDC JWT against GitHub's JWKS, binds the report to the signed repository and commit SHA, and only accepts branch/tag pushes from public repositories.
+- **Provenance verified:** `sfwa-qa publish-badges --require-git-commit` refuses dirty working-tree evidence or commit mismatches, never rounds `< 100%` up to `100%`, and always forces overall status to `fail` if any gate fails.
+- **Test locally before pushing:**
+  ```sh
+  sfwa-qa publish-badges --dry-run \
+    --coverage-dir build-coverage-default/coverage \
+    --trace-dir build-trace/trace \
+    --embedded-dir build-embedded/embedded \
+    --resources-dir build-resources/resources
+  ```
+
+---
+
+## Local CLI & One-Command Onboarding
 
 ### Option A — Using the prebuilt toolchain container (zero local tool setup)
 
@@ -14,7 +252,7 @@ Run from the root of any C/C++ repository:
 
 ```sh
 docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 \
-  init --name sfwa/my-lib --lang c++17 --embedded --prequal
+  init --name sfwa/my-lib --lang c++17 --embedded --prequal --badges
 ```
 
 ### Option B — Local Python install (Python ≥ 3.11, zero PyPI dependencies)
@@ -23,7 +261,7 @@ docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 \
 pip install --no-build-isolation -e /path/to/sfwa/qa
 
 # Inside your C/C++ repository:
-sfwa-qa init --name sfwa/my-lib --lang c++17 --embedded --prequal
+sfwa-qa init --name sfwa/my-lib --lang c++17 --embedded --prequal --badges
 ```
 
 Common `sfwa-qa init` flags:
@@ -37,19 +275,20 @@ Common `sfwa-qa init` flags:
 | `--misra-mode <mode>` | `ratchet` | `ratchet` (lock existing findings & block regressions) or `strict` (zero undeviated findings) |
 | `--embedded` | off | Enables Cortex-M7 cross-compile, forbidden-symbol, and `-fcallgraph-info=su`/Flash/RAM gates |
 | `--prequal` | off | Scaffolds Phase 2–3 pre-qualification configs (`trace`, `target_test`, `coupling`, `do332`, `scorecard`) |
+| `--badges` | off | Adds live status badge publishing (`publish-badges.yml`) to `.github/workflows/ci.yml` and prints README badge Markdown |
 | `--dal <A\|B\|C\|D>` | `A` | Target DO-178C Design Assurance Level for the Annex A scorecard |
 | `--ci-ref <ref>` | `v0.2.0` | `sfwa/qa` tag/branch pinned in the generated `.github/workflows/ci.yml` |
 | `--force` | off | Overwrite existing files (by default `init` skips any file that already exists) |
 
 ### Generated Repository Structure
 
-`sfwa-qa init --embedded --prequal` scaffolds the standard layout without modifying your source code or `CMakeLists.txt`:
+`sfwa-qa init --embedded --prequal --badges` scaffolds the standard layout without modifying your source code or `CMakeLists.txt`:
 
 ```text
 my-lib/
 ├── .sfwa-qa.toml                     # Declarative QA manifest (single source of truth)
 ├── .clang-tidy                       # Synced from sfwa/qa central C++ safety profile (C++ repos)
-├── .github/workflows/ci.yml          # ~20-line call to sfwa/qa reusable workflow
+├── .github/workflows/ci.yml          # Compact call to embedded-qa.yml (+ publish-badges.yml)
 ├── docs/
 │   ├── safety_manual.md              # AC 20-148 integration & safety manual template
 │   ├── misra_deviations.toml         # Audited deviations (requires approved_by; Mandatory rules non-deviable)
@@ -71,17 +310,15 @@ sfwa-qa coverage --no-html --write-baseline --write-baseline-md
 sfwa-qa misra --write-baseline   # only when misra.mode = "ratchet"
 ```
 
----
+### Typical Developer Workflows
 
-## Typical Developer Workflows
-
-### Before opening a PR
+#### Before opening a PR
 
 ```sh
 sfwa-qa validate                  # Check .sfwa-qa.toml, deviations, safety manual, reqs, deactivated_code
 sfwa-qa check-sync                # Ensure .clang-tidy hasn't drifted from sfwa/qa
 sfwa-qa coverage --no-html        # Run Clang region/line/branch/MC/DC coverage + template completeness
-sfwa-qa misra                     # Run whole-program cppcheck MISRA-C:2012, C++ safety profile, structural checks
+sfwa-qa misra                     # Run whole-program cppcheck, C++ safety profile, structural checks
 sfwa-qa host-tests                # Run GCC/Clang × Debug/Release CTest matrix
 ```
 
@@ -93,7 +330,7 @@ docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 misra
 docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 target-test
 ```
 
-### Burning down static-analysis findings or adding a deviation
+#### Burning down static-analysis findings or adding a deviation
 
 - **Inspect every undeviated finding:**
   ```sh
@@ -109,10 +346,10 @@ docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.2.0 target-test
   sfwa-qa sync
   ```
 
-### Running embedded & pre-qualification checks locally
+#### Running embedded & pre-qualification checks locally
 
 ```sh
-sfwa-qa embedded                                                  # Cortex-M cross-compile + glob forbidden symbols
+sfwa-qa embedded --out-dir build-embedded/embedded                # Cortex-M cross-compile + forbidden symbols + embedded.json
 sfwa-qa resources --out-dir build-resources/resources             # -fcallgraph-info=su worst-case stack + ELF SHF_ALLOC RAM/Flash
 sfwa-qa target-test --out-dir build-target-svr/target_svr         # Bare-metal QEMU Cortex-M tests + DIV_0_TRP + exact stack HWM
 sfwa-qa test-report --out-dir build-svr/svr                       # Structured Software Verification Results (svr.json + provenance)
@@ -129,9 +366,9 @@ sfwa-qa release-pack --tarball build-qdp.tar.gz \
   --misra-dir build-misra/misra ...                               # Provenance-verified Pre-Qualification Data Package
 ```
 
-### Requirements traceability comment syntax
+#### Requirements traceability comment syntax
 
-Add lightweight comments to source and test files (no impact on compiled code, MC/DC, or MISRA counts). Bind `@verifies` to an explicit `(TestCaseName)` or place it immediately before a `TEST(...)`/function definition so `sfwa-qa trace --svr-dir` can verify passing test execution:
+Add lightweight comments to source and test files (no impact on compiled code, MC/DC, or static-analysis counts). Bind `@verifies` to an explicit `(TestCaseName)` or place it immediately before a `TEST(...)`/function definition so `sfwa-qa trace --svr-dir` can verify passing test execution:
 
 ```cpp
 // In src/my_module.cpp:
@@ -144,34 +381,13 @@ Add lightweight comments to source and test files (no impact on compiled code, M
 
 ---
 
-## CI Integration (GitHub Actions)
+## GitHub Actions Reference
 
-Consumer repositories call the reusable workflow `sfwa/qa/.github/workflows/embedded-qa.yml@<tag>`. Every job invokes `sfwa-qa` directly from the pinned multi-arch toolchain container (eliminating action/container version drift), and `release-pack` depends on **all** verification jobs including `misra`.
+### Reusable workflow: `embedded-qa.yml`
 
-### Minimal workflow (C++17 GoogleTest library, e.g., `sfwa/ukf`, `sfwa/nmpc`)
+Consumer repositories call `sfwa/qa/.github/workflows/embedded-qa.yml@<tag>`. Every job invokes `sfwa-qa` directly from the pinned multi-arch toolchain container (eliminating action/container version drift), and `release-pack` depends on **all** verification jobs.
 
-```yaml
-name: CI
-on:
-  push:
-    branches: [main]
-  pull_request:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-jobs:
-  qa:
-    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.2.0
-    with:
-      coverage_configs: '["default"]'
-```
-
-### Multi-config C99/C++17 library (e.g., `sfwa/protocol`)
+Multi-config C99/C++17 repositories (e.g., `sfwa/protocol`, `sfwa/TRICAL`) pass all config names in `coverage_configs`:
 
 ```yaml
 jobs:
@@ -180,8 +396,6 @@ jobs:
     with:
       coverage_configs: '["default", "no-exceptions"]'
 ```
-
-### Reusable workflow inputs (`embedded-qa.yml`)
 
 | Input | Default | Purpose |
 | :--- | :--- | :--- |
@@ -200,18 +414,31 @@ jobs:
 | `run_release_pack` | `true` | Verify RTM↔SVR linkage, generate 71-objective DO-178C `scorecard`, and upload hashed QDP |
 | `scorecard_fail_on_missing` | `true` | Fail CI if any pre-qualifiable DO-178C Annex A objective is `MISSING` |
 
-You can also invoke individual commands directly in a custom job via the root composite action `uses: sfwa/qa@v0.2.0`:
+### Reusable workflow: `publish-badges.yml`
 
-```yaml
-- uses: sfwa/qa@v0.2.0
-  with:
-    command: misra
-    toolchain: misra
-```
+Call `sfwa/qa/.github/workflows/publish-badges.yml@<tag>` after `qa:` to publish live badges to `https://sfwa-qa.e76.ch` using GitHub Actions OIDC (`permissions: { contents: read, id-token: write }`):
+
+| Input | Default | Purpose |
+| :--- | :--- | :--- |
+| `manifest` | `.sfwa-qa.toml` | Path to repository QA manifest |
+| `qa_result` | `"success"` | Pass `${{ needs.qa.result }}` so failed QA runs update badges to `failing` |
+| `service_url` | `https://sfwa-qa.e76.ch` | Hosted badge service base URL |
+| `qa_ref` | `"main"` | `sfwa/qa` git ref used to run `publish-badges` |
+| `dry_run` | `false` | Assemble and validate payload without OIDC upload |
+
+### Composite Marketplace Action: `uses: sfwa/qa@<tag>`
+
+| Input | Default | Purpose |
+| :--- | :--- | :--- |
+| `command` *(required)* | — | `init`, `validate`, `sync`, `check-sync`, `coverage`, `misra`, `host-tests`, `embedded`, `resources`, `test-report`, `trace`, `target-test`, `coupling`, `do332`, `scorecard`, `release-pack`, `publish-badges`, `symbols`, or `setup` |
+| `manifest` | `.sfwa-qa.toml` | Path to repository `.sfwa-qa.toml` manifest |
+| `args` | `""` | Additional CLI flags forwarded to `sfwa-qa <command>` |
+| `toolchain` | `none` | Auto-install Ubuntu toolchain bundle: `none`, `coverage`, `misra`, `host-tests`, `embedded`, `target-test`, `coupling`, `do332`, `all` |
+| `install-tools` | `auto` | Set to `never` when running inside a pre-provisioned container or runner |
 
 ---
 
-## Coverage Runners, MISRA Standards & Pre-Qualification Scope
+## Technical Reference: Coverage, Static Analysis & Pre-Qualification
 
 ### Coverage Runner Modes (`[coverage].runner`)
 
@@ -228,7 +455,7 @@ You can also invoke individual commands directly in a custom job via the root co
 - **Exact raw counts, floor formatting & baseline compatibility:** Threshold checks (`min_region`, `min_line`, `min_branch`, `min_mcdc`) and per-file + aggregate baseline comparisons evaluate raw `covered`/`missed` counts (100% requires `missed == 0`, zero-count metrics report `n/a`, and displayed percentages floor down so `missed > 0` never prints as `100.00%`). Baselines record `toolchain` and `counting_rules_version` (`2` / `per-instantiation-v2`); ratchet comparisons refuse mismatches across toolchains or counting-rule versions and instruct regenerating with `sfwa-qa coverage --write-baseline`.
 - **Header, template & `constexpr` completeness (`libclang`):** `require_all_sources_mapped = true` verifies both compiled `.c`/`.cpp` files and headers with executable code appear in coverage. `check_uninstantiated_templates = true` (default for C++) requires `python3-clang-20` / `libclang` (failing closed if unavailable), skips external dependency ASTs such as Eigen, matches template bodies by `(line, column)` under both Clang and GCC, and rejects uninstantiated templates. `constexpr` functions that run only at compile time (`static_assert`) count as uncovered under both toolchains and must be called at runtime by the test suite.
 
-### Static Analysis & MISRA Standards (`[misra]`)
+### Static Analysis & Coding Standards (`[misra]`)
 
 - **Header language classification:** In mixed C/C++ repositories, owned headers are classified from `-M` include dependencies across C and C++ TUs so C++ `.h` headers included only by C++ TUs are analyzed as C++ rather than probed as C. In C-only libraries (`cpp_standard = "none"`) tested from C++, owned `.h` headers included only by C++ tests are probed as C. Truly unincluded headers are probed by extension (`.hpp`/`.hh`/`.hxx` as C++; `.h` controlled by `[misra].unincluded_h_language = "auto" | "c" | "cpp"`).
 - **C (`c_standard = "c2012"` or `"external-c2012"`):**
@@ -268,18 +495,18 @@ sfwa/qa/
 ├── sfwa_qa/                            # Zero-dependency Python >= 3.11 CLI (`sfwa-qa`)
 └── .github/workflows/
     ├── embedded-qa.yml                 # Reusable CI workflow for SFWA embedded repositories
+    ├── publish-badges.yml              # Reusable OIDC status badge publisher for sfwa-qa.e76.ch
     ├── ci.yml                          # Self-test + Dockerfile + E2E workflow for sfwa/qa
     └── release-toolchain.yml           # Publishes multi-arch ghcr.io/sfwa/qa-toolchain
 ```
 
 ---
 
-## Cutting a Release (Zero-Lag Container Pinning)
+## Cutting a Release (Zero-Lag Container Pinning & Marketplace)
 
 Because [`.dockerignore`](.dockerignore) excludes `.github/`, `README.md`, and `tests/`, workflow/doc edits do not alter the container digest, allowing release `vX.Y.Z` to cryptographically pin its own `X.Y.Z` image:
 
 1. **Bump version** (`sfwa_qa/__init__.py`, `pyproject.toml`) in a PR and merge to `main`.
 2. **Pre-build multi-arch container:** Run `gh workflow run release-toolchain.yml -R sfwa/qa --ref main` and note the published `sha256:<digest>` from the `merge` job.
-3. **Pin & verify:** Open a PR pinning `ghcr.io/sfwa/qa-toolchain@sha256:<digest>` in `.github/workflows/embedded-qa.yml` and `.github/workflows/ci.yml` — CI tests that exact digest on `x86_64` and `arm64` — then merge to `main`.
-4. **Tag `vX.Y.Z`:** Push `git tag -a vX.Y.Z && git push origin vX.Y.Z`. `release-toolchain.yml` verifies `sfwa-qa --version` inside `sha256:<digest>` matches `X.Y.Z`, aliases `:X.Y.Z`, `:X.Y`, `:X`, and `:latest` onto that exact digest in ~20 seconds, and asserts byte-identical digest equality.
-
+3. **Pin & verify:** Open a PR pinning `ghcr.io/sfwa/qa-toolchain@sha256:<digest>` in `.github/workflows/embedded-qa.yml` and `.github/workflows/ci.yml` (and updating `qa_ref` in `.github/workflows/publish-badges.yml` to `vX.Y.Z`) — CI tests that exact digest on `x86_64` and `arm64` — then merge to `main`.
+4. **Tag `vX.Y.Z` & publish to GitHub Marketplace:** Push `git tag -a vX.Y.Z && git push origin vX.Y.Z`. `release-toolchain.yml` verifies `sfwa-qa --version` inside `sha256:<digest>` matches `X.Y.Z`, aliases `:X.Y.Z`, `:X.Y`, `:X`, and `:latest` onto that exact digest in ~20 seconds, and asserts byte-identical digest equality. When drafting the GitHub Release for `vX.Y.Z`, check **"Publish this Action to the GitHub Marketplace"** and choose **Primary category:** `Code quality` and **Secondary category:** `Testing`.
