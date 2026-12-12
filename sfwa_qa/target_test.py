@@ -14,10 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from . import TARGET_DIR
-from .coverage import get_git_commit, probe_tool_version
-from .evidence import evaluate, stamp
+from .coverage import probe_tool_version
+from .evidence import evaluate, file_digest as sha256_file, get_git_commit, is_git_dirty, stamp
 from .manifest import Manifest, resolve_project_files
-from .test_report import is_git_dirty, sha256_file
 
 QEMU_MARKER_RE = re.compile(r"^\[SFWA-QEMU\] EXIT=(-?\d+) STACK_HWM=(\d+)$", re.MULTILINE)
 CUSTOM_MARKER = "[SFWA-TARGET]"

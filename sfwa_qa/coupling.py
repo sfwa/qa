@@ -14,15 +14,12 @@ from typing import Any
 
 from .coverage import (
     _verify_export,
-    commits_match,
     extract_source_snippet,
-    get_git_commit,
-    is_git_dirty,
     load_coverage_metadata,
     normalize_rel_path,
     resolve_llvm_tool,
 )
-from .evidence import evaluate, git_head, read_report, stamp
+from .evidence import commits_match, evaluate, get_git_commit, git_head, is_git_dirty, read_report, stamp
 from .manifest import CoverageMatrixEntry, Manifest, resolve_project_files
 
 COMPILED_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})

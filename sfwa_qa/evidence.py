@@ -11,12 +11,14 @@ import os
 import platform
 import re
 import subprocess
+import tomllib
+from collections import Counter
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from . import CONFIGS_DIR, __version__
 from .manifest import Manifest, resolve_project_files
 
 
@@ -77,6 +79,43 @@ def git_head(root: Path) -> str | None:
     except OSError:
         return None
     return result.stdout.strip() if not result.returncode and result.stdout.strip() else None
+
+
+def get_git_commit(root: Path) -> str | None:
+    try:
+        res = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
+    except OSError:
+        return None
+    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
+
+
+def is_git_dirty(root: Path) -> bool | None:
+    """Return True if tracked files have uncommitted changes (ignores untracked build dirs, N17)."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return None
+    if res.returncode != 0:
+        return None
+    return bool(res.stdout.strip())
+
+
+def commits_match(expected: str | None, observed: str | None) -> bool:
+    """Compare two git commit identifiers (supporting short/full prefix equality)."""
+    if expected is None:
+        return True
+    if not observed:
+        return False
+    a = expected.strip().lower()
+    b = observed.strip().lower()
+    if a == b:
+        return True
+    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
+    return len(shorter) >= 7 and longer.startswith(shorter)
 
 
 def input_inventory(manifest: Manifest) -> dict[str, str]:
@@ -147,7 +186,8 @@ def evaluate(kind: str, doc: dict[str, Any] | None, *, manifest: Manifest | None
         problems.append("project mismatch")
     meta = doc.get("evidence")
     if meta is not None:
-        if not isinstance(meta, dict) or meta.get("version") != 1 or meta.get("kind") != kind:
+        if (not isinstance(meta, dict) or type(meta.get("version")) is not int or
+                meta["version"] != 1 or meta.get("kind") != kind):
             problems.append("unsupported evidence format")
         else:
             payload = {k: v for k, v in doc.items() if k != "evidence"}
@@ -226,13 +266,17 @@ def _check_shape(kind: str, doc: dict, strict: bool) -> None:
         if not doc.get("config") or not doc.get("files_sha256"):
             raise ValueError("incomplete coverage export")
         return
-    if strict and doc.get("schema_version") != (1 if kind in {"sci", "opr", "embedded"} else 2):
+    if strict and (type(doc.get("schema_version")) is not int or
+                   doc.get("schema_version") != (1 if kind in {"sci", "opr", "embedded"} else 2)):
         raise ValueError("unsupported report schema")
     if kind == "coverage":
         for metric in ("regions", "lines", "branches", "mcdc"):
             coverage_counts(doc, metric)
         if strict and (doc.get("counting_rules_version") != 3 or doc.get("toolchain") not in ("gcc", "clang")
-                       or set(doc.get("export_sha256", {})) != set(doc["configs"])):
+                       or not isinstance(doc.get("export_sha256"), dict)
+                       or set(doc["export_sha256"]) != set(doc["configs"])
+                       or any(not isinstance(h, str) or not re.fullmatch("[0-9a-f]{64}", h)
+                              for h in doc["export_sha256"].values())):
             raise ValueError("missing coverage exports or incompatible counting rules")
     elif kind == "svr":
         cases = doc.get("test_cases")
@@ -242,24 +286,34 @@ def _check_shape(kind: str, doc: dict, strict: bool) -> None:
         if strict:
             passed = sum(c.get("status") == "passed" for c in cases)
             if (not passed or len(cases) != summary["total"] or passed != summary["passed"] or
-                    summary.get("failed") or summary.get("errors") or
-                    any(c.get("status") not in ("passed", "skipped") for c in cases) or
+                    len(cases) - passed != summary["skipped"] or summary["failed"] or summary["errors"] or
+                    any(not c.get("name") or c.get("status") not in ("passed", "skipped") for c in cases) or
                     (passed != len(cases) and not doc.get("skip_disposition"))):
                 raise ValueError("inconsistent test results")
     elif kind == "trace":
         if not isinstance(doc.get("requirements"), list) or not doc["requirements"]:
             raise ValueError("missing requirements")
-        if doc["summary"]["total_requirements"] != len(doc["requirements"]):
-            raise ValueError("inconsistent requirement counts")
+        rows = doc["requirements"]
+        counts = doc["summary"]
+        if (counts["total_requirements"] != len(rows) or counts["violation_count"] != 0
+                or len({r["id"] for r in rows}) != len(rows)
+                or any(r["status"] != "OK" or not isinstance(r["verification"], list) for r in rows)
+                or any(counts[f"{level.lower()}_count"] != sum(r["level"] == level for r in rows)
+                       for level in ("HLR", "LLR"))):
+            raise ValueError("inconsistent requirement counts or gaps")
     elif kind == "scorecard":
         if not isinstance(doc.get("counts"), dict) or not doc.get("applicable_count"):
             raise ValueError("missing scorecard totals")
         if strict:
-            from collections import Counter
+            catalog = tomllib.loads((CONFIGS_DIR / "do178c-objectives.toml").read_text(encoding="utf-8"))
             rows = doc["objectives"]
+            applicable = {obj["id"] for obj in catalog["objective"] if doc["dal"] in obj["dals"]}
             allowed = {"PREQUALIFIED", "PARTIAL", "INTEGRATOR_OWNED", "MISSING", "N/A"}
-            if (len({r["id"] for r in rows}) != len(rows) or len(rows) != 71
+            if (len(rows) != len(catalog["objective"]) or doc["dal"] not in ("A", "B", "C", "D")
+                    or {r["id"] for r in rows} != {obj["id"] for obj in catalog["objective"]}
+                    or {r["id"] for r in rows if r["status"] != "N/A"} != applicable
                     or set(doc["counts"]) - allowed
+                    or any(type(n) is not int or n < 0 for n in doc["counts"].values())
                     or (doc["status"] == "PASS" and doc["counts"].get("MISSING"))
                     or Counter(r["status"] for r in rows) != Counter(doc["counts"])
                     or doc["applicable_count"] != 71 - doc["counts"].get("N/A", 0)):
@@ -275,16 +329,20 @@ def _check_shape(kind: str, doc: dict, strict: bool) -> None:
     elif kind == "resources":
         if not doc.get("sections_total") or not doc.get("stack_summary"):
             raise ValueError("missing resource measurements")
-        if strict and not doc["stack_summary"].get("function_count"):
-            raise ValueError("stack upper bound not verified")
+        stack = doc["stack_summary"]
+        if strict and (type(stack.get("function_count")) is not int or stack["function_count"] <= 0
+                       or any(type(stack.get(k)) is not int or stack[k] < 0 for k in
+                              ("max_function_stack_bytes", "max_call_path_stack_bytes", "dynamic_count"))):
+            raise ValueError("missing stack measurements")
     elif kind == "embedded":
         if "artifacts_checked" not in doc or (doc.get("profiles") and not doc["artifacts_checked"]):
             raise ValueError("missing symbol check results")
     elif kind == "target_test":
         if doc.get("mode") not in ("custom_command", "qemu_cortex_m") or doc.get("target_exit_code") != 0:
             raise ValueError("missing target execution results")
-        if strict and (doc.get("mode") == "custom_command" and doc.get("measurement_verified") is not True):
-            raise ValueError("exit-only command has no verified target measurement")
+        if strict and (doc.get("measurement_verified") is not True or type(doc.get("stack_hwm_bytes")) is not int
+                       or doc["stack_hwm_bytes"] < 0 or not doc.get("cpu") or not doc.get("machine")):
+            raise ValueError("no verified target measurement")
     elif kind == "coupling":
         summary = doc["summary"]
         if any(type(summary.get(k)) is not int or summary[k] < 0 for k in ("control_edge_count", "mutable_global_count")):
@@ -292,8 +350,10 @@ def _check_shape(kind: str, doc: dict, strict: bool) -> None:
         if summary.get("dynamic_coverage_attached") and not 0 <= summary["covered_control_edges"] <= summary["control_edge_count"]:
             raise ValueError("impossible coupling counts")
     elif kind == "do332":
-        if not isinstance(doc.get("object_inspection"), dict):
-            raise ValueError("missing object inspection")
+        if (not isinstance(doc.get("object_inspection"), dict)
+                or not isinstance(doc.get("virtual_methods"), list)
+                or not isinstance(doc.get("deactivated_registry"), list)):
+            raise ValueError("missing object inspection or registry results")
     elif kind == "sci":
         if not doc["items"]["sources"]:
             raise ValueError("missing source inventory")

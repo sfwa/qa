@@ -13,9 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .coverage import floor_percent, is_git_dirty
+from .coverage import floor_percent
 from .manifest import Manifest, ManifestError
-from .evidence import State, evaluate, git_head, read_report
+from .evidence import State, VerificationPlan, evaluate, git_head, is_git_dirty, read_report
 
 DEFAULT_BADGE_SERVICE_URL = "https://sfwa-qa.e76.ch"
 QA_REPO_URL = "https://github.com/sfwa/qa"
@@ -127,7 +127,8 @@ def _find_scorecard_result(
     raise RuntimeError(f"Missing scorecard in {scorecard_dir}")
 
 
-def _extract_coverage_gate(cov_docs: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+def _extract_coverage_gate(cov_docs: list[tuple[str, dict[str, Any]]],
+                           expected: tuple[str, ...] | None = None) -> dict[str, Any]:
     per_config: dict[str, dict[str, Any]] = {}
     any_doc_failed = False
     all_mcdc_enabled = True
@@ -205,6 +206,10 @@ def _extract_coverage_gate(cov_docs: list[tuple[str, dict[str, Any]]]) -> dict[s
     configs_passed = sum(1 for entry in per_config.values() if entry["passed"])
     gate_status = "fail" if (any_doc_failed or configs_passed < configs_total) else "pass"
 
+    if expected is not None and gate_status == "pass":
+        platforms = {key.partition("/")[0] for key in per_config}
+        if not expected or set(per_config) != {f"{label}/{name}" for label in platforms for name in expected}:
+            raise RuntimeError("Badge coverage must include every planned configuration on each platform")
     gate: dict[str, Any] = {"status": gate_status}
     if configs_total > 0:
         gate["configs_passed"] = configs_passed
@@ -516,7 +521,7 @@ def build_badge_payload(
 ) -> dict[str, Any]:
     """Assemble and provenance-verify a schema v1 badge payload from live evidence."""
     head = git_head(manifest.root)
-    if require_git_commit and (not head or (git_commit and git_commit != head) or is_git_dirty(manifest.root)):
+    if require_git_commit and (not head or (git_commit and git_commit != head) or is_git_dirty(manifest.root) is not False):
         raise RuntimeError("Strict badges require a clean checkout at the reported revision")
     head_commit = git_commit or head
 
@@ -550,7 +555,8 @@ def build_badge_payload(
 
     gates: dict[str, dict[str, Any]] = {}
     if cov_docs:
-        gates["coverage"] = _extract_coverage_gate(cov_docs)
+        configs = VerificationPlan.from_manifest(manifest).coverage_configs if require_git_commit else None
+        gates["coverage"] = _extract_coverage_gate(cov_docs, configs)
     if misra_pair is not None:
         gates["static_analysis"] = _extract_static_analysis_gate(misra_pair[1])
     if emb_pair is not None:
