@@ -14,10 +14,8 @@ from typing import Any
 from .coverage import (
     HEADER_SOURCE_EXTS,
     _header_has_executable_code,
-    get_git_commit,
-    is_git_dirty,
 )
-from .evidence import evaluate, file_digest, read_report, stamp
+from .evidence import evaluate, file_digest, get_git_commit, is_git_dirty, read_report, stamp
 from .manifest import Manifest, ManifestError, resolve_project_files
 
 VALID_LEVELS = frozenset({"HLR", "LLR", "CON"})

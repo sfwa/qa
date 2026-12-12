@@ -11,9 +11,19 @@ from pathlib import Path
 from typing import Any
 
 from . import CONFIGS_DIR
-from .coverage import is_git_dirty
-from .evidence import (State, VerificationPlan, coupling_matches, coverage_counts, evaluate, file_digest, git_head,
-                       matrix_gaps, read_report, stamp)
+from .evidence import (
+    State,
+    VerificationPlan,
+    coupling_matches,
+    coverage_counts,
+    evaluate,
+    file_digest,
+    git_head,
+    is_git_dirty,
+    matrix_gaps,
+    read_report,
+    stamp,
+)
 from .package_verify import verify_directory
 from .manifest import Manifest, ManifestError
 from .trace import _build_passed_svr_index, requirement_svr_verified
@@ -522,7 +532,7 @@ def run_scorecard(
 
     head_commit = git_head(manifest.root)
     provenance_violations: list[str] = []
-    if require_git_commit and is_git_dirty(manifest.root):
+    if require_git_commit and is_git_dirty(manifest.root) is not False:
         provenance_violations.append("Strict scorecard requires a clean working tree")
     if require_git_commit and not head_commit:
         provenance_violations.append("No Git revision available for strict scorecard")

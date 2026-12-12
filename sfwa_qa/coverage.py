@@ -25,7 +25,8 @@ from pathlib import Path
 from typing import Any
 
 from .clang_ast import collect_templates_from_ccdb
-from .evidence import digest, evaluate, file_digest, git_head, input_inventory, stamp
+from .evidence import (commits_match, digest, evaluate, file_digest, get_git_commit, git_head,
+                       input_inventory, is_git_dirty, stamp)
 from .manifest import CoverageMatrixEntry, Manifest, resolve_project_files
 
 COMPILED_SOURCE_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})
@@ -63,41 +64,6 @@ def _run(
                 detail += f"\n--- stderr ---\n{res.stderr.strip()}"
         raise RuntimeError(f"Command failed (exit {res.returncode}): {' '.join(cmd)}{detail}")
     return res
-
-
-def get_git_commit(root: Path) -> str | None:
-    try:
-        res = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
-    except OSError:
-        return None
-    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
-
-
-def is_git_dirty(root: Path) -> bool:
-    """Return True if tracked files have uncommitted modifications (ignores untracked build dirs, N17)."""
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
-            capture_output=True,
-            text=True,
-        )
-    except OSError:
-        return False
-    return res.returncode == 0 and bool(res.stdout.strip())
-
-
-def commits_match(expected: str | None, observed: str | None) -> bool:
-    """Compare two git commit identifiers (supporting short/full prefix equality)."""
-    if expected is None:
-        return True
-    if not observed:
-        return False
-    a = expected.strip().lower()
-    b = observed.strip().lower()
-    if a == b:
-        return True
-    shorter, longer = (a, b) if len(a) <= len(b) else (b, a)
-    return len(shorter) >= 7 and longer.startswith(shorter)
 
 
 def probe_tool_version(binary: str | None) -> str | None:
@@ -4332,7 +4298,7 @@ def _verify_export(manifest: Manifest, cov_dir: Path) -> dict[str, Any]:
         raise RuntimeError("Offline coverage input inventory or producer platform is missing or differs")
     if (metadata.get("toolchain") not in ("clang", "gcc") or
             not isinstance(metadata.get("mcdc_enabled"), bool) or
-            not isinstance(metadata.get("git_dirty"), bool) or
+            (not isinstance(metadata.get("git_dirty"), bool) and metadata.get("git_commit") is not None) or
             "git_commit" not in metadata or
             not all(isinstance(metadata.get(k), str) and metadata[k]
                     for k in ("config", "compiler", "llvm_cov", "source_dir"))):

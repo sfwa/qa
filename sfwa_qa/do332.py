@@ -17,8 +17,19 @@ from typing import Any
 
 from .clang_ast import base_class_key as _base_class_key
 from .clang_ast import collect_oot_from_project
-from .coverage import floor_percent, get_git_commit, is_git_dirty
-from .evidence import coverage_counts, evaluate, file_digest, git_head, input_inventory, matrix_gaps, read_report, stamp
+from .coverage import floor_percent
+from .evidence import (
+    coverage_counts,
+    evaluate,
+    file_digest,
+    get_git_commit,
+    git_head,
+    input_inventory,
+    is_git_dirty,
+    matrix_gaps,
+    read_report,
+    stamp,
+)
 from .manifest import Manifest, ManifestError, resolve_project_files
 from .misra import _check_header_include_guard, _collect_included_owned_headers, _strip_comments_preserve_lines
 

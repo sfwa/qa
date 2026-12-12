@@ -18,29 +18,20 @@ from typing import Any
 from .coverage import (
     _discover_ctest_binaries,
     _resolve_ctest_executable,
-    commits_match,
-    get_git_commit,
     parse_cmake_cache,
     probe_tool_version,
 )
-from .evidence import file_digest as sha256_file
-from .evidence import git_head, input_inventory, read_report, stamp
+from .evidence import (
+    commits_match,
+    file_digest as sha256_file,
+    get_git_commit,
+    git_head,
+    input_inventory,
+    is_git_dirty,
+    read_report,
+    stamp,
+)
 from .manifest import Manifest
-
-
-def is_git_dirty(root: Path) -> bool | None:
-    """Return True if tracked files have uncommitted changes (ignores untracked build dirs, N17)."""
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
-            capture_output=True,
-            text=True,
-        )
-    except OSError:
-        return None
-    if res.returncode != 0:
-        return None
-    return bool(res.stdout.strip())
 
 
 def _discover_ctest_test_to_binary(ctest_bin: str, build_dir: Path, ctest_regex: str | None) -> dict[str, str]:

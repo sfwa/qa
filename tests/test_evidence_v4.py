@@ -184,3 +184,25 @@ class EvidenceTests(unittest.TestCase):
         for paths in ([first, other], [other, first]):
             with self.assertRaisesRegex(RuntimeError, "Conflicting"):
                 build_badge_payload(self.manifest, coverage_dirs=paths, require_git_commit=True)
+
+    def test_strict_badge_rejects_incomplete_config_set(self):
+        self.cell("host", "default")
+        with self.assertRaisesRegex(RuntimeError, "every planned configuration"):
+            build_badge_payload(self.manifest, coverage_dirs=[self.inputs], require_git_commit=True)
+
+    def test_strict_evidence_rejects_missing_measurements_and_inconsistent_summaries(self):
+        for kind, fields in (
+            ("target_test", {"mode": "qemu_cortex_m", "target_exit_code": 0}),
+            ("trace", {"requirements": [{"id": "A"}], "summary": {"total_requirements": 1}}),
+            ("do332", {"object_inspection": {}}),
+            ("resources", {"sections_total": {"ram": 1}, "stack_summary": {"function_count": 1}}),
+            ("svr", {"summary": {"overall_status": "PASS", "passed": 1, "failed": 0, "errors": 0,
+                                 "skipped": 1, "total": 1}, "test_cases": [{"name": "one", "status": "passed"}]}),
+        ):
+            with self.subTest(kind=kind):
+                doc = dict(schema_version=2, project=self.manifest.project.name, status="PASS",
+                           git_commit=self.head, git_dirty=False, **fields)
+                stamp(self.manifest, kind, doc)
+                verdict = evaluate(kind, doc, manifest=self.manifest, head=self.head, strict=True)
+                self.assertEqual(verdict.state, State.INCOMPLETE)
+                self.assertFalse(verdict.diagnostic_only)

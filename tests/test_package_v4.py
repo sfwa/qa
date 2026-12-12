@@ -176,8 +176,9 @@ class PackageTests(unittest.TestCase):
         self.report(svr / "svr.json", "svr", matrix=matrix, summary=dict(summary, passed=2, total=2), test_cases=cases*2)
         trace = self.root / "trace"
         def link(sha: str) -> None:
-            self.report(trace / "rtm.json", "trace", requirements=[{"id": "REQ-1"}],
-                        summary={"total_requirements": 1}, svr_sha256=sha)
+            self.report(trace / "rtm.json", "trace", requirements=[{"id": "REQ-1", "level": "HLR", "verification": ["test"], "status": "OK"}],
+                        summary={"total_requirements": 1, "hlr_count": 1, "llr_count": 0, "violation_count": 0},
+                        svr_sha256=sha)
         link("0" * 64)
         with self.assertRaisesRegex(RuntimeError, "RTM/SVR"):
             self.pack(svr_dir=svr, trace_dir=trace)

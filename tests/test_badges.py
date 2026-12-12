@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import unittest
 import urllib.parse
 from pathlib import Path
@@ -91,22 +92,27 @@ def _write_json(path: Path, data: dict) -> Path:
             "scorecard_dal_A": "scorecard"}.get(path.stem, path.stem)
     data.update(project=manifest.project.name)
     if kind == "scorecard":
+        catalog = tomllib.loads((QA_ROOT / "configs/do178c-objectives.toml").read_text())
+        statuses = [state for state, count in data["counts"].items() for _ in range(count)]
         data.update(status="PASS", git_dirty=False,
-                    objectives=[{"id": f"{state}-{i}", "status": state}
-                                for state, count in data["counts"].items() for i in range(count)])
+                    objectives=[{"id": obj["id"], "status": state}
+                                for obj, state in zip(catalog["objective"], statuses, strict=True)])
     elif kind == "coverage":
         data.update(toolchain="clang", counting_rules_version=3, export_sha256=dict.fromkeys(data["configs"], "a"*64))
     elif kind == "trace":
         data["svr_sha256"] = "b"*64
+        data["summary"].update(hlr_count=len(data["requirements"]), llr_count=0, violation_count=0)
         for req in data["requirements"]:
-            req.update(required_test_types=["normal", "robustness"], verification=["test"],
+            req.update(level="HLR", required_test_types=["normal", "robustness"], verification=["test"],
                        passed_test_types=["normal", "robustness"], svr_verified=True)
     elif kind == "resources":
-        data["stack_summary"]["function_count"] = 1
+        data["stack_summary"].update(function_count=1, max_function_stack_bytes=32)
     elif kind == "embedded":
         data["artifacts_checked"] = ["libdemo.a"]
     elif kind == "target_test":
-        data["target_exit_code"] = 0
+        data.update(target_exit_code=0, measurement_verified=True)
+    elif kind == "do332":
+        data.update(virtual_methods=[], deactivated_registry=[])
     elif kind == "misra":
         data.update(source_coverage_complete=True, analyzers={"cppcheck": {"enabled": True, "completed": True}})
     stamp(manifest, kind, data)
@@ -209,6 +215,8 @@ class BadgePayloadAssemblyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             mpath = _write_minimal_manifest(root)
+            with mpath.open("a", encoding="utf-8") as stream:
+                stream.write('[[coverage.configs]]\nname = "default"\n[[coverage.configs]]\nname = "no-exceptions"\n')
             full_sha, short_sha = _git_init_and_commit(root)
             manifest = load_manifest(mpath)
 

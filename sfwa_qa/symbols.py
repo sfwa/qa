@@ -14,8 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import CONFIGS_DIR
-from .coverage import get_git_commit, is_git_dirty
-from .evidence import evaluate, file_digest, stamp
+from .evidence import evaluate, file_digest, get_git_commit, is_git_dirty, stamp
 from .manifest import Manifest, ManifestError
 
 _GLOB_CHARS = frozenset({"*", "?", "["})

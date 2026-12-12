@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Any
 
 from . import QA_ROOT, __version__
-from .coverage import is_git_dirty, probe_tool_version
-from .evidence import file_digest as sha256_file, git_head, read_report, stamp
+from .coverage import probe_tool_version
+from .evidence import file_digest as sha256_file, git_head, is_git_dirty, read_report, stamp
 from .manifest import Manifest, resolve_project_files
 from .package_verify import CHECKSUMS, MARKER, PRIMARY, check_tracked, checksums, verify_directory, verify_package
 
@@ -475,7 +475,7 @@ def run_release_pack(
     if (require_clean_git or require_git_commit) and not head:
         raise RuntimeError("Release packaging requires a valid git HEAD revision")
     dirty = is_git_dirty(manifest.root)
-    if (require_clean_git or require_git_commit) and dirty:
+    if (require_clean_git or require_git_commit) and dirty is not False:
         raise RuntimeError("Working tree is dirty and clean evidence is required.")
 
     ver = _resolve_version(manifest.root, version)

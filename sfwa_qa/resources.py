@@ -14,8 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .coverage import get_git_commit, is_git_dirty, probe_tool_version
-from .evidence import evaluate, file_digest, stamp
+from .coverage import probe_tool_version
+from .evidence import evaluate, file_digest, get_git_commit, is_git_dirty, stamp
 from .manifest import Manifest, resolve_project_files
 from .symbols import resolve_artifacts
 

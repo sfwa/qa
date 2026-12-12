@@ -17,8 +17,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from . import CONFIGS_DIR
-from .coverage import get_git_commit, is_git_dirty
-from .evidence import evaluate, stamp
+from .evidence import evaluate, get_git_commit, is_git_dirty, stamp
 from .manifest import (
     Deviation,
     Manifest,
