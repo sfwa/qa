@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "counting_rules_version": 2,
-  "counting_rules": "per-instantiation-v2",
+  "counting_rules_version": 3,
+  "counting_rules": "per-instantiation-v3",
   "project": "sfwa/ci-sample",
   "suite": "unit",
   "toolchain": "clang",
@@ -9,13 +9,14 @@
   "statement_policy": "per-instantiation",
   "branch_policy": "per-instantiation",
   "mcdc_policy": "per-instantiation",
-  "git_commit": "f9d5ba4",
+  "git_commit": "b5e17ff",
   "compiler": "Ubuntu clang version 20.1.2 (0ubuntu1~24.04.3)",
   "llvm_cov": "Ubuntu LLVM version 20.1.2",
   "primary_config": "default",
   "configs": {
     "default": {
       "description": "Default CI sample configuration",
+      "warnings": [],
       "defines": [],
       "ldflags": [],
       "totals": {

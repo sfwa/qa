@@ -1,4 +1,4 @@
-"""Embedded cross-compilation and forbidden undefined-symbol verification."""
+"""Embedded cross-compilation and forbidden symbol verification."""
 
 from __future__ import annotations
 
@@ -15,9 +15,24 @@ from typing import Any
 
 from . import CONFIGS_DIR
 from .coverage import get_git_commit, is_git_dirty
+from .evidence import evaluate, file_digest, stamp
 from .manifest import Manifest, ManifestError
 
 _GLOB_CHARS = frozenset({"*", "?", "["})
+
+
+def resolve_artifacts(build_dir: Path, patterns: tuple[str, ...]) -> list[Path]:
+    """Every configured pattern describes required evidence. Never substitute a different artifact."""
+    matches: dict[Path, None] = {}
+    for pattern in patterns:
+        paths = [p.resolve() for p in sorted(build_dir.glob(pattern)) if p.is_file()]
+        if not paths:
+            raise RuntimeError(f"No build artifacts matched embedded.artifacts pattern {pattern!r} in {build_dir}")
+        for path in paths:
+            if not path.is_relative_to(build_dir.resolve()):
+                raise RuntimeError(f"Artifact outside build directory: {path}")
+            matches[path] = None
+    return list(matches)
 
 
 def load_symbol_profiles(path: Path | None = None) -> dict[str, dict[str, Any]]:
@@ -83,7 +98,7 @@ def check_artifacts_symbols(
     forbid_all_undefined: bool = False,
     allow_undefined: tuple[str, ...] = (),
 ) -> list[dict[str, str]]:
-    """Inspect undefined symbols in `.a`/`.o`/`.elf` artifacts and return violations."""
+    """Inspect imports and linked definitions. A resolved allocator can still consume heap."""
     nm_bin = shutil.which(nm_tool) or (nm_tool if Path(nm_tool).is_file() else None)
     if nm_bin is None:
         raise RuntimeError(f"Symbol inspection tool not found: {nm_tool!r}")
@@ -99,16 +114,19 @@ def check_artifacts_symbols(
     for artifact in artifacts:
         if not artifact.is_file():
             raise RuntimeError(f"Artifact not found: {artifact}")
+        # A linked ELF can resolve every reference statically. Inspect the entire
+        # symbol table, retaining the distinction for --no-undefined.
         res = subprocess.run(
-            [nm_bin, "-u", str(artifact)],
+            [nm_bin, str(artifact)],
             capture_output=True,
             text=True,
         )
-        if res.returncode != 0:
+        if res.returncode != 0 or res.stderr.strip():
             raise RuntimeError(
-                f"{nm_bin} -u {artifact} failed (exit {res.returncode}):\n{res.stderr.strip()}"
+                f"{nm_bin} {artifact} could not verify all symbols (exit {res.returncode}):\n{res.stderr.strip()}"
             )
         current_member = artifact.name
+        inspected = 0
         for raw_line in res.stdout.splitlines():
             line = raw_line.strip()
             if not line:
@@ -116,15 +134,16 @@ def check_artifacts_symbols(
             if line.endswith(":"):
                 current_member = line[:-1]
                 continue
-            # Typical `nm -u` line: "         U malloc" or "U __aeabi_dadd"
-            parts = line.split()
-            if len(parts) >= 2 and parts[0] in ("U", "w"):
-                sym = parts[1]
-            elif len(parts) == 1:
-                sym = parts[0]
-            else:
-                continue
+            entry = re.fullmatch(r"(?:[a-fA-F0-9]+\s+)?([a-zA-Z?])\s+(.+)", line)
+            if not entry:
+                raise RuntimeError(f"Unrecognized nm output for {artifact}: {line}")
+            inspected += 1
+            symbol_type, raw_symbol = entry.groups()
+            # GNU versioned imports such as malloc@GLIBC_2.2.5 and exports @@VERSION.
+            sym = raw_symbol.partition("@")[0]
             matched_rule = _match_forbidden_symbol(sym, exact_forbidden, glob_patterns)
+            if matched_rule is None and raw_symbol != sym:
+                matched_rule = _match_forbidden_symbol(raw_symbol, exact_forbidden, glob_patterns)
             if matched_rule is not None:
                 violations.append(
                     {
@@ -135,7 +154,8 @@ def check_artifacts_symbols(
                         "profile": origin.get(matched_rule, "forbidden"),
                     }
                 )
-            elif forbid_all_undefined and sym not in allowed_set:
+            elif (forbid_all_undefined and symbol_type in ("U", "w", "v")
+                  and sym not in allowed_set and raw_symbol not in allowed_set):
                 violations.append(
                     {
                         "artifact": str(artifact),
@@ -145,6 +165,8 @@ def check_artifacts_symbols(
                         "profile": "no-undefined",
                     }
                 )
+        if not inspected:
+            raise RuntimeError(f"No symbols available to verify in {artifact}. Supply unstripped artifacts.")
     return violations
 
 
@@ -159,6 +181,9 @@ def run_embedded_check(
     if not emb.enabled:
         print(f"[EMBEDDED] Disabled in {manifest.path}; skipping.")
         return 0
+    check_symbols = bool(emb.forbidden_profiles or emb.extra_forbidden_symbols)
+    if check_symbols and not emb.artifacts:
+        raise ManifestError("embedded.artifacts is required for forbidden symbol checks")
 
     bdir = (build_dir or (manifest.root / f"build-{emb.name}")).resolve()
     cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
@@ -201,11 +226,15 @@ def run_embedded_check(
         build_cmd.extend(["--target", target])
     subprocess.run(build_cmd, check=True)
 
+    direct_objects: set[Path] = set()
     for cc in emb.compile_checks:
         src_path = manifest.root / cc.source
         if not src_path.is_file():
             raise RuntimeError(f"Embedded compile_check source not found: {src_path}")
         out_obj = bdir / f"{src_path.stem}.o"
+        if out_obj in direct_objects:
+            raise ManifestError(f"Duplicate compile_check object name {out_obj.name}")
+        direct_objects.add(out_obj)
         compiler = cxx_bin if cc.lang == "cxx" else cc_bin
         assert compiler is not None
         base_flags = shlex.split(emb.cxx_flags if cc.lang == "cxx" else emb.c_flags)
@@ -222,20 +251,9 @@ def run_embedded_check(
         print(f"[EMBEDDED] Compile check: {cc.source} -> {out_obj.name}")
         subprocess.run(cmd, cwd=str(manifest.root), check=True)
 
-    matched_artifacts: list[Path] = []
+    matched_artifacts = resolve_artifacts(bdir, emb.artifacts)
     violations: list[dict[str, str]] = []
-    if emb.artifacts and (emb.forbidden_profiles or emb.extra_forbidden_symbols):
-        seen: set[Path] = set()
-        for pattern in emb.artifacts:
-            for p in sorted(bdir.glob(pattern)):
-                rp = p.resolve()
-                if rp.is_file() and rp not in seen:
-                    seen.add(rp)
-                    matched_artifacts.append(rp)
-        if not matched_artifacts:
-            raise RuntimeError(
-                f"No build artifacts matched embedded.artifacts={list(emb.artifacts)} in {bdir}"
-            )
+    if check_symbols:
         print(
             f"[EMBEDDED] Checking {len(matched_artifacts)} artifact(s) against profiles "
             f"{list(emb.forbidden_profiles)}"
@@ -263,24 +281,25 @@ def run_embedded_check(
         "git_dirty": is_git_dirty(manifest.root),
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "profiles": list(emb.forbidden_profiles),
-        "artifacts_checked": [p.name for p in matched_artifacts],
+        "artifacts_checked": [p.relative_to(bdir).as_posix() for p in matched_artifacts] if check_symbols else [],
+        "artifact_sha256": {p.relative_to(bdir).as_posix(): file_digest(p) for p in matched_artifacts},
         "zero_heap": _profile_verified("zero-heap"),
         "no_libm": _profile_verified("no-libm"),
         "no_exceptions": _profile_verified("no-exceptions"),
         "no_double_softfloat": _profile_verified("no-double-softfloat"),
         "violations": violations,
     }
+    stamp(manifest, "embedded", report)
     (odir / "embedded.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"[EMBEDDED] Wrote {odir / 'embedded.json'}")
 
     if violations:
-        print("\nERROR: Forbidden undefined symbols detected in embedded build:", flush=True)
+        print("\nERROR: Forbidden symbols detected in embedded build:", flush=True)
         for v in violations:
             print(
                 f"  - [{v['profile']}] {v['symbol']} in {Path(v['artifact']).name} ({v['member']})",
                 flush=True,
             )
-        return 1
-    if matched_artifacts:
+    elif check_symbols:
         print(f"[EMBEDDED] PASS: 0 forbidden symbols across {len(matched_artifacts)} artifact(s).")
-    return 0
+    return evaluate("embedded", report).exit_code

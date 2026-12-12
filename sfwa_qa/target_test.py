@@ -15,36 +15,49 @@ from typing import Any
 
 from . import TARGET_DIR
 from .coverage import get_git_commit, probe_tool_version
+from .evidence import evaluate, stamp
 from .manifest import Manifest, resolve_project_files
 from .test_report import is_git_dirty, sha256_file
 
-QEMU_MARKER_RE = re.compile(r"\[SFWA-QEMU\]\s+EXIT=(-?\d+)\s+STACK_HWM=(\d+)")
+QEMU_MARKER_RE = re.compile(r"^\[SFWA-QEMU\] EXIT=(-?\d+) STACK_HWM=(\d+)$", re.MULTILINE)
+CUSTOM_MARKER = "[SFWA-TARGET]"
 
 
 def _render_target_svr_markdown(report: dict[str, Any]) -> str:
+    if report["mode"] == "qemu_cortex_m":
+        scope = "Bare-metal Cortex-M tests under QEMU emulation"
+    elif report.get("stack_hwm_bytes") is not None:
+        scope = "Custom runner with a structured target measurement"
+    else:
+        scope = "Custom runner command only. No target measurement was verified"
     lines: list[str] = [
         f"# {report['project']} — Target Execution Verification Report (Target SVR)",
         "",
-        "> **Pre-Qualification Notice:** Executed on bare-metal Cortex-M target architecture",
-        "> via QEMU emulation (`mps2-an500` / configured harness). For DO-178C DAL A/B/C",
-        "> certification credit, perform final target verification on the flight processor",
+        f"> {scope}. For DO-178C DAL A/B/C certification credit,",
+        "> perform final target verification on the flight processor",
         "> per DO-178C §6.4.3.",
         "",
         "## Target Environment & Results",
         "",
         f"- **Overall result:** **{report['status']}**",
         f"- **Mode:** `{report['mode']}`",
-        f"- **Target machine / CPU:** `{report['machine']}` / `{report['cpu']}`",
+        f"- **Target machine / CPU:** `{report['machine'] or 'unknown'}` / `{report['cpu'] or 'unknown'}`",
         f"- **Emulator / runner:** `{report['emulator_version']}`",
-        f"- **Compiler:** `{report['compiler']}`",
-        f"- **DIV_0_TRP enabled:** `{report.get('trap_div_zero', True)}`",
-        f"- **UNALIGN_TRP enabled:** `{report['trap_unaligned']}`",
+        f"- **Compiler:** `{report['compiler'] or 'unknown'}`",
         f"- **Git commit:** `{report.get('git_commit') or 'unknown'}` (dirty: `{report.get('git_dirty')}`)",
         f"- **Timestamp (UTC):** `{report['timestamp_utc']}`",
-        f"- **Target exit code:** `{report['target_exit_code']}`",
-        f"- **Runtime stack high-water mark:** `{report['stack_hwm_bytes']}` bytes"
-        + (f" (budget: `{report['max_stack_hwm_bytes']}` bytes)" if report.get("max_stack_hwm_bytes") is not None else ""),
     ]
+    if report["mode"] == "custom_command":
+        lines.append(f"- **Runner exit code:** `{report['runner_exit_code']}`")
+    if report.get("stack_hwm_bytes") is not None:
+        lines.append(f"- **Target exit code:** `{report['target_exit_code']}`")
+    for key, title in (("trap_div_zero", "DIV_0_TRP"), ("trap_unaligned", "UNALIGN_TRP")):
+        if isinstance(report.get(key), bool):
+            lines.append(f"- **{title} enabled:** `{report[key]}`")
+    if report.get("stack_hwm_bytes") is not None:
+        lines.append(f"- **Runtime stack high-water mark:** `{report['stack_hwm_bytes']}` bytes")
+    if report.get("max_stack_hwm_bytes") is not None:
+        lines.append(f"- **Stack budget:** `{report['max_stack_hwm_bytes']}` bytes")
     if report.get("elf_sha256"):
         lines.append(f"- **ELF binary:** `{report['elf_name']}` (SHA-256: `{report['elf_sha256']}`)")
     if report.get("test_sources"):
@@ -76,7 +89,7 @@ def _run_qemu_cortex_m(
 
     if cmake_bin is None:
         raise RuntimeError(f"CMake not found: {cmake!r}")
-    if manifest.project.has_c and cc_bin is None:
+    if cc_bin is None:
         raise RuntimeError(f"Embedded C compiler not found: {emb.c_compiler!r}")
     if manifest.project.has_cpp and cxx_bin is None:
         raise RuntimeError(f"Embedded C++ compiler not found: {emb.cxx_compiler!r}")
@@ -128,7 +141,7 @@ def _run_qemu_cortex_m(
         for p in lib_dir.rglob("*.a")
         if p.is_file() and not any(part in ("CMakeFiles", "_deps") for part in p.relative_to(lib_dir).parts)
     )
-    if not archives and not manifest.project.has_c and not manifest.project.has_cpp:
+    if not archives and tt.library_targets:
         raise RuntimeError(f"No static archives found in {lib_dir}")
 
     # 2. Resolve test source files to compile into the bare-metal ELF.
@@ -147,7 +160,7 @@ def _run_qemu_cortex_m(
     startup_src = TARGET_DIR / "qemu" / "startup_cortex_m.c"
     linker_script = TARGET_DIR / "qemu" / f"{tt.machine}.ld"
     if not linker_script.is_file():
-        linker_script = TARGET_DIR / "qemu" / "mps2-an500.ld"
+        raise RuntimeError(f"No linker script available for QEMU machine {tt.machine!r}")
 
     startup_obj = obj_dir / "startup_cortex_m.o"
     startup_defs: list[str] = []
@@ -157,7 +170,6 @@ def _run_qemu_cortex_m(
         startup_defs.append("-DSFWA_QA_QEMU_TRAP_DIV_ZERO")
     if tt.use_rdimon:
         startup_defs.append("-DSFWA_QA_QEMU_RDIMON")
-    assert cc_bin is not None
     subprocess.run(
         [
             cc_bin,
@@ -180,6 +192,8 @@ def _run_qemu_cortex_m(
     decls: list[str] = []
     calls: list[str] = []
     has_cpp_test = any(p.suffix.lower() in (".cpp", ".cc", ".cxx") for p in test_paths) or manifest.project.has_cpp
+    if has_cpp_test and cxx_bin is None:
+        raise RuntimeError(f"Embedded C++ compiler needed by target tests: {emb.cxx_compiler!r}")
 
     for idx, tpath in enumerate(test_paths):
         is_cpp = tpath.suffix.lower() in (".cpp", ".cc", ".cxx")
@@ -282,14 +296,13 @@ def _run_qemu_cortex_m(
     if "[SFWA-QEMU] STACK_OVERFLOW" in combined:
         violations.append("Cortex-M stack overflow detected (bottom stack canary overwritten)")
 
-    m = QEMU_MARKER_RE.search(combined)
-    if not m:
+    markers = QEMU_MARKER_RE.findall(combined)
+    if len(markers) != 1:
         target_exit = res.returncode if res.returncode != 0 else -1
-        hwm = 0
-        violations.append("Missing [SFWA-QEMU] EXIT/STACK_HWM completion marker in target output")
+        hwm = None
+        violations.append("Missing or duplicate [SFWA-QEMU] EXIT/STACK_HWM completion marker in target output")
     else:
-        target_exit = int(m.group(1))
-        hwm = int(m.group(2))
+        target_exit, hwm = map(int, markers[0])
         if target_exit != 0:
             violations.append(f"Target test runner exited with non-zero status {target_exit}")
         if tt.max_stack_hwm_bytes is not None and hwm > tt.max_stack_hwm_bytes:
@@ -316,6 +329,7 @@ def _run_qemu_cortex_m(
         "elf_name": elf_path.name,
         "elf_sha256": sha256_file(elf_path),
         "test_sources": test_rels,
+        "measurement_verified": hwm is not None and not violations,
         "target_exit_code": target_exit,
         "stack_hwm_bytes": hwm,
         "max_stack_hwm_bytes": tt.max_stack_hwm_bytes,
@@ -325,9 +339,33 @@ def _run_qemu_cortex_m(
     }
 
 
+def _custom_result(stdout: str) -> dict[str, Any]:
+    """Parse exactly one result line, leaving ordinary console logs untouched."""
+    results = [line[len(CUSTOM_MARKER):] for line in stdout.splitlines() if line.startswith(CUSTOM_MARKER)]
+    if not results:
+        return {}
+    if len(results) != 1:
+        raise ValueError(f"Expected a single {CUSTOM_MARKER} result")
+    record = json.loads(results[0])
+    if not isinstance(record, dict) or type(record.get("schema_version")) is not int or record["schema_version"] != 1:
+        raise ValueError("Expected a custom target result with schema_version 1")
+    for key in ("machine", "cpu"):
+        if not isinstance(record.get(key), str) or not record[key].strip():
+            raise ValueError(f"Missing custom target {key}")
+    for key in ("target_exit_code", "stack_hwm_bytes"):
+        if type(record.get(key)) is not int:
+            raise ValueError(f"Expected an integer custom target {key}")
+    if record["stack_hwm_bytes"] < 0:
+        raise ValueError("Expected a non-negative stack_hwm_bytes")
+    for key in ("trap_unaligned", "trap_div_zero"):
+        if key in record and not isinstance(record[key], bool):
+            raise ValueError(f"Expected a boolean custom target {key}")
+    return record
+
+
 def _run_custom_target_command(manifest: Manifest) -> dict[str, Any]:
     tt = manifest.target_test
-    print(f"[TARGET-TEST] Running custom target command: {' '.join(tt.command)}")
+    print(f"[TARGET-TEST] Running custom target command: {tt.command[0]}")
     res = subprocess.run(
         list(tt.command),
         cwd=str(manifest.root),
@@ -337,26 +375,41 @@ def _run_custom_target_command(manifest: Manifest) -> dict[str, Any]:
     )
     combined = (res.stdout + ("\n" + res.stderr if res.stderr else "")).strip()
     violations = [] if res.returncode == 0 else [f"Custom target test command exited with code {res.returncode}"]
+    try:
+        result = _custom_result(res.stdout)
+    except ValueError as exc:
+        result = {}
+        violations.append(f"Invalid {CUSTOM_MARKER} result: {exc}")
+    if result.get("target_exit_code"):
+        violations.append(f"Target test runner exited with non-zero status {result['target_exit_code']}")
+    hwm = result.get("stack_hwm_bytes")
+    if tt.max_stack_hwm_bytes is not None:
+        if hwm is None:
+            violations.append(f"Stack budget requires a {CUSTOM_MARKER} result with stack_hwm_bytes")
+        elif hwm > tt.max_stack_hwm_bytes:
+            violations.append(f"Runtime stack high-water mark {hwm} B > budget {tt.max_stack_hwm_bytes} B")
     return {
         "schema_version": 2,
         "project": manifest.project.name,
         "mode": tt.mode,
-        "machine": tt.machine,
-        "cpu": tt.cpu,
-        "emulator_version": probe_tool_version(tt.qemu_bin) or "custom",
-        "compiler": probe_tool_version(manifest.embedded.c_compiler) or "custom",
-        "c_flags": tt.c_flags,
-        "cxx_flags": tt.cxx_flags,
-        "trap_unaligned": tt.trap_unaligned,
-        "trap_div_zero": tt.trap_div_zero,
+        "machine": result.get("machine"),
+        "cpu": result.get("cpu"),
+        "emulator_version": Path(tt.command[0]).name,
+        "compiler": None,
+        "c_flags": None,
+        "cxx_flags": None,
+        "trap_unaligned": result.get("trap_unaligned"),
+        "trap_div_zero": result.get("trap_div_zero"),
         "git_commit": get_git_commit(manifest.root),
         "git_dirty": is_git_dirty(manifest.root),
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "elf_name": None,
         "elf_sha256": None,
         "test_sources": [],
-        "target_exit_code": res.returncode,
-        "stack_hwm_bytes": None,
+        "runner_exit_code": res.returncode,
+        "target_exit_code": result.get("target_exit_code", res.returncode),
+        "measurement_verified": bool(result) and not violations,
+        "stack_hwm_bytes": hwm,
         "max_stack_hwm_bytes": tt.max_stack_hwm_bytes,
         "status": "PASS" if not violations else "FAIL",
         "violations": violations,
@@ -381,17 +434,22 @@ def run_target_test(
     bdir.mkdir(parents=True, exist_ok=True)
     odir.mkdir(parents=True, exist_ok=True)
 
-    if tt.mode == "qemu_cortex_m":
-        report = _run_qemu_cortex_m(manifest, build_dir=bdir, cmake=cmake)
-    else:
-        report = _run_custom_target_command(manifest)
+    try:
+        if tt.mode == "qemu_cortex_m":
+            report = _run_qemu_cortex_m(manifest, build_dir=bdir, cmake=cmake)
+        else:
+            report = _run_custom_target_command(manifest)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Target runner timed out after {tt.timeout_seconds} seconds") from exc
 
+    stamp(manifest, "target_test", report)
     (odir / "target_svr.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (odir / "target_svr.md").write_text(_render_target_svr_markdown(report), encoding="utf-8")
 
     hwm_str = f", stack_hwm={report['stack_hwm_bytes']} B" if report.get("stack_hwm_bytes") is not None else ""
+    runner = f"{report['machine']}/{report['cpu']}" if report["machine"] else "custom command"
     print(
-        f"[TARGET-TEST] {manifest.project.name} ({report['machine']}/{report['cpu']}): "
+        f"[TARGET-TEST] {manifest.project.name} ({runner}): "
         f"{report['status']} (exit={report['target_exit_code']}{hwm_str})"
     )
     print(f"[TARGET-TEST] Wrote {odir / 'target_svr.json'} and {odir / 'target_svr.md'}")
@@ -401,5 +459,4 @@ def run_target_test(
         for v in report["violations"]:
             print(f"  - {v}", file=sys.stderr)
         print("\nTarget console output:\n" + report["console_output"], file=sys.stderr)
-        return 1
-    return 0
+    return evaluate("target_test", report).exit_code
