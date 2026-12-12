@@ -188,6 +188,88 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(report["summary"]["translation_unit_count"], 2)
         self.assertEqual(report["mutable_globals"][0]["symbol"], "state")
 
+    def test_coupling_rejects_a_shared_override_for_one_coverage_configuration(self):
+        (self.root / "lib.c").write_text("int main(void) {return 0;}\n")
+        self.project(
+            ["lib.c"], "enable_testing()\nadd_executable(example lib.c)\nadd_test(NAME run COMMAND example)\n",
+            '[[coverage.configs]]\nname="no-libm"\ncmake_args=["-DNO_LIBM=ON"]\n'
+            '[[coverage.configs]]\nname="libm"\ncmake_args=["-DNO_LIBM:BOOL=OFF"]\n'
+            '[coupling]\nenabled=true\ncmake_args=["-D", "NO_LIBM=ON"]\n',
+        )
+        base = ["--manifest", str(self.manifest)]
+        self.assertEqual(main(base + ["validate"]), 1)
+        self.assertEqual(main(base + ["coverage", "--config", "libm", "--no-html"]), 0)
+        args = ["coupling", "--config", "libm", "--coverage-dir", str(self.root / "build-coverage-libm/coverage")]
+        self.assertEqual(main(base + args), 1)
+        self.assertFalse((self.root / "build-coupling/coupling/coupling.json").exists())
+        # A matching request is allowed for its own configuration.
+        self.assertEqual(main(base + ["coverage", "--config", "no-libm", "--no-html"]), 0)
+        self.assertEqual(main(base + ["coupling", "--config", "no-libm", "--coverage-dir",
+                                      str(self.root / "build-coverage-no-libm/coverage")]), 0)
+
+    def test_dynamic_coupling_uses_only_the_original_built_variants(self):
+        (self.root / "lib.c").write_text(
+            '#include "generated.h"\n#if FEATURE && defined(__OPTIMIZE__) && defined(__LLVM_INSTR_PROFILE_GENERATE)\n'
+            'int state;\n#endif\n'
+            'int main(void) {return 0;}\n'
+        )
+        self.project(
+            ["lib.c"], 'enable_testing()\nadd_executable(example lib.c)\n'
+            'file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/generated.h" "#define FEATURE ${FEATURE}")\n'
+            'target_include_directories(example PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")\n'
+            'file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/options.rsp" "-O2")\n'
+            'target_compile_options(example PRIVATE "@${CMAKE_CURRENT_BINARY_DIR}/options.rsp")\n'
+            'add_test(NAME run COMMAND example)\n'
+            'add_library(unbuilt STATIC EXCLUDE_FROM_ALL lib.c)\n',
+            '[coupling]\nenabled=true\nforbid_mutable_globals=true\n',
+        )
+        base = ["--manifest", str(self.manifest)]
+        build = self.root / "build"
+        self.assertEqual(main(base + ["coverage", "--build-dir", str(build), "--no-html",
+                                      "--cmake-arg=-DFEATURE=1"]), 0)
+        args = ["--coverage-dir", str(build / "coverage"), "--cmake", "no-second-configure"]
+        report = self.check("coupling", 1, *args)
+        self.assertEqual(report["summary"]["translation_unit_count"], 1)
+        self.assertEqual(report["mutable_globals"][0]["symbol"], "state")
+        # Reconfiguration, editing generated inputs or losing the database
+        # must never silently produce a different graph using the old counts.
+        for name in ("generated.h", "options.rsp", "CMakeCache.txt", "compile_commands.json"):
+            with self.subTest(name=name):
+                path = build / name
+                data = path.read_bytes()
+                path.write_bytes(data + b" ")
+                self.assertEqual(main(base + ["coupling", *args]), 1)
+                self.assertFalse((self.root / "build-coupling/coupling/coupling.json").exists())
+                path.write_bytes(data)
+        # A newly added file can shadow a generated header without changing it.
+        shadow = self.root / "generated.h"
+        shadow.write_text("#define FEATURE 0\n")
+        self.assertEqual(main(base + ["coupling", *args]), 1)
+        self.assertFalse((self.root / "build-coupling/coupling/coupling.json").exists())
+        shadow.unlink()
+        (build / "compile_commands.json").unlink()
+        self.assertEqual(main(base + ["coupling", *args]), 1)
+        self.assertEqual(main(base + ["coverage", "--from-dir", str(build / "coverage")]), 0)
+
+    def test_dynamic_coupling_checks_the_effective_cache_including_cli_arguments(self):
+        (self.root / "lib.c").write_text("int main(void) {return 0;}\n")
+        self.project(
+            ["lib.c"], "enable_testing()\nadd_executable(example lib.c)\nadd_test(NAME run COMMAND example)\n",
+            '[coverage]\ncmake_args=["-DFEATURE=OFF"]\n'
+            '[coupling]\nenabled=true\ncmake_args=["-DFEATURE:BOOL=ON"]\n',
+        )
+        base = ["--manifest", str(self.manifest)]
+        args = ["coupling", "--coverage-dir", str(self.root / "build-coverage-default/coverage")]
+        self.assertEqual(main(base + ["coverage", "--no-html"]), 0)
+        self.assertEqual(main(base + args), 1)
+        self.assertEqual(main(base + ["coverage", "--no-html", "--cmake-arg=-DFEATURE=ON"]), 0)
+        self.assertEqual(main(base + args), 0)
+        out = self.root / "build-coupling/coupling/coupling.json"
+        self.assertTrue(out.exists())
+        (self.root / "build-coverage-default/compile_commands.json").write_text("[]")
+        self.assertEqual(main(base + args), 1)
+        self.assertFalse(out.exists())
+
     def test_coupling_verifies_dynamic_export_identity(self):
         (self.root / "lib.c").write_text("int f(void) { return 1; }\n")
         (self.root / "test.c").write_text("int f(void);\nint main(void) { return f() - 1; }\n")

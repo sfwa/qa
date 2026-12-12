@@ -11,6 +11,7 @@ Supports:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -22,10 +23,10 @@ import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from .clang_ast import collect_templates_from_ccdb
-from .compile_commands import compiler_dependencies, dependency_paths
+from .compile_commands import compiler_dependencies, dependency_paths, response_files
 from .evidence import (commits_match, digest, evaluate, file_digest, get_git_commit, git_head,
                        input_inventory, is_git_dirty, stamp)
 from .manifest import CoverageMatrixEntry, Manifest, resolve_project_files
@@ -602,6 +603,17 @@ def _executed_targets(build_dir: Path, binaries: list[Path] | tuple[Path, ...]) 
     return names | {s for b in remaining for s in (b.name, b.stem)}
 
 
+class _Compilation(NamedTuple):
+    """One configuration's compiled variants and their resolved input files."""
+
+    commands: list[dict[str, Any]]
+    commands_sha256: str
+    built_commands: dict[int, str]
+    project_inputs: dict[str, str]
+    build_inputs: dict[str, str]
+    included_c: dict[int, set[Path]]
+
+
 def _included_c_files(directory: Path, output: str, source: Path, args: list[str]) -> set[Path]:
     """Detect C files compiled by inclusion, using the compiler's depfile when available."""
     depfile = directory / (output + ".d")
@@ -634,6 +646,7 @@ def _extract_c_tu_gnu_mode(
     root: Path,
     source_roots: tuple[Path, ...] = (),
     binaries: list[Path] | tuple[Path, ...] = (),
+    compilation: _Compilation | None = None,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Classify each C translation unit in `compile_commands.json` as `'gnu'`, `'iso'`, or `'mixed'` (N55).
 
@@ -642,19 +655,23 @@ def _extract_c_tu_gnu_mode(
     Strict ISO C (`-std=c89`..`-std=c23`, `-std=iso9899:...`, `-ansi`, `-D__STRICT_ANSI__`) and
     `-DNDEBUG` do not expand the duplicate copy and are recorded as `'iso'`.
     """
-    if not compile_commands_path.is_file():
-        return {}, {}
-    try:
-        entries = json.loads(compile_commands_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}, {}
-    if not isinstance(entries, list):
-        return {}, {}
+    if compilation is not None:
+        entries = compilation.commands
+        indices = compilation.built_commands
+    else:
+        try:
+            entries = json.loads(compile_commands_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}, {}
+        if not isinstance(entries, list):
+            return {}, {}
+        indices = range(len(entries))
 
     bin_targets = _executed_targets(compile_commands_path.parent, binaries)
 
     per_file: dict[str, list[tuple[bool, str | None]]] = {}
-    for entry in entries:
+    for index in indices:
+        entry = entries[index]
         if not isinstance(entry, dict):
             continue
         raw_file = str(entry.get("file") or "")
@@ -761,7 +778,9 @@ def _extract_c_tu_gnu_mode(
 
         rel = normalize_rel_path(str(file_p), root, source_roots)
         per_file.setdefault(rel, []).append((gnu_mode and not ndebug, target_name))
-        for included in _included_c_files(Path(raw_dir), out_path, file_p, argv):
+        included_files = (compilation.included_c[index] if compilation is not None
+                          else _included_c_files(Path(raw_dir), out_path, file_p, argv))
+        for included in included_files:
             included_rel = normalize_rel_path(str(included), root, source_roots)
             per_file.setdefault(included_rel, []).append((gnu_mode and not ndebug, target_name))
 
@@ -807,6 +826,7 @@ def _export_llvm_cov_dir(
     mcdc: bool,
     no_html: bool,
     build_dir: Path | None = None,
+    compilation: _Compilation | None = None,
 ) -> None:
     if not profraw_files:
         raise RuntimeError(f"No raw .profraw files created under {cov_dir / 'profraw'}")
@@ -929,6 +949,7 @@ def _export_llvm_cov_dir(
         root=manifest.root,
         source_roots=(manifest.root.resolve(),),
         binaries=binaries,
+        compilation=compilation,
     )
     (cov_dir / "metadata.json").write_text(
         json.dumps(
@@ -3916,24 +3937,42 @@ def _coverage_build(cmd: list[str], *, mcdc: bool) -> None:
         raise RuntimeError("Compiler skipped MC/DC instrumentation. Review the build diagnostics.")
 
 
-def _includes_project_code(
-    directory: Path, source: Path, output: str | None, args: list[str], owned: set[Path],
-) -> bool:
-    """An out-of-scope TU can still compile owned inline or included code."""
-    depfile = directory / (output + ".d") if output else None
+def _output_option(args: list[str], flag: str) -> str | None:
+    """Handle both '-MF file' and '-MFfile' in compiler argv."""
+    for i in range(len(args) - 1, 0, -1):
+        if args[i] == flag and i + 1 < len(args):
+            return args[i + 1]
+        if args[i].startswith(flag) and args[i] != flag:
+            return args[i][len(flag):]
+    return None
+
+
+def _compilation_dependencies(
+    directory: Path, source: Path, output: str | None, args: list[str],
+) -> set[Path]:
+    """Use retained dependencies when possible, otherwise preprocess this variant."""
+    name = _output_option(args, "-MF") or (output + ".d" if output else None)
+    if name and "-MMD" not in args:
+        depfile = directory / name
+        try:
+            if depfile.is_file():
+                deps = dependency_paths(depfile.read_text(encoding="utf-8"), directory)
+                if source in deps:
+                    return deps
+        except (OSError, ValueError):
+            pass  # Regenerate the dependency list on an unusable Make depfile.
     try:
-        if depfile and depfile.is_file():
-            deps = dependency_paths(depfile.read_text(encoding="utf-8"), directory)
-        else:
-            # Ninja normally consumes the depfile. Reuse the exact defines and include paths.
-            deps = compiler_dependencies(args, directory)
+        # Ninja consumes the depfile. -MMD can also omit project headers
+        # supplied via -isystem, so use the full preprocessor dependency list.
+        return compiler_dependencies(args, directory) | {source}
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         raise RuntimeError(f"Cannot determine coverage dependencies for {source}: {exc}") from exc
-    return not owned.isdisjoint(deps)
 
 
-def _check_instrumentation(build_dir: Path, manifest: Manifest, toolchain: str, mcdc: bool) -> None:
-    """Detect flags dropped by a later CMake override, including target options."""
+def _check_instrumentation(build_dir: Path, manifest: Manifest, toolchain: str, mcdc: bool) -> _Compilation:
+    """Capture dependencies of built variants and check flags on variants compiling project code."""
+    build_dir = build_dir.resolve()
+    root = manifest.root.resolve()
     ccdb = build_dir / "compile_commands.json"
     if not ccdb.is_file():
         raise RuntimeError("Cannot verify instrumentation without compile_commands.json")
@@ -3946,14 +3985,30 @@ def _check_instrumentation(build_dir: Path, manifest: Manifest, toolchain: str, 
         flags.append("-fcoverage-mapping")
     owned = _coverage_sources(manifest)
     required = flags + ["-D" + d for d in manifest.coverage.defines]
-    for entry in json.loads(ccdb.read_text(encoding="utf-8")):
+    raw = ccdb.read_bytes()
+    commands = json.loads(raw)
+    built: dict[int, str] = {}
+    dependencies: set[Path] = set()
+    included_c: dict[int, set[Path]] = {}
+    for index, entry in enumerate(commands):
         directory = Path(entry["directory"])
         source = (directory / entry["file"]).resolve()
         if source.suffix.lower() not in COMPILED_SOURCE_EXTS:
             continue
         args = entry.get("arguments") or shlex.split(entry["command"])
-        output = entry.get("output") or (args[args.index("-o") + 1] if "-o" in args else None)
+        output = entry.get("output") or _output_option(args, "-o")
         if output and not (directory / output).is_file():
+            continue
+        deps = _compilation_dependencies(directory, source, output, args)
+        # A new higher-priority include can change what a command compiles
+        # even when all previously resolved files are still unchanged.
+        built[index] = digest(sorted(map(str, deps)))
+        dependencies.update(deps)
+        dependencies.update(response_files(args, directory))
+        included_c[index] = {p for p in deps if p != source and p.suffix == ".c"}
+        # A test can exercise an owned library by linking it, without
+        # including any implementation. It still affects measured coverage.
+        if owned.isdisjoint(deps):
             continue
         for flag in required:
             if flag.startswith("-D"):
@@ -3962,10 +4017,29 @@ def _check_instrumentation(build_dir: Path, manifest: Manifest, toolchain: str, 
             else:
                 matches = [a for a in args if a in (flag, "-fno-" + flag[2:])]
             if not matches or matches[-1] != flag:
-                # Resolve includes only when an override would otherwise fail this build.
-                if source not in owned and not _includes_project_code(directory, source, output, args, owned):
-                    break
                 raise RuntimeError(f"{source}: coverage compile option {flag!r} missing or overridden")
+
+    if not built:
+        raise RuntimeError(f"No built C/C++ commands in {ccdb}. Check coverage build targets and object outputs.")
+
+    # Replay only requires project files. Generated artifacts are bound
+    # separately for consumers using the original live CMake build tree.
+    project_inputs: dict[str, str] = {}
+    build_inputs: dict[str, str] = {}
+    cache = build_dir / "CMakeCache.txt"
+    if cache.is_file():
+        dependencies.add(cache)
+    nested_build = build_dir != root and build_dir.is_relative_to(root)
+    for path in sorted(dependencies):
+        in_build = path.is_relative_to(build_dir)
+        try:
+            if path != cache and path.is_relative_to(root) and not (nested_build and in_build):
+                project_inputs[path.relative_to(root).as_posix()] = file_digest(path)
+            elif in_build and path.is_file():
+                build_inputs[path.relative_to(build_dir).as_posix()] = file_digest(path)
+        except OSError as exc:
+            raise RuntimeError(f"Cannot read coverage input {path}: {exc}") from exc
+    return _Compilation(commands, hashlib.sha256(raw).hexdigest(), built, project_inputs, build_inputs, included_c)
 
 
 def _run_single_config_build(
@@ -3982,7 +4056,7 @@ def _run_single_config_build(
     no_html: bool,
     extra_cmake_args: list[str],
     parallel_jobs: int | None = None,
-) -> tuple[Path, str, str]:
+) -> tuple[Path, str, str, _Compilation]:
     cov_cfg = manifest.coverage
     define_flags = shlex.join(["-D" + d for d in cov_cfg.defines])
     cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
@@ -4081,7 +4155,7 @@ def _run_single_config_build(
                 test_cmd.extend(["-R", regex])
             _run(test_cmd, capture=False)
 
-        _check_instrumentation(build_dir, manifest, toolchain, mcdc)
+        compilation = _check_instrumentation(build_dir, manifest, toolchain, mcdc)
         cov_dir = build_dir / "coverage"
         cov_files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
         gcov_ver = _export_gcc_gcov_dir(
@@ -4096,7 +4170,7 @@ def _run_single_config_build(
         if manifest.project.has_cpp and cov_cfg.check_uninstantiated_templates:
             clang_cxx = shutil.which("clang++-20") or shutil.which("clang++")
             _collect_template_inventory(manifest, build_dir=build_dir, cov_dir=cov_dir, cxx_bin=clang_cxx)
-        return cov_dir, compiler_ver, gcov_ver
+        return cov_dir, compiler_ver, gcov_ver, compilation
 
     # Default Clang source-based coverage toolchain
     cc_bin = shutil.which(cc) or (cc if Path(cc).is_file() else None) or shutil.which("clang")
@@ -4163,11 +4237,11 @@ def _run_single_config_build(
         _run(cfg_cmd, capture=False)
         assert cov_cfg.target is not None
         _coverage_build([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], mcdc=mcdc)
-        _check_instrumentation(build_dir, manifest, toolchain, mcdc)
+        compilation = _check_instrumentation(build_dir, manifest, toolchain, mcdc)
         cov_dir = build_dir / "coverage"
         if manifest.project.has_cpp and cov_cfg.check_uninstantiated_templates and cxx_bin:
             _collect_template_inventory(manifest, build_dir=build_dir, cov_dir=cov_dir, cxx_bin=cxx_bin)
-        return cov_dir, compiler_ver, llvm_cov_ver
+        return cov_dir, compiler_ver, llvm_cov_ver, compilation
 
     # `executable_target` or `ctest`: sfwa-qa injects coverage flags and orchestrates llvm-cov directly.
     cfg_cmd.append("-DCMAKE_BUILD_TYPE=Debug")
@@ -4231,7 +4305,7 @@ def _run_single_config_build(
         else:
             binaries = _discover_ctest_binaries(ctest_bin, build_dir, regex)
 
-    _check_instrumentation(build_dir, manifest, toolchain, mcdc)
+    compilation = _check_instrumentation(build_dir, manifest, toolchain, mcdc)
     cov_files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
     profraw_files = sorted(profraw_dir.glob("*.profraw"))
     assert llvm_profdata is not None and llvm_cov is not None
@@ -4248,10 +4322,11 @@ def _run_single_config_build(
         mcdc=mcdc,
         no_html=no_html,
         build_dir=build_dir,
+        compilation=compilation,
     )
     if manifest.project.has_cpp and cov_cfg.check_uninstantiated_templates and cxx_bin:
         _collect_template_inventory(manifest, build_dir=build_dir, cov_dir=cov_dir, cxx_bin=cxx_bin)
-    return cov_dir, compiler_ver, llvm_cov_ver
+    return cov_dir, compiler_ver, llvm_cov_ver, compilation
 
 
 def _export_checksums(cov_dir: Path) -> dict[str, str]:
@@ -4261,6 +4336,7 @@ def _export_checksums(cov_dir: Path) -> dict[str, str]:
 
 
 def _seal_export(manifest: Manifest, cov_dir: Path, entry: CoverageMatrixEntry, *,
+                 compilation: _Compilation,
                  toolchain: str, compiler: str, reporter: str, mcdc: bool,
                  extra_cmake_args: list[str], revision: str | None,
                  inputs: dict[str, str], dirty: bool) -> dict[str, Any]:
@@ -4272,7 +4348,9 @@ def _seal_export(manifest: Manifest, cov_dir: Path, entry: CoverageMatrixEntry, 
     if toolchain == "clang" and "c_tu_mode" not in metadata:
         # Custom CMake targets may produce only the LLVM export. Store the
         # dialect map now so a replay never depends on an adjacent build tree.
-        modes, basenames = _extract_c_tu_gnu_mode(cov_dir.parent / "compile_commands.json", root=manifest.root)
+        modes, basenames = _extract_c_tu_gnu_mode(
+            cov_dir.parent / "compile_commands.json", root=manifest.root, compilation=compilation
+        )
         metadata.update(c_tu_mode=modes, c_tu_mode_by_basename=basenames)
     if manifest.project.has_cpp and manifest.coverage.check_uninstantiated_templates and "template_inventory.json" not in files:
         raise RuntimeError(f"Missing required template inventory at {cov_dir}")
@@ -4291,6 +4369,10 @@ def _seal_export(manifest: Manifest, cov_dir: Path, entry: CoverageMatrixEntry, 
         "git_commit": get_git_commit(manifest.root),
         "git_dirty": dirty or is_git_dirty(manifest.root),
         "files_sha256": files,
+        "compile_commands_sha256": compilation.commands_sha256,
+        "built_commands": {str(i): h for i, h in compilation.built_commands.items()},
+        "compilation_inputs": compilation.project_inputs,
+        "build_inputs": compilation.build_inputs,
     })
     stamp(manifest, "coverage-export", metadata, inputs=inputs, revision=revision)
     (cov_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
@@ -4453,7 +4535,7 @@ def run_coverage(
             for filename in ("coverage_result.json", "metadata.json", "coverage.json",
                              "mcdc.txt", "functions.txt", "template_inventory.json"):
                 (bdir / "coverage" / filename).unlink(missing_ok=True)
-            cov_dir, c_ver, lc_ver = _run_single_config_build(
+            cov_dir, c_ver, lc_ver, compilation = _run_single_config_build(
                 manifest,
                 entry,
                 build_dir=bdir,
@@ -4473,6 +4555,7 @@ def run_coverage(
                 raise RuntimeError(f"Coverage inputs changed during build of {entry.name!r}")
             metadata = _seal_export(
                 manifest, cov_dir, entry, toolchain=eff_toolchain, compiler=c_ver, reporter=lc_ver,
+                compilation=compilation,
                 mcdc=mcdc_requested, extra_cmake_args=extra_cmake_args or [], revision=revision,
                 inputs=inputs, dirty=eff_git_dirty,
             )

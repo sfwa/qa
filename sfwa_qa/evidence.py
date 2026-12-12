@@ -121,8 +121,11 @@ def commits_match(expected: str | None, observed: str | None) -> bool:
 def input_inventory(manifest: Manifest) -> dict[str, str]:
     root = manifest.root
     paths = set(resolve_project_files(root, manifest.project.sources, manifest.project.exclude))
-    for patterns in (manifest.trace.specs, manifest.trace.test_files, manifest.target_test.test_sources):
-        paths.update(resolve_project_files(root, patterns))
+    # Match the SCI's specification and verification inputs even when they
+    # are data files outside project.sources or the trace annotation globs.
+    specs = (*manifest.prequal.spec_files, *manifest.trace.specs)
+    tests = (*manifest.prequal.test_files, *manifest.trace.test_files, *manifest.target_test.test_sources)
+    paths.update(resolve_project_files(root, tuple(dict.fromkeys((*specs, *tests)))))
     for name in ("CMakeLists.txt", "tests/CMakeLists.txt", "test/CMakeLists.txt", "Makefile",
                  manifest.misra.deviations, manifest.do332.deactivated_code, manifest.prequal.safety_manual):
         if name and (root / name).is_file():
@@ -165,6 +168,23 @@ def read_report(path: Path) -> dict[str, Any]:
 
 def _invalid_number(value: str) -> None:
     raise ValueError(f"Invalid JSON number {value}")
+
+
+def check_compilation_inputs(inputs: dict[str, str], root: Path | None) -> None:
+    """Check a portable compiler inventory, even when Git is unavailable."""
+    if not isinstance(inputs, dict):
+        raise ValueError("missing compilation inputs")
+    for name, expected in inputs.items():
+        rel = Path(name)
+        if (not rel.parts or rel.is_absolute() or ".." in rel.parts or rel.as_posix() != name
+                or not re.fullmatch("[0-9a-f]{64}", expected)):
+            raise ValueError(f"invalid compilation input {name!r}")
+        if root is not None:
+            path = root / rel
+            # Resolve before opening an imported path. A changed symlink can
+            # otherwise redirect a previously local dependency outside the tree.
+            if path.resolve() != path or not path.is_file() or file_digest(path) != expected:
+                raise ValueError(f"missing or changed compilation input {name!r}")
 
 
 def evaluate(kind: str, doc: dict[str, Any] | None, *, manifest: Manifest | None = None,
@@ -232,7 +252,11 @@ def evaluate(kind: str, doc: dict[str, Any] | None, *, manifest: Manifest | None
         return Verdict(state, (f"{kind}: {status or 'no result'}",), diagnostic_only=offline)
     try:
         _check_shape(kind, doc, strict)
-    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        if kind == "coverage-export":
+            check_compilation_inputs(doc["compilation_inputs"], manifest.root if manifest else None)
+            # Build products only have to be present during live coupling.
+            check_compilation_inputs(doc["build_inputs"], None)
+    except (KeyError, TypeError, AttributeError, ValueError, OSError) as exc:
         return Verdict(State.INCOMPLETE, (f"{kind}: invalid measurements ({exc})",))
     if kind == "resources" and (doc["stack_summary"].get("is_lower_bound") or
                                  (doc.get("callgraph_summary") or {}).get("is_lower_bound")):
@@ -263,7 +287,12 @@ def coverage_counts(doc: dict[str, Any], metric: str) -> tuple[int, int]:
 def _check_shape(kind: str, doc: dict, strict: bool) -> None:
     """Reject empty successes. Every schema has distinct mandatory measurements."""
     if kind == "coverage-export":
-        if not doc.get("config") or not doc.get("files_sha256"):
+        built = doc.get("built_commands")
+        if (not doc.get("config") or not doc.get("files_sha256")
+                or not re.fullmatch("[0-9a-f]{64}", doc.get("compile_commands_sha256", ""))
+                or not isinstance(built, dict) or not built
+                or any(not re.fullmatch("0|[1-9][0-9]*", i) or not re.fullmatch("[0-9a-f]{64}", h)
+                       for i, h in built.items())):
             raise ValueError("incomplete coverage export")
         return
     if strict and (type(doc.get("schema_version")) is not int or

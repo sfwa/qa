@@ -11,7 +11,7 @@ from pathlib import Path
 
 from . import __version__
 from .badges import DEFAULT_BADGE_SERVICE_URL, run_publish_badges
-from .coupling import run_coupling_analysis
+from .coupling import check_coupling_options, run_coupling_analysis
 from .coverage import run_coverage
 from .do332 import load_deactivated_registry, run_do332_check
 from .host_tests import run_host_tests
@@ -250,7 +250,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--coverage-dir",
         type=Path,
         default=None,
-        help="Coverage output directory containing coverage.json for dynamic call-site coupling verification",
+        help="Live Clang coverage directory beside the original compile_commands.json and CMake cache",
     )
     p_cp.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
     p_cp.add_argument("--cc", default=os.environ.get("CC", "clang-20"))
@@ -421,6 +421,9 @@ def main(argv: list[str] | None = None) -> int:
                                 args.coverage_configs, args.host_runners)
 
         if args.command == "validate":
+            if manifest.coupling.enabled and manifest.coverage.enabled:
+                for config in manifest.coverage.configs:
+                    check_coupling_options(manifest, config)
             dev_count = 0
             if manifest.misra.deviations:
                 dev_path = manifest.root / manifest.misra.deviations

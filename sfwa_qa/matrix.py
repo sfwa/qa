@@ -13,6 +13,7 @@ from typing import Any
 from .evidence import VerificationPlan, evaluate, file_digest, git_head, read_report, stamp
 from .host_tests import merge_svrs
 from .manifest import Manifest, ManifestError
+from .package_verify import verify_coverage_export
 
 
 def matrix_names(value: str, *, runners: bool = False) -> list[str]:
@@ -39,6 +40,8 @@ def _load_cell(manifest: Manifest, kind: str, directory: Path, label: str, head:
         raise RuntimeError(f"Invalid matrix cell {directory}: {', '.join(verdict.reasons)}")
     if doc["evidence"]["platform"] != label:
         raise RuntimeError(f"Platform mismatch for {directory}, expected {label}")
+    if kind == "coverage":
+        verify_coverage_export(directory / filename, doc, head, True, manifest)
     return doc
 
 

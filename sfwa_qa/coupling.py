@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
@@ -12,14 +13,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .compile_commands import compiler_options, dependency_paths
 from .coverage import (
     _verify_export,
     extract_source_snippet,
     load_coverage_metadata,
     normalize_rel_path,
+    parse_cmake_cache,
     resolve_llvm_tool,
 )
-from .evidence import commits_match, evaluate, get_git_commit, git_head, is_git_dirty, read_report, stamp
+from .evidence import (check_compilation_inputs, commits_match, digest, evaluate, get_git_commit, git_head,
+                       is_git_dirty, read_report, stamp)
 from .manifest import CoverageMatrixEntry, Manifest, resolve_project_files
 
 COMPILED_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})
@@ -50,11 +54,39 @@ def _demangle_batch(symbols: list[str], cxxfilt: str | None) -> dict[str, str]:
     return dict(zip(symbols, demangled))
 
 
-def _generate_ccdb(manifest: Manifest, build_dir: Path, cmake: str, cc: str, cxx: str,
-                   config: CoverageMatrixEntry) -> Path:
-    cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
-    if cmake_bin is None:
-        raise RuntimeError(f"CMake not found: {cmake!r}")
+def _cache_definitions(args: tuple[str, ...], *, definitions_only: bool = False) -> dict[str, str]:
+    """Read final -DNAME[:TYPE]=value assignments, including split -D arguments."""
+    values = {}
+    tokens = iter(args)
+    for arg in tokens:
+        if arg.startswith("-D"):
+            definition = arg[2:] or next(tokens, "")
+            key, sep, value = definition.partition("=")
+            name = key.partition(":")[0]
+            if name and sep:
+                values[name] = value
+                continue
+        if definitions_only:
+            raise RuntimeError(f"Move coupling.cmake_args option {arg!r} to the coverage build. "
+                               "Dynamic coupling only accepts matching -D assignments.")
+    return values
+
+
+def check_coupling_options(manifest: Manifest, config: CoverageMatrixEntry,
+                           cache: dict[str, str] | None = None) -> None:
+    """Never let a shared coupling option change a selected coverage configuration."""
+    expected = cache if cache is not None else _cache_definitions(
+        (*manifest.build_cmake_args, *manifest.coverage.cmake_args, *config.cmake_args)
+    )
+    overrides = _cache_definitions(manifest.coupling.cmake_args, definitions_only=cache is not None)
+    for name, value in overrides.items():
+        if (cache is not None or name in expected) and expected.get(name) != value:
+            raise RuntimeError(f"coupling.cmake_args sets {name}={value!r}, but coverage config "
+                               f"{config.name!r} has {expected.get(name)!r}. "
+                               "Remove the override or set it in the coverage configuration.")
+
+
+def _clang_compilers(manifest: Manifest, cc: str, cxx: str) -> tuple[str | None, str | None]:
     cc_bin = shutil.which(cc) or (shutil.which("clang") if cc == "clang-20" else None)
     cxx_bin = shutil.which(cxx) or (shutil.which("clang++") if cxx == "clang++-20" else None)
     if manifest.project.has_c and cc_bin is None:
@@ -66,7 +98,49 @@ def _generate_ccdb(manifest: Manifest, build_dir: Path, cmake: str, cc: str, cxx
             version = subprocess.run([binary, "--version"], capture_output=True, text=True)
             if version.returncode or "clang version" not in version.stdout.lower():
                 raise RuntimeError(f"Clang required for LLVM IR coupling analysis, got {binary}")
+    return cc_bin, cxx_bin
 
+
+def _coverage_commands(manifest: Manifest, config: CoverageMatrixEntry, cov_dir: Path,
+                       metadata: dict[str, Any], cc: str, cxx: str) -> dict[int, dict[str, Any]]:
+    """Use only the exact local compilation commands that produced the selected export."""
+    build = cov_dir.resolve().parent
+    ccdb = build / "compile_commands.json"
+    if metadata["source_dir"] != str(manifest.root) or not ccdb.is_file():
+        raise RuntimeError("Dynamic coupling requires the original coverage build and compile_commands.json")
+    raw = ccdb.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != metadata["compile_commands_sha256"]:
+        raise RuntimeError("Coverage compile_commands.json changed. Rebuild coverage before coupling.")
+    try:
+        check_compilation_inputs(metadata["build_inputs"], build)
+        entries = json.loads(raw)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid local coverage build: {exc}") from exc
+    cache = parse_cmake_cache(build / "CMakeCache.txt")
+    if cache.get("CMAKE_CACHEFILE_DIR") != str(build) or cache.get("CMAKE_HOME_DIRECTORY") != str(manifest.root):
+        raise RuntimeError("Dynamic coupling requires the original CMake coverage build directory")
+    check_coupling_options(manifest, config, cache)
+    indices = sorted(map(int, metadata["built_commands"]))
+    if not isinstance(entries, list) or indices[-1] >= len(entries):
+        raise RuntimeError("Invalid built command indices for coverage")
+    # Only accept compiler executables selected locally by the caller.
+    compilers = {Path(p).resolve() for p in _clang_compilers(manifest, cc, cxx) if p}
+    commands = {}
+    for index in indices:
+        entry = entries[index]
+        tokens = entry.get("arguments") or shlex.split(entry["command"])
+        if not tokens or not Path(tokens[0]).is_absolute() or Path(tokens[0]).resolve() not in compilers:
+            raise RuntimeError(f"Use the same --cc/--cxx as coverage for {entry['file']}")
+        commands[index] = entry
+    return commands
+
+
+def _generate_ccdb(manifest: Manifest, build_dir: Path, cmake: str, cc: str, cxx: str,
+                   config: CoverageMatrixEntry) -> Path:
+    cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
+    if cmake_bin is None:
+        raise RuntimeError(f"CMake not found: {cmake!r}")
+    cc_bin, cxx_bin = _clang_compilers(manifest, cc, cxx)
     cmd = [cmake_bin, "-S", str(manifest.root), "-B", str(build_dir), "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
     if cc_bin:
         cmd.append(f"-DCMAKE_C_COMPILER={cc_bin}")
@@ -91,7 +165,7 @@ def _generate_ccdb(manifest: Manifest, build_dir: Path, cmake: str, cc: str, cxx
     return ccdb
 
 
-def _emit_ir_for_entry(entry: dict[str, Any], out_ll: Path) -> None:
+def _emit_ir_for_entry(entry: dict[str, Any], out_ll: Path, dependencies: str | None = None) -> None:
     if "arguments" in entry and isinstance(entry["arguments"], list):
         tokens = [str(x) for x in entry["arguments"]]
     else:
@@ -99,28 +173,25 @@ def _emit_ir_for_entry(entry: dict[str, Any], out_ll: Path) -> None:
     if not tokens:
         raise RuntimeError("Empty compile_commands entry")
 
-    filtered: list[str] = [tokens[0]]
-    i = 1
-    while i < len(tokens):
-        tok = tokens[i]
-        if tok in ("-o", "-MF", "-MT", "-MQ"):
-            i += 2
-            continue
-        if tok in ("-c", "-MD", "-MMD", "-MP"):
-            i += 1
-            continue
-        if tok.startswith(("-O", "-fprofile-", "-fcoverage-")):
-            i += 1
-            continue
-        filtered.append(tok)
-        i += 1
-
-    filtered.extend(["-S", "-emit-llvm", "-O0", "-g", "-o", str(out_ll)])
+    # Keep profiling and optimization macros (__LLVM_INSTR_PROFILE_GENERATE,
+    # __OPTIMIZE__) while preventing LLVM from folding away calls.
+    filtered = compiler_options(tokens)
+    depfile = out_ll.with_suffix(".d")
+    if dependencies:
+        filtered.extend(["-MD", "-MF", str(depfile)])
+    filtered.extend(["-S", "-emit-llvm", "-Xclang", "-disable-llvm-passes", "-g", "-o", str(out_ll)])
     res = subprocess.run(filtered, cwd=entry.get("directory"), capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"LLVM IR emit failed for {entry.get('file')}:\n{res.stderr.strip()}")
     if not out_ll.is_file():
         raise RuntimeError(f"No LLVM IR emitted for {entry.get('file')}")
+    if dependencies:
+        try:
+            paths = dependency_paths(depfile.read_text(encoding="utf-8"), Path(entry["directory"]))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Cannot verify coupling inputs for {entry['file']}: {exc}") from exc
+        if digest(sorted(map(str, paths))) != dependencies:
+            raise RuntimeError(f"Coupling dependencies differ from coverage for {entry['file']}")
 
 
 def _parse_debug_metadata(
@@ -574,6 +645,9 @@ def run_coupling_analysis(
         shutil.rmtree(ir_dir)
     ir_dir.mkdir(parents=True, exist_ok=True)
     odir.mkdir(parents=True, exist_ok=True)
+    # A rejected build must not leave a previous successful report for upload.
+    for name in ("coupling.json", "coupling.md"):
+        (odir / name).unlink(missing_ok=True)
 
     export_sha256 = None
     if coverage_dir is not None:
@@ -599,9 +673,13 @@ def run_coupling_analysis(
         config = next(iter(configs))
     if config not in configs:
         raise RuntimeError(f"Select a coupling --config from {list(configs)}")
-    # Do not inherit another matrix cell's cached CMake options.
-    ccdb_path = _generate_ccdb(manifest, bdir / f"cmake-{config}", cmake, cc, cxx, configs[config])
-    ccdb_entries: list[dict[str, Any]] = json.loads(ccdb_path.read_text(encoding="utf-8"))
+    if coverage_dir is not None:
+        ccdb_entries = _coverage_commands(manifest, configs[config], coverage_dir, metadata, cc, cxx)
+    else:
+        # Static analysis has no live coverage build. Isolate each CMake cache.
+        check_coupling_options(manifest, configs[config])
+        ccdb_path = _generate_ccdb(manifest, bdir / f"cmake-{config}", cmake, cc, cxx, configs[config])
+        ccdb_entries = dict(enumerate(json.loads(ccdb_path.read_text(encoding="utf-8"))))
 
     root_res = manifest.root.resolve()
     project_files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
@@ -613,7 +691,7 @@ def run_coupling_analysis(
     # Select TUs to emit IR for: owned compiled TUs, or fallback to repo TUs for header-only libraries (T2).
     owned_tu_entries: list[tuple[int, str, Path, dict[str, Any]]] = []
     fallback_tu_entries: list[tuple[int, str, Path, dict[str, Any]]] = []
-    for idx, entry in enumerate(ccdb_entries):
+    for idx, entry in ccdb_entries.items():
         raw_file = str(entry.get("file", ""))
         p = Path(raw_file)
         p = p.resolve() if p.is_absolute() else (Path(entry.get("directory", manifest.root)) / p).resolve()
@@ -647,7 +725,8 @@ def run_coupling_analysis(
 
     for idx, rel, p, entry in target_tu_entries:
         out_ll = ir_dir / f"tu_{idx}_{p.stem}.ll"
-        _emit_ir_for_entry(entry, out_ll)
+        dependencies = metadata["built_commands"][str(idx)] if coverage_dir is not None else None
+        _emit_ir_for_entry(entry, out_ll, dependencies)
         defs, mglobs, dcalls, icalls, gacc = _parse_ir_file(out_ll, rel, manifest.root)
         for sym, (fn_file, is_weak) in defs.items():
             if fn_file not in owned_all_files:

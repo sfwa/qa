@@ -120,7 +120,9 @@ def _verify_junit(path: Path, doc: dict[str, Any], strict: bool) -> None:
         raise RuntimeError(f"Missing JUnit result for {path}")
 
 
-def _verify_export(path: Path, doc: dict[str, Any], head: str | None, strict: bool, manifest: Manifest | None) -> None:
+def verify_coverage_export(path: Path, doc: dict[str, Any], head: str | None, strict: bool,
+                           manifest: Manifest | None) -> None:
+    """Validate any attached raw export before merging or packaging its summary."""
     meta = path.with_name("metadata.json")
     raw_files = ("coverage.json", "mcdc.txt", "functions.txt", "template_inventory.json")
     if not meta.is_file():
@@ -191,7 +193,7 @@ def _verify_evidence(root: Path, sci: dict[str, Any], strict: bool, manifest: Ma
             if kind == "scorecard":
                 _verify_scorecard(path, doc, reports)
             if kind == "coverage":
-                _verify_export(path, doc, head, strict, manifest)
+                verify_coverage_export(path, doc, head, strict, manifest)
             if kind == "do332" and coverage_doc and doc.get("coverage_result_sha256") != file_digest(coverage):
                 raise RuntimeError(f"DO-332/coverage digest mismatch in {path}")
             if kind == "coupling" and exports and path.parent == folder and not coupling_matches(doc, coverage_doc):

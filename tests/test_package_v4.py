@@ -237,6 +237,8 @@ class PackageTests(unittest.TestCase):
         raw = cov / "coverage.json"
         raw.write_text('{"data":[]}')
         meta = self.report(cov / "metadata.json", "coverage-export", config="default",
+                           compile_commands_sha256="a" * 64, built_commands={"0": "b" * 64},
+                           compilation_inputs={}, build_inputs={},
                            files_sha256={"coverage.json": file_digest(raw)})
         export = meta["evidence"]["sha256"]
         counts = {"count": 1, "covered": 1, "missed": 0}
