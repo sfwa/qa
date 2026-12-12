@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from sfwa_qa.cli import main
 from sfwa_qa.coverage import _check_instrumentation, check_against_baseline
-from sfwa_qa.evidence import evaluate, git_head
+from sfwa_qa.evidence import evaluate, file_digest, git_head
 from sfwa_qa.manifest import load_manifest
 
 
@@ -113,6 +113,96 @@ class CoverageV4Tests(unittest.TestCase):
         git("commit", "-qam", "B")
         self.assertEqual(self.replay(), 1)
         self.assertEqual(self.result.read_bytes(), original)
+
+    @unittest.skipUnless(shutil.which("gcc-14"), "needs gcc-14")
+    def test_replay_checks_undeclared_compilation_inputs_without_build_tree(self):
+        external = tempfile.TemporaryDirectory()
+        self.addCleanup(external.cleanup)
+        (Path(external.name) / "external.h").write_text("#define OUTSIDE 1\n")
+        build = self.out.parent
+        self.project(["owned.h"], files="driver/main.c", cmake=f"""
+            file(WRITE "{build}/generated.h" "#define GENERATED 1")
+            target_include_directories(example PRIVATE "{self.root}" "{build}" "{external.name}")
+            add_library(unused STATIC EXCLUDE_FROM_ALL unused.c)
+        """)
+        (self.root / "unused.c").write_text("int unused(void){return 1;}\n")
+        owned = self.root / "owned.h"
+        owned.write_text("static inline int inc(int n){return n+1;}\n")
+        driver = self.root / "driver/main.c"
+        options = driver.parent / "support/options.h"
+        options.parent.mkdir(parents=True)
+        nested = options.parent / "nested value.inc"
+        nested.write_text("#define INPUT 1\n")
+        options.write_text('#include "nested value.inc"\n')
+        driver.write_text('#include "owned.h"\n#include "support/options.h"\n#include "generated.h"\n'
+                          '#include "external.h"\n#include <stdint.h>\n'
+                          'int main(void){return inc(INPUT)-GENERATED-OUTSIDE;}\n')
+        self.assertEqual(self.build(), 0)
+        meta = json.loads((self.out / "metadata.json").read_text())
+        self.assertEqual(meta["compilation_inputs"], {
+            p.relative_to(self.root).as_posix(): file_digest(p) for p in (owned, driver, options, nested)
+        })
+        for name in ("generated.h", "CMakeCache.txt"):
+            self.assertEqual(meta["build_inputs"][name], file_digest(build / name))
+        ccdb = build / "compile_commands.json"
+        self.assertEqual(meta["compile_commands_sha256"], file_digest(ccdb))
+        self.assertEqual(list(map(int, meta["built_commands"])), [
+            i for i, cmd in enumerate(json.loads(ccdb.read_text())) if Path(cmd["file"]).name == "main.c"
+        ])
+        self.assertNotIn("driver/main.c", meta["evidence"]["inputs"])
+        portable = self.root / "portable"
+        shutil.copytree(self.out, portable)
+        build.rename(self.root / "parked-build")
+        external.cleanup()
+        with patch.dict(os.environ, {"PATH": ""}):
+            self.assertEqual(self.coverage("--from-dir", str(portable)), 0)
+            for path in (driver, options, nested):
+                with self.subTest(changed=path):
+                    original = path.read_bytes()
+                    path.write_bytes(original + b"/* changed */\n")
+                    self.assertEqual(self.coverage("--from-dir", str(portable)), 1)
+                    path.write_bytes(original)
+            nested.rename(nested.with_suffix(".old"))
+            self.assertEqual(self.coverage("--from-dir", str(portable)), 1)
+
+    @unittest.skipUnless(shutil.which("gcc-14"), "needs gcc-14")
+    def test_make_and_consumed_depfiles_capture_both_variants_without_writing_outputs(self):
+        self.project(["app.c"])
+        (self.root / "app.c").write_text(
+            '#if MODE\n#include "a.h"\n#else\n#include "b.h"\n#endif\nint f(void){return V;}\n'
+        )
+        for i, header in enumerate(("a.h", "b.h")):
+            (self.root / header).write_text(f"#define V {i}\n")
+        build = self.out.parent
+        build.mkdir()
+        entries = []
+        for mode in (0, 1):
+            args = ["gcc-14", "--coverage", "-fcondition-coverage", "-fkeep-inline-functions",
+                    "-fkeep-static-functions", f"-DMODE={mode}", "-MD", "-MP", f"-MFobj{mode}.d",
+                    "-c", "../app.c", f"-oobj{mode}.o"]
+            subprocess.run(args, cwd=build, check=True)
+            entries.append({"directory": str(build), "file": "../app.c", "arguments": args})
+        (build / "obj1.d").rename(build / "consumed.d")
+        (build / "compile_commands.json").write_text(json.dumps(entries))
+
+        def outputs():
+            return {p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in build.iterdir()}
+
+        original = outputs()
+        compilation = _check_instrumentation(build, load_manifest(self.manifest), "gcc", True)
+        self.assertEqual(set(compilation.project_inputs), {"app.c", "a.h", "b.h"})
+        self.assertEqual(list(compilation.built_commands), [0, 1])
+        self.assertEqual(outputs(), original)
+
+    def test_rejects_exports_without_any_built_commands(self):
+        self.project(["app.c"])
+        (self.root / "app.c").write_text("int main(void){return 0;}\n")
+        build = self.out.parent
+        build.mkdir()
+        entry = {"file": "../app.c", "directory": str(build), "command": "cc -c ../app.c -oapp.o"}
+        (build / "compile_commands.json").write_text(json.dumps([entry]))
+        with self.assertRaisesRegex(RuntimeError, r"No built C/C\+\+ commands"):
+            _check_instrumentation(build, load_manifest(self.manifest), "gcc", True)
 
     @unittest.skipUnless(shutil.which("gcc-14"), "needs gcc-14")
     def test_differing_macro_variants_are_counted_separately_in_either_order(self):

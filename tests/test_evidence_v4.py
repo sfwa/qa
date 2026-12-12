@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sfwa_qa.badges import build_badge_payload
+from sfwa_qa.coverage import run_coverage
 from sfwa_qa.evidence import (State, VerificationPlan, coverage_counts, evaluate, git_head,
                               matrix_gaps, read_report, stamp)
 from sfwa_qa.manifest import ManifestError, load_manifest
@@ -117,6 +119,64 @@ class EvidenceTests(unittest.TestCase):
         self.source.write_text("int answer(void) { return 43; }\n")
         self.assertIn("inventory mismatch", str(self.verify(doc).reasons))
 
+    def prequal_inputs(self):
+        self.path.write_text(MANIFEST + (
+            '[prequal]\nspec_files = ["spec/**", "src/data/*.h"]\ntest_files = ["vectors/**"]\n'
+        ))
+        self.manifest = load_manifest(self.path)
+        header = self.root / "src/data/model.h"
+        vectors = self.root / "vectors/cases/nominal.bin"
+        for path in (header, vectors):
+            path.parent.mkdir(parents=True)
+            path.write_bytes(b"original")
+        return header, vectors
+
+    def test_prequal_globs_bind_contents_additions_and_removals(self):
+        files = self.prequal_inputs()
+        doc = read_report(self.cell("host", "default"))
+        self.assertEqual(set(doc["evidence"]["inputs"]), {
+            "src/library.c", "src/data/model.h", "vectors/cases/nominal.bin",
+        })
+        for path in files:
+            with self.subTest(path=path):
+                path.write_bytes(b"modified")
+                self.assertIn("inventory mismatch", str(self.verify(doc).reasons))
+                path.unlink()
+                self.assertIn("inventory mismatch", str(self.verify(doc).reasons))
+                path.write_bytes(b"original")
+                added = path.with_name("additional" + path.suffix)
+                added.write_bytes(b"new")
+                self.assertIn("inventory mismatch", str(self.verify(doc).reasons))
+                added.unlink()
+                self.assertTrue(self.verify(doc).passed)
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("gcc-14", "gcov-14", "cmake", "ctest")),
+                         "needs GCC 14 and CMake")
+    def test_gitless_replay_rejects_changed_prequal_inputs(self):
+        # Neither input is compiled. The declaration alone must bind the export.
+        files = self.prequal_inputs()
+        self.source.write_text("int main(void) { return 0; }\n")
+        (self.root / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.18)\nproject(example LANGUAGES C)\n"
+            "enable_testing()\nadd_executable(example src/library.c)\nadd_test(NAME run COMMAND example)\n"
+        )
+        subprocess.run(["git", "add", "."], check=True, cwd=self.root)
+        subprocess.run(["git", "-c", "user.name=Tester", "-c", "user.email=test@example.org",
+                        "commit", "-qm", "prequal inputs"], check=True, cwd=self.root)
+        build = self.root / "build"
+        export = build / "coverage"
+        self.assertEqual(run_coverage(self.manifest, toolchain="gcc", config_names=["default"],
+                                      build_dir=build, no_html=True), 0)
+        with patch.dict(os.environ, PATH=""):
+            self.assertEqual(run_coverage(self.manifest, from_dir=export), 0)
+            for path in files:
+                with self.subTest(path=path):
+                    path.write_bytes(b"modified")
+                    with self.assertRaisesRegex(RuntimeError, "input inventory"):
+                        run_coverage(self.manifest, from_dir=export)
+                    path.write_bytes(b"original")
+            self.assertEqual(run_coverage(self.manifest, from_dir=export), 0)
+
     def test_matrix_uses_all_platforms_and_configurations(self):
         for name in ("alt", "default"):
             self.cell("arm", name)
@@ -137,6 +197,26 @@ class EvidenceTests(unittest.TestCase):
         row = next(o for o in score["objectives"] if o["id"] == "A-7.5")
         self.assertEqual(row["status"], "MISSING")
         self.assertIn("7/8", row["evidence"])
+
+    def test_matrix_rejects_an_export_with_stale_compilation_inputs(self):
+        path = self.cell("host", "default")
+        self.cell("host", "alt")
+        export = {
+            "status": "PASS", "git_commit": self.head, "git_dirty": False,
+            "project": self.manifest.project.name, "config": "default",
+            "compile_commands_sha256": "a" * 64, "built_commands": {"0": "b" * 64},
+            "compilation_inputs": {"missing.h": "c" * 64}, "build_inputs": {},
+            "files_sha256": {"coverage.json": "d" * 64},
+        }
+        with patch.dict(os.environ, SFWA_QA_PLATFORM="host"):
+            stamp(self.manifest, "coverage-export", export)
+            path.with_name("metadata.json").write_text(json.dumps(export))
+            report = read_report(path)
+            report["export_sha256"]["default"] = export["evidence"]["sha256"]
+            path.write_text(json.dumps(stamp(self.manifest, "coverage", report)))
+        with self.assertRaisesRegex(RuntimeError, "missing or changed compilation input 'missing.h'"):
+            self.merge(platforms='["host"]')
+        self.assertFalse((self.merged / "coverage").exists())
 
     def test_matrix_rejects_missing_relabelled_duplicate_and_unplanned_cells(self):
         self.cell("host", "default")

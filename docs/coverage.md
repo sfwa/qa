@@ -99,4 +99,19 @@ The producing build writes `metadata.json` with the configuration, toolchain, MC
 
 Offline analysis verifies the supplied files and manifest, checks the input inventory and checks the full revision when Git is available. It can run with an empty `PATH` using the original metadata. The recorded configuration is selected automatically. If supplied, `--config` and `--toolchain` must match. A missing or corrupt sidecar, a legacy export, a different source inventory or a changed export fails verification. A missing C dialect map on a legacy Clang export produces a warning. Regenerate the export with 0.4.
 
-Offline analysis preserves the original live report. A local check without Git can diagnose coverage, while release credit requires a verified clean revision. Clang call-site coupling also requires the matching live coverage report and export for that configuration.
+The input inventory includes the files selected by `prequal.spec_files` and `prequal.test_files`. Use these globs for model tables and test vectors, even when they contain no executable code. Each coverage export also records the project files read by built C/C++ translation units, including transitive headers and test drivers. Changing or removing a recorded input invalidates replay.
+
+Offline analysis preserves the original live report. It works without the build tree, a compiler or Git. It can check the recorded project files but cannot discover newly resolved includes or verify external toolchain files. Release credit requires a verified clean revision.
+
+## Run coupling against live Clang coverage
+
+Run dynamic coupling in the same checkout before moving or cleaning the coverage build.
+
+```sh
+sfwa-qa coverage --config fast --no-html
+sfwa-qa coupling --config fast --coverage-dir build-coverage-fast/coverage
+```
+
+Coupling uses the original build's `compile_commands.json` and the commands that generated objects. It checks the CMake cache, generated inputs and resolved dependencies before accepting the call graph. If you selected a custom Clang compiler, pass the same `--cc` and `--cxx` options to both commands.
+
+Put shared CMake options in `build.cmake_args` or `coverage.cmake_args` and variant options in the relevant `[[coverage.configs]]` entry. For example, if one configuration sets `-DUSE_FAST_PATH=OFF` and another sets it to `ON`, remove any shared `USE_FAST_PATH` assignment from `coupling.cmake_args`. Dynamic coupling accepts only `-D` assignments matching the selected build's cache. A standalone static coupling check still configures its own build.
