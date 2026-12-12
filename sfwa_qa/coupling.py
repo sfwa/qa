@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .coverage import (
-    HEADER_SOURCE_EXTS,
+    _verify_export,
     commits_match,
     extract_source_snippet,
     get_git_commit,
@@ -22,7 +22,8 @@ from .coverage import (
     normalize_rel_path,
     resolve_llvm_tool,
 )
-from .manifest import Manifest, resolve_project_files
+from .evidence import evaluate, git_head, read_report, stamp
+from .manifest import CoverageMatrixEntry, Manifest, resolve_project_files
 
 COMPILED_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})
 
@@ -52,24 +53,36 @@ def _demangle_batch(symbols: list[str], cxxfilt: str | None) -> dict[str, str]:
     return dict(zip(symbols, demangled))
 
 
-def _generate_ccdb(manifest: Manifest, build_dir: Path, cmake: str, cc: str, cxx: str) -> Path:
+def _generate_ccdb(manifest: Manifest, build_dir: Path, cmake: str, cc: str, cxx: str,
+                   config: CoverageMatrixEntry) -> Path:
     cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
     if cmake_bin is None:
         raise RuntimeError(f"CMake not found: {cmake!r}")
-    cc_bin = shutil.which(cc) or shutil.which("clang-20") or shutil.which("clang")
-    cxx_bin = shutil.which(cxx) or shutil.which("clang++-20") or shutil.which("clang++")
+    cc_bin = shutil.which(cc) or (shutil.which("clang") if cc == "clang-20" else None)
+    cxx_bin = shutil.which(cxx) or (shutil.which("clang++") if cxx == "clang++-20" else None)
     if manifest.project.has_c and cc_bin is None:
         raise RuntimeError("Clang C compiler required for LLVM IR coupling analysis")
     if manifest.project.has_cpp and cxx_bin is None:
         raise RuntimeError("Clang C++ compiler required for LLVM IR coupling analysis")
+    for needed, binary in ((manifest.project.has_c, cc_bin), (manifest.project.has_cpp, cxx_bin)):
+        if needed and binary:
+            version = subprocess.run([binary, "--version"], capture_output=True, text=True)
+            if version.returncode or "clang version" not in version.stdout.lower():
+                raise RuntimeError(f"Clang required for LLVM IR coupling analysis, got {binary}")
 
     cmd = [cmake_bin, "-S", str(manifest.root), "-B", str(build_dir), "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"]
     if cc_bin:
         cmd.append(f"-DCMAKE_C_COMPILER={cc_bin}")
     if cxx_bin:
         cmd.append(f"-DCMAKE_CXX_COMPILER={cxx_bin}")
+    if manifest.coverage.runner != "cmake_target":
+        cmd.append("-DCMAKE_BUILD_TYPE=Debug")
+    if manifest.coverage.defines:
+        definitions = shlex.join(["-D" + d for d in manifest.coverage.defines])
+        cmd.extend([f"-DCMAKE_C_FLAGS={definitions}", f"-DCMAKE_CXX_FLAGS={definitions}"])
     cmd.extend(manifest.build_cmake_args)
-    cmd.extend(manifest.misra.cmake_args)
+    cmd.extend(manifest.coverage.cmake_args)
+    cmd.extend(config.cmake_args)
     cmd.extend(manifest.coupling.cmake_args)
 
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -109,6 +122,8 @@ def _emit_ir_for_entry(entry: dict[str, Any], out_ll: Path) -> None:
     res = subprocess.run(filtered, cwd=entry.get("directory"), capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"LLVM IR emit failed for {entry.get('file')}:\n{res.stderr.strip()}")
+    if not out_ll.is_file():
+        raise RuntimeError(f"No LLVM IR emitted for {entry.get('file')}")
 
 
 def _parse_debug_metadata(
@@ -221,6 +236,10 @@ def _parse_ir_file(
 
     text = ll_path.read_text(encoding="utf-8", errors="replace")
     lines = text.splitlines()
+    # GCC accepts -emit-llvm as an unrelated option and emits assembly
+    # successfully. CMake toolchain files can override the requested compiler.
+    if not (re.search(r'^source_filename = "', text, re.M) and re.search(r'^target triple = "', text, re.M)):
+        raise RuntimeError(f"Expected Clang textual LLVM IR for {rel_tu}, got invalid module {ll_path}")
     scope_to_rel, loc_to_site = _parse_debug_metadata(lines, root)
 
     # Pass 1: collect mutable global variables; qualify internal-linkage globals by TU (N19).
@@ -415,7 +434,7 @@ def _lookup_call_site_count(
     matching_exps: list[tuple[tuple[int, int], dict[str, Any]]] = []
     for exp in expansion_index.get(site_file) or []:
         ls, cs, le, ce = exp["span"]
-        if (ls, cs) <= pos <= (le, ce):
+        if (ls, cs) <= pos < (le, ce):
             matching_exps.append(((le - ls, ce - cs), exp))
     if matching_exps:
         matching_exps.sort(key=lambda item: item[0])
@@ -445,14 +464,9 @@ def _lookup_call_site_count(
         return None
     containing: list[tuple[tuple[int, int], int]] = []
     for ls, cs, le, ce, cnt in regions:
-        if (ls, cs) <= pos <= (le, ce):
+        if (ls, cs) <= pos < (le, ce):
             span_size = (le - ls, ce - cs)
             containing.append((span_size, cnt))
-    if not containing and col > 0:
-        # Fallback: match any code region on the same line if column shifted slightly.
-        for ls, cs, le, ce, cnt in regions:
-            if ls <= line <= le:
-                containing.append(((le - ls, ce - cs), cnt))
     if not containing:
         return None
     containing.sort(key=lambda item: item[0])
@@ -546,6 +560,7 @@ def run_coupling_analysis(
     build_dir: Path | None = None,
     out_dir: Path | None = None,
     coverage_dir: Path | None = None,
+    config: str | None = None,
     cmake: str = "cmake",
     cc: str = "clang-20",
     cxx: str = "clang++-20",
@@ -563,7 +578,32 @@ def run_coupling_analysis(
     ir_dir.mkdir(parents=True, exist_ok=True)
     odir.mkdir(parents=True, exist_ok=True)
 
-    ccdb_path = _generate_ccdb(manifest, bdir, cmake, cc, cxx)
+    export_sha256 = None
+    if coverage_dir is not None:
+        metadata = _verify_export(manifest, coverage_dir)
+        if metadata.get("toolchain") != "clang":
+            raise RuntimeError("Call-site coupling requires Clang coverage")
+        report = read_report(coverage_dir / "coverage_result.json")
+        head = git_head(manifest.root)
+        verdict = evaluate("coverage", report, manifest=manifest, head=head, strict=head is not None)
+        if not verdict.passed:
+            raise RuntimeError("Invalid coupling coverage: " + ", ".join(verdict.reasons))
+        if config is None:
+            config = metadata.get("config")
+        if (not isinstance(report.get("configs"), dict) or config not in report["configs"]
+                or metadata.get("config") != config):
+            raise RuntimeError(f"Coupling config {config!r} does not match the attached coverage export")
+        export_sha256 = metadata["evidence"]["sha256"]
+        if not isinstance(report.get("export_sha256"), dict) or report["export_sha256"].get(config) != export_sha256:
+            raise RuntimeError("Coverage result does not match the attached LLVM export")
+
+    configs = {entry.name: entry for entry in manifest.coverage.configs}
+    if config is None and len(configs) == 1:
+        config = next(iter(configs))
+    if config not in configs:
+        raise RuntimeError(f"Select a coupling --config from {list(configs)}")
+    # Do not inherit another matrix cell's cached CMake options.
+    ccdb_path = _generate_ccdb(manifest, bdir / f"cmake-{config}", cmake, cc, cxx, configs[config])
     ccdb_entries: list[dict[str, Any]] = json.loads(ccdb_path.read_text(encoding="utf-8"))
 
     root_res = manifest.root.resolve()
@@ -576,7 +616,6 @@ def run_coupling_analysis(
     # Select TUs to emit IR for: owned compiled TUs, or fallback to repo TUs for header-only libraries (T2).
     owned_tu_entries: list[tuple[int, str, Path, dict[str, Any]]] = []
     fallback_tu_entries: list[tuple[int, str, Path, dict[str, Any]]] = []
-    seen_tus: set[str] = set()
     for idx, entry in enumerate(ccdb_entries):
         raw_file = str(entry.get("file", ""))
         p = Path(raw_file)
@@ -587,15 +626,19 @@ def run_coupling_analysis(
             rel = p.relative_to(root_res).as_posix()
         except ValueError:
             continue
-        if rel in seen_tus:
-            continue
-        seen_tus.add(rel)
+        # Retain every compile command. Targets can reuse a path with
+        # different definitions, includes and thus different call graphs.
         if rel in owned_compiled_files:
             owned_tu_entries.append((idx, rel, p, entry))
         else:
             fallback_tu_entries.append((idx, rel, p, entry))
 
     target_tu_entries = owned_tu_entries if owned_tu_entries else fallback_tu_entries
+    missing_tus = owned_compiled_files - {rel for _, rel, _, _ in owned_tu_entries}
+    if missing_tus:
+        raise RuntimeError(f"Missing coupling compile commands for {sorted(missing_tus)}")
+    if not target_tu_entries or not owned_all_files:
+        raise RuntimeError("No project translation units available for LLVM coupling analysis")
 
     func_owners: dict[str, str] = {}
     func_is_strong: dict[str, bool] = {}
@@ -629,6 +672,9 @@ def run_coupling_analysis(
         for fn_file, fn_sym, gkey, gsym, kind in gacc:
             if fn_file in owned_all_files:
                 all_global_accesses.append((fn_file, fn_sym, gkey, gsym, kind))
+
+    if not func_owners and not all_mutable_globals:
+        raise RuntimeError("LLVM IR contains no owned functions or mutable globals for coupling analysis")
 
     # Group cross-module direct call sites by edge (caller_mod, caller_sym, callee_mod, callee_sym)
     edge_sites: dict[tuple[str, str, str, str], set[tuple[str | None, int, int]]] = {}
@@ -855,12 +901,15 @@ def run_coupling_analysis(
         "schema_version": 2,
         "status": "PASS" if not violations else "FAIL",
         "project": manifest.project.name,
+        "config": config,
+        "coverage_export_sha256": export_sha256,
         "git_commit": head_commit,
         "git_dirty": is_git_dirty(manifest.root),
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "modules": sorted(analyzed_modules),
         "summary": {
             "module_count": len(analyzed_modules),
+            "translation_unit_count": len(target_tu_entries),
             "control_edge_count": len(control_edges),
             "covered_control_edges": covered_edges,
             "dynamic_coverage_attached": region_index is not None,
@@ -877,6 +926,7 @@ def run_coupling_analysis(
         "violations": violations,
     }
 
+    stamp(manifest, "coupling", report)
     (odir / "coupling.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (odir / "coupling.md").write_text(_render_coupling_markdown(report), encoding="utf-8")
 
@@ -898,6 +948,6 @@ def run_coupling_analysis(
         print("\nERROR: Data/Control Coupling check failed:", file=sys.stderr)
         for v in violations:
             print(f"  - {v}", file=sys.stderr)
-        return 1
-    print("[COUPLING] PASS: Data and control coupling checks satisfied.")
-    return 0
+    else:
+        print("[COUPLING] PASS: Data and control coupling checks satisfied.")
+    return evaluate("coupling", report).exit_code

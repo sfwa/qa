@@ -172,6 +172,8 @@ def ccdb_entry_to_parse_args(
             "-fprofile-arcs",
             "-ftest-coverage",
             "-fcondition-coverage",
+            "-fkeep-inline-functions",
+            "-fkeep-static-functions",
         ):
             idx += 1
             continue
@@ -516,20 +518,7 @@ def collect_templates_from_ccdb(
 
     resolved_cxx = cxx_bin or shutil.which("clang++-20") or shutil.which("clang++")
 
-    owned_tus: list[dict[str, Any]] = []
-    other_tus: list[dict[str, Any]] = []
-    for e in entries:
-        f = e.get("file")
-        if not isinstance(f, str) or Path(f).suffix.lower() not in CPP_TU_EXTS:
-            continue
-        fp = str(Path(f).resolve())
-        if fp in owned_abs:
-            owned_tus.append(e)
-        else:
-            other_tus.append(e)
-
     all_templates: dict[tuple[str, str, int, int, int, int], dict[str, Any]] = {}
-    seen_owned: set[str] = set()
     inspected_count = 0
 
     def _inspect(entry: dict[str, Any]) -> None:
@@ -540,17 +529,14 @@ def collect_templates_from_ccdb(
         src_path, args, _cwd = parsed
         inspected_count += 1
         tu = _libclang_parse_tu(cindex, src_path, args, context_label="template inventory")
-        tmpls, seen = _extract_templates_libclang(cindex, tu, owned_abs=owned_abs)
-        seen_owned.update(seen)
+        tmpls, _ = _extract_templates_libclang(cindex, tu, owned_abs=owned_abs)
         for t in tmpls:
             key = (t["file"], t["name"], t["body_start"], t["body_start_col"], t["body_end"], t["body_end_col"])
             all_templates.setdefault(key, t)
 
-    for e in owned_tus:
-        _inspect(e)
-    for e in other_tus:
-        if mapped_owned and mapped_owned.issubset(seen_owned):
-            break
+    # An already-seen header may expose additional templates in another
+    # translation unit, even when both commands use the exact same source.
+    for e in entries:
         _inspect(e)
 
     if inspected_count == 0 and any(Path(p).suffix.lower() in (".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx") for p in owned_abs):
@@ -610,7 +596,7 @@ def collect_oot_from_project(
     cindex = _require_libclang("DO-332 AST inspection")
     resolved_cxx = cxx_bin or shutil.which("clang++-20") or shutil.which("clang++")
 
-    all_inh: dict[tuple[str, int, str], dict[str, Any]] = {}
+    all_inh: dict[tuple[str, int, str, tuple[str, ...], bool], dict[str, Any]] = {}
     all_virt: dict[tuple[str, int, str], dict[str, Any]] = {}
     all_haz: dict[tuple[str, int, str], dict[str, Any]] = {}
     seen_owned: set[str] = set()
@@ -619,38 +605,19 @@ def collect_oot_from_project(
     def _inspect_tu(src_path: Path, args: list[str], _cwd: Path) -> None:
         tu = _libclang_parse_tu(cindex, src_path, args, context_label="DO-332 AST")
         inh, virt, haz, seen = _extract_oot_libclang(cindex, tu, owned_abs=owned_abs)
-        all_inh.update(inh)
+        for key, record in inh.items():
+            all_inh[(*key, tuple(record["bases"]), record["virtual_inheritance"])] = record
         all_virt.update(virt)
         all_haz.update(haz)
         seen_owned.update(seen)
 
     if ccdb_path is not None and ccdb_path.is_file():
         entries = json.loads(ccdb_path.read_text(encoding="utf-8"))
-        owned_tus: list[dict[str, Any]] = []
-        other_tus: list[dict[str, Any]] = []
         for e in entries:
-            f = e.get("file")
-            if not isinstance(f, str) or Path(f).suffix.lower() not in CPP_TU_EXTS:
-                continue
             parsed = ccdb_entry_to_parse_args(e, strip_no_exceptions=True, cxx_bin=resolved_cxx)
             if parsed is not None:
                 _collect_header_parse_flags(parsed[1], include_flags)
-            fp = str(Path(f).resolve())
-            if fp in owned_abs:
-                owned_tus.append(e)
-            else:
-                other_tus.append(e)
-
-        for e in owned_tus:
-            parsed = ccdb_entry_to_parse_args(e, strip_no_exceptions=True, cxx_bin=resolved_cxx)
-            if parsed is not None:
-                _inspect_tu(*parsed)
-        all_owned_rels = set(owned_abs.values())
-        for e in other_tus:
-            if all_owned_rels.issubset(seen_owned):
-                break
-            parsed = ccdb_entry_to_parse_args(e, strip_no_exceptions=True, cxx_bin=resolved_cxx)
-            if parsed is not None:
+                # Every command contributes its own view of conditional headers.
                 _inspect_tu(*parsed)
 
     # Parse any owned C++ header/source not yet seen in a TU directly with discovered -I/-D flags.

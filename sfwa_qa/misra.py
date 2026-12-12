@@ -18,6 +18,7 @@ from urllib.parse import unquote
 
 from . import CONFIGS_DIR
 from .coverage import get_git_commit, is_git_dirty
+from .evidence import evaluate, stamp
 from .manifest import (
     Deviation,
     Manifest,
@@ -370,14 +371,14 @@ def _classify_project_headers(
     c_fallback_tus: list[dict[str, Any]] = []
     cpp_owned_tus: list[dict[str, Any]] = []
     cpp_fallback_tus: list[dict[str, Any]] = []
-    seen_tu: set[Path] = set()
+    # The same path can have different -D/-I settings in different targets.
+    # Examine all commands when computing dependency closure.
     for entry in ccdb_entries:
         raw_file = str(entry.get("file", ""))
         p = Path(raw_file)
         p = p.resolve() if p.is_absolute() else (Path(entry.get("directory", manifest.root)) / p).resolve()
-        if p in seen_tu or not p.is_file():
+        if not p.is_file():
             continue
-        seen_tu.add(p)
         rel = _normalize_rel(str(p), manifest.root)
         if rel is None:
             continue
@@ -469,15 +470,13 @@ def run_cppcheck_misra(
 
     owned_c: list[tuple[str, Path, dict[str, Any]]] = []
     fallback_c: list[tuple[str, Path, dict[str, Any]]] = []
-    seen_c_paths: set[Path] = set()
     seen_owned_c: set[str] = set()
     for entry in ccdb_entries:
         raw_file = str(entry.get("file", ""))
         p = Path(raw_file)
         p = p.resolve() if p.is_absolute() else (Path(entry.get("directory", manifest.root)) / p).resolve()
-        if p.suffix.lower() not in C_SOURCE_EXTS or p in seen_c_paths or not p.is_file():
+        if p.suffix.lower() not in C_SOURCE_EXTS or not p.is_file():
             continue
-        seen_c_paths.add(p)
         rel = _normalize_rel(str(p), manifest.root)
         if rel is None:
             continue
@@ -609,7 +608,7 @@ def run_cppcheck_misra(
             f"--cppcheck-build-dir={p2_cache}",
             *merged_includes,
             *owned_common_defs,
-            *[str(p) for _, p, _ in sorted(owned_c, key=lambda item: item[0])],
+            *sorted({str(p) for _, p, _ in owned_c}),
         ]
         p2_res = subprocess.run(p2_cmd, capture_output=True, text=True)
         if p2_res.returncode != 0:
@@ -661,7 +660,6 @@ def run_clang_tidy_misra(
     # analyze repo C++ TUs (e.g. unit tests) while filtering diagnostics strictly to `allowed_files`.
     owned_cpp: list[tuple[Path, dict[str, Any]]] = []
     fallback_cpp: list[tuple[Path, dict[str, Any]]] = []
-    seen_tu: set[Path] = set()
     for entry in ccdb_entries:
         raw_file = str(entry.get("file", ""))
         p = Path(raw_file)
@@ -669,9 +667,8 @@ def run_clang_tidy_misra(
             p = (Path(entry.get("directory", manifest.root)) / p).resolve()
         else:
             p = p.resolve()
-        if p.suffix.lower() not in CPP_SOURCE_EXTS or p in seen_tu or not p.is_file():
+        if p.suffix.lower() not in CPP_SOURCE_EXTS or not p.is_file():
             continue
-        seen_tu.add(p)
         rel = _normalize_rel(str(p), manifest.root)
         if rel is None:
             continue
@@ -683,14 +680,9 @@ def run_clang_tidy_misra(
             fallback_cpp.append((p, entry))
 
     target_pairs = owned_cpp if owned_cpp else fallback_cpp
-    target_tus = [p for p, _ in target_pairs]
+    # clang-tidy retrieves all compile commands for each requested path.
+    target_tus = sorted({p for p, _ in target_pairs})
     target_entries = [e for _, e in target_pairs]
-
-    if analyzed_files_out is not None and not owned_cpp:
-        for p in target_tus:
-            rel = _normalize_rel(str(p), manifest.root)
-            if rel:
-                analyzed_files_out.add(rel)
 
     # Identify owned C++ headers not included by any analyzed TU and synthesize self-contained probes (N6, N24).
     if included_headers_override is not None:
@@ -834,7 +826,9 @@ def _resolve_external_uri(
     uri = unquote(raw_uri.strip())
     if not uri:
         return None
-    if uri_base_id and uri_base_ids and uri_base_id in uri_base_ids:
+    if uri_base_id and (not uri_base_ids or uri_base_id not in uri_base_ids):
+        return None
+    if uri_base_id and uri_base_ids:
         base = unquote(uri_base_ids[uri_base_id].strip())
         if base.startswith("file://localhost/"):
             base = "/" + base[len("file://localhost/") :]
@@ -858,7 +852,28 @@ def _resolve_external_uri(
                 uri = f"{new_p.rstrip('/')}/{suffix}" if suffix else new_p
             break
 
+    if "://" in uri:
+        return None
     return _normalize_rel(uri, root)
+
+
+def _sarif_rule_id(result: dict[str, Any], driver: dict[str, Any]) -> str:
+    """Resolve SARIF driver rule references, refusing ambiguous or unknown IDs."""
+    reference = result.get("rule", {})
+    if not isinstance(reference, dict):
+        raise RuntimeError("Malformed SARIF rule reference")
+    ids = [v for v in (result.get("ruleId"), reference.get("id")) if v is not None]
+    for index in (result.get("ruleIndex"), reference.get("index")):
+        if index is None or (type(index) is int and index == -1):
+            continue
+        rules = driver.get("rules", [])
+        if (reference.get("toolComponent") or not isinstance(rules, list) or type(index) is not int
+                or not 0 <= index < len(rules) or not isinstance(rules[index], dict)):
+            raise RuntimeError(f"Unresolved SARIF ruleIndex {index!r}")
+        ids.append(rules[index].get("id"))
+    if not ids or any(not isinstance(v, str) or not v.strip() for v in ids) or len(set(ids)) != 1:
+        raise RuntimeError("Missing or conflicting SARIF rule ID for a finding")
+    return ids[0].strip()
 
 
 def _parse_external_checker_payload(
@@ -886,15 +901,15 @@ def _parse_external_checker_payload(
     # Format A: SARIF 2.1.0 (`runs[].tool.driver` + `runs[].artifacts[]` + `runs[].results[]`)
     if isinstance(payload.get("runs"), list):
         runs = payload["runs"]
-        if not runs:
-            raise RuntimeError(f"{tool_label}: SARIF report contains no runs[] entries")
+        if payload.get("version") != "2.1.0" or not runs:
+            raise RuntimeError(f"{tool_label}: expected SARIF 2.1.0 with at least one run")
         tool_name = ""
         tool_version = ""
         for run in runs:
-            if not isinstance(run, dict):
-                continue
-            for inv in run.get("invocations") or []:
-                if isinstance(inv, dict) and inv.get("executionSuccessful") is False:
+            if not isinstance(run, dict) or not isinstance(run.get("results"), list):
+                raise RuntimeError(f"{tool_label}: expected SARIF run with embedded results array")
+            for inv in run.get("invocations", []):
+                if not isinstance(inv, dict) or inv.get("executionSuccessful") is not True:
                     raise RuntimeError(f"{tool_label}: SARIF run invocation reported executionSuccessful=false")
 
             uri_base_ids: dict[str, str] = {}
@@ -903,12 +918,12 @@ def _parse_external_checker_payload(
                     uri_base_ids[str(bid)] = bobj["uri"]
 
             driver = (run.get("tool") or {}).get("driver") or {}
-            if isinstance(driver, dict):
-                if not tool_name and isinstance(driver.get("name"), str) and driver["name"].strip():
-                    tool_name = driver["name"].strip()
-                ver_cand = driver.get("version") or driver.get("semanticVersion") or driver.get("fullName")
-                if not tool_version and isinstance(ver_cand, str) and ver_cand.strip():
-                    tool_version = ver_cand.strip()
+            name, version = driver.get("name"), driver.get("version") or driver.get("semanticVersion")
+            if not all(isinstance(v, str) and v.strip() for v in (name, version)):
+                raise RuntimeError(f"{tool_label}: expected tool.driver.name and tool.driver.version per run")
+            if tool_name and (tool_name, tool_version) != (name.strip(), version.strip()):
+                raise RuntimeError(f"{tool_label}: inconsistent checker or version across SARIF runs")
+            tool_name, tool_version = name.strip(), version.strip()
 
             # Count analyzed files strictly from SARIF `runs[].artifacts` (N25).
             run_artifacts = run.get("artifacts") if isinstance(run.get("artifacts"), list) else []
@@ -928,83 +943,79 @@ def _parse_external_checker_payload(
                 if a_rel is not None and a_rel in allowed_files:
                     analyzed_files.add(a_rel)
 
-            for res in run.get("results") or []:
+            for res in run["results"]:
                 if not isinstance(res, dict):
-                    continue
+                    raise RuntimeError(f"{tool_label}: invalid SARIF result")
                 if res.get("kind") in ("pass", "notApplicable", "informational"):
                     continue
                 sev = str(res.get("level") or "warning").strip().lower()
                 if sev == "none":
                     continue
-                rule_id = str(res.get("ruleId") or "").strip()
-                if not rule_id:
-                    continue
+                rule_id = _sarif_rule_id(res, driver)
                 msg_obj = res.get("message") or {}
                 msg_text = str(msg_obj.get("text") or msg_obj.get("markdown") or rule_id).strip()
-                locs = res.get("locations") or []
-                pl: dict[str, Any] | None = None
-                for loc_item in locs:
-                    if isinstance(loc_item, dict) and isinstance(loc_item.get("physicalLocation"), dict):
-                        pl = loc_item["physicalLocation"]
-                        break
-
-                if pl is None:
-                    # Project-level or directive finding with no physicalLocation (N39):
-                    # retain as a `<project>` finding (deviable via `files = ["<project>"]`).
-                    f_rel: str | None = "<project>"
-                    ln = 0
-                    col = 0
-                else:
-                    art_loc = pl.get("artifactLocation") if isinstance(pl.get("artifactLocation"), dict) else {}
-                    raw_uri = str(art_loc.get("uri") or "").strip()
-                    u_bid = art_loc.get("uriBaseId") if isinstance(art_loc.get("uriBaseId"), str) else None
-                    art_idx = art_loc.get("index")
-                    if not raw_uri and isinstance(art_idx, int) and not isinstance(art_idx, bool):
-                        # SARIF 2.1.0 lets `artifactLocation` identify its file solely via `index` into `run.artifacts` (N42).
-                        if 0 <= art_idx < len(run_artifacts) and isinstance(run_artifacts[art_idx], dict):
-                            a_loc = run_artifacts[art_idx].get("location")
-                            if isinstance(a_loc, dict):
-                                raw_uri = str(a_loc.get("uri") or "").strip()
-                                if isinstance(a_loc.get("uriBaseId"), str):
-                                    u_bid = a_loc["uriBaseId"]
-                    if not raw_uri:
-                        idx_desc = (
-                            f"artifactIndex={art_idx}"
-                            if isinstance(art_idx, int) and not isinstance(art_idx, bool)
-                            else "<missing artifactLocation.uri/index>"
+                locations = res.get("locations", [])
+                if not isinstance(locations, list) or not all(isinstance(loc, dict) for loc in locations):
+                    raise RuntimeError(f"{tool_label}: malformed SARIF locations")
+                # Cross-file rules can have multiple primary locations. A
+                # non-owned first location must not mask an owned one.
+                physical = [loc["physicalLocation"] for loc in locations if "physicalLocation" in loc]
+                if any(not isinstance(loc, dict) for loc in physical):
+                    raise RuntimeError(f"{tool_label}: malformed SARIF physicalLocation")
+                for pl in physical or [None]:
+                    if pl is None:
+                        # Project-level or directive finding with no physicalLocation (N39):
+                        # retain as a `<project>` finding (deviable via `files = ["<project>"]`).
+                        f_rel: str | None = "<project>"
+                        ln = 0
+                        col = 0
+                    else:
+                        art_loc = pl.get("artifactLocation") if isinstance(pl.get("artifactLocation"), dict) else {}
+                        raw_uri = str(art_loc.get("uri") or "").strip()
+                        u_bid = art_loc.get("uriBaseId") if isinstance(art_loc.get("uriBaseId"), str) else None
+                        art_idx = art_loc.get("index")
+                        if not raw_uri and isinstance(art_idx, int) and not isinstance(art_idx, bool):
+                            # SARIF 2.1.0 lets `artifactLocation` identify its file solely via `index` into `run.artifacts` (N42).
+                            if 0 <= art_idx < len(run_artifacts) and isinstance(run_artifacts[art_idx], dict):
+                                a_loc = run_artifacts[art_idx].get("location")
+                                if isinstance(a_loc, dict):
+                                    raw_uri = str(a_loc.get("uri") or "").strip()
+                                    if isinstance(a_loc.get("uriBaseId"), str):
+                                        u_bid = a_loc["uriBaseId"]
+                        if not raw_uri:
+                            idx_desc = (
+                                f"artifactIndex={art_idx}"
+                                if isinstance(art_idx, int) and not isinstance(art_idx, bool)
+                                else "<missing artifactLocation.uri/index>"
+                            )
+                            unmapped_results.append(f"{rule_id} @ {idx_desc}")
+                            continue
+                        f_rel = _resolve_external_uri(
+                            raw_uri, root=root, prefix_map=prefix_map, uri_base_ids=uri_base_ids, uri_base_id=u_bid
                         )
-                        unmapped_results.append(f"{rule_id} @ {idx_desc}")
+                        if f_rel is None:
+                            unmapped_results.append(f"{rule_id} @ {raw_uri}")
+                            continue
+                        if f_rel not in allowed_files:
+                            continue
+                        reg = pl.get("region") if isinstance(pl.get("region"), dict) else {}
+                        ln = int(reg.get("startLine") or 0)
+                        col = int(reg.get("startColumn") or 0)
+                    key = (f_rel, ln, col, rule_id, msg_text)
+                    if key in seen_keys:
                         continue
-                    f_rel = _resolve_external_uri(
-                        raw_uri, root=root, prefix_map=prefix_map, uri_base_ids=uri_base_ids, uri_base_id=u_bid
+                    seen_keys.add(key)
+                    findings.append(
+                        Finding(
+                            tool=tool_label,
+                            file=f_rel,
+                            line=ln,
+                            column=col,
+                            severity=sev,
+                            rule=rule_id,
+                            message=msg_text,
+                        )
                     )
-                    if f_rel is None:
-                        unmapped_results.append(f"{rule_id} @ {raw_uri}")
-                        continue
-                    if f_rel not in allowed_files:
-                        continue
-                    reg = pl.get("region") if isinstance(pl.get("region"), dict) else {}
-                    ln = int(reg.get("startLine") or 0)
-                    col = int(reg.get("startColumn") or 0)
-                key = (f_rel, ln, col, rule_id, msg_text)
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                findings.append(
-                    Finding(
-                        tool=tool_label,
-                        file=f_rel,
-                        line=ln,
-                        column=col,
-                        severity=sev,
-                        rule=rule_id,
-                        message=msg_text,
-                    )
-                )
-        if not tool_name or not tool_version:
-            raise RuntimeError(
-                f"{tool_label}: SARIF report must record non-empty tool.driver.name and tool.driver.version"
-            )
         if unmapped_results:
             raise RuntimeError(
                 f"{tool_label}: {len(unmapped_results)} finding(s) could not be mapped inside repository root "
@@ -1015,12 +1026,14 @@ def _parse_external_checker_payload(
 
     # Format B: SFWA structured JSON (`tool: {name, version}, findings: [...], analyzed_files: [...]`)
     if isinstance(payload.get("tool"), dict) and isinstance(payload.get("findings"), list):
-        tool_name = str(payload["tool"].get("name") or "").strip()
-        tool_version = str(payload["tool"].get("version") or "").strip()
-        if not tool_name or not tool_version:
+        name, version = payload["tool"].get("name"), payload["tool"].get("version")
+        if not all(isinstance(v, str) and v.strip() for v in (name, version)):
             raise RuntimeError(f"{tool_label}: JSON report must record non-empty tool.name and tool.version")
-        if payload.get("execution_successful") is False:
+        tool_name, tool_version = name.strip(), version.strip()
+        if payload.get("execution_successful", True) is not True:
             raise RuntimeError(f"{tool_label}: JSON report indicated execution_successful=false")
+        if not isinstance(payload.get("analyzed_files", []), list):
+            raise RuntimeError(f"{tool_label}: JSON analyzed_files must be an array")
         for raw_af in payload.get("analyzed_files") or []:
             if isinstance(raw_af, str) and raw_af.strip():
                 a_rel = _resolve_external_uri(raw_af, root=root, prefix_map=prefix_map)
@@ -1028,14 +1041,14 @@ def _parse_external_checker_payload(
                     analyzed_files.add(a_rel)
         for item in payload["findings"]:
             if not isinstance(item, dict):
-                continue
+                raise RuntimeError(f"{tool_label}: invalid JSON finding")
             sev = str(item.get("severity") or "warning").strip().lower()
             if sev == "none":
                 continue
             raw_f = str(item.get("file") or "").strip()
-            rule_id = str(item.get("rule") or "").strip()
-            if not rule_id:
-                continue
+            if not isinstance(item.get("rule"), str) or not item["rule"].strip():
+                raise RuntimeError(f"{tool_label}: missing JSON finding rule")
+            rule_id = item["rule"].strip()
             if not raw_f:
                 f_rel = "<project>"
                 ln = 0
@@ -1088,6 +1101,7 @@ def _run_external_checker(
     ccdb_path: Path,
     allowed_files: set[str],
     tool_label: str,
+    success_codes: tuple[int, ...] = (0,),
 ) -> tuple[bool, int, str, str | None, str | None, list[Finding], set[str]]:
     """Execute external MISRA checker and require parseable SARIF 2.1.0 / JSON output with tool & version (N7, N25)."""
     if not raw_cmd:
@@ -1103,8 +1117,8 @@ def _run_external_checker(
     if sarif_path.exists():
         try:
             sarif_path.unlink()
-        except OSError:
-            pass
+        except OSError as exc:
+            return False, 1, f"{tool_label}: cannot remove stale report: {exc}", None, None, [], set()
 
     subs = {
         "root": str(manifest.root.resolve()),
@@ -1112,9 +1126,15 @@ def _run_external_checker(
         "compile_commands": str(ccdb_path.resolve()),
         "sarif_out": str(sarif_path),
     }
-    cmd = [tok.format(**subs) for tok in raw_cmd]
-    res = subprocess.run(cmd, cwd=str(manifest.root), capture_output=True, text=True)
+    try:
+        cmd = [tok.format(**subs) for tok in raw_cmd]
+        res = subprocess.run(cmd, cwd=str(manifest.root), capture_output=True, text=True)
+    except (OSError, KeyError, ValueError, IndexError) as exc:
+        return False, 1, f"{tool_label}: cannot run checker: {exc}", None, None, [], set()
     raw_out = (res.stdout + "\n" + res.stderr).strip()
+    if res.returncode not in success_codes:
+        return (False, res.returncode, f"{tool_label}: unexpected exit {res.returncode}: {raw_out[:300]}",
+                None, None, [], set())
 
     # Load SARIF/JSON either from configured/default output path or from stdout.
     payload: Any = None
@@ -1148,7 +1168,7 @@ def _run_external_checker(
             tool_label=tool_label,
             prefix_map=manifest.misra.external_path_prefix_map,
         )
-    except RuntimeError as exc:
+    except (RuntimeError, TypeError, AttributeError, ValueError) as exc:
         return False, res.returncode or 1, str(exc), None, None, [], set()
 
     # Fail closed if the tool returned non-zero with 0 findings parsed (crashed after partial/empty report).
@@ -1452,9 +1472,26 @@ def check_misra_baseline(
     """
     if not baseline_path.is_file():
         return False, [f"MISRA ratchet baseline not found: {baseline_path}"], 0
-    base_data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    try:
+        base_data = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:
+        return False, [f"Cannot read MISRA baseline {baseline_path}: {exc}"], 0
+    if (not isinstance(base_data, dict) or base_data.get("schema_version") != 2
+            or not isinstance(base_data.get("findings"), dict)
+            or not isinstance(base_data.get("fingerprints"), dict)):
+        return False, ["Expected a schema 2 MISRA baseline with line fingerprints. Run misra --write-baseline."], 0
     base_findings: dict[str, dict[str, int]] = base_data.get("findings", {})
     base_fps: dict[str, dict[str, dict[str, int]]] = base_data.get("fingerprints", {})
+    for filename, rules in base_findings.items():
+        fingerprints = base_fps.get(filename)
+        if not isinstance(rules, dict) or not isinstance(fingerprints, dict):
+            return False, [f"Invalid MISRA baseline for {filename}"], 0
+        for rule, count in rules.items():
+            hits = fingerprints.get(rule)
+            if (type(count) is not int or count < 1 or not isinstance(hits, dict)
+                    or any(type(n) is not int or n < 1 for n in hits.values())
+                    or sum(hits.values()) != count):
+                return False, [f"Invalid MISRA baseline counts or fingerprints for {filename} [{rule}]"], 0
     cur_findings = _bucket_counts(undeviated)
     cur_fps = _finding_fingerprints(root, undeviated) if (root is not None and base_fps) else {}
 
@@ -1496,6 +1533,7 @@ def _build_compliance_summary(
     all_findings: list[Finding],
     undeviated: list[Finding],
     analyzers: dict[str, dict[str, Any]],
+    source_coverage_complete: bool,
 ) -> dict[str, Any]:
     def _tally(items: list[Finding]) -> dict[str, int]:
         counts = {
@@ -1537,12 +1575,14 @@ def _build_compliance_summary(
         "standard_cpp": manifest.misra.cpp_standard,
         "c_full_misra_claim": (
             manifest.misra.c_standard == "external-c2012"
+            and source_coverage_complete
             and bool(ext_c.get("sarif_parsed"))
             and bool(ext_c.get("tool_name"))
             and bool(ext_c.get("tool_version"))
         ),
         "cpp_full_misra_claim": (
             manifest.misra.cpp_standard == "external-cpp2023"
+            and source_coverage_complete
             and bool(ext_cpp.get("sarif_parsed"))
             and bool(ext_cpp.get("tool_name"))
             and bool(ext_cpp.get("tool_version"))
@@ -1564,6 +1604,7 @@ def _render_misra_md(report: dict[str, Any]) -> str:
         f"- **Timestamp (UTC):** `{report['timestamp_utc']}`",
         f"- **C standard:** `{report['c_standard']}` (cppcheck platform: `{report['cppcheck_platform']}`)",
         f"- **C++ profile:** `{report['cpp_standard']}`",
+        f"- **All project sources analyzed** {report['source_coverage_complete']}",
         "",
         "## Analyzer Completion",
         "",
@@ -1760,6 +1801,7 @@ def run_misra_check(
             ccdb_path=ccdb_path,
             allowed_files=allowed_files,
             tool_label="external-c2012",
+            success_codes=manifest.misra.external_c_success_codes,
         )
         analyzers["external_c"]["completed"] = ext_ok
         analyzers["external_c"]["returncode"] = ext_rc
@@ -1808,6 +1850,7 @@ def run_misra_check(
             ccdb_path=ccdb_path,
             allowed_files=allowed_files,
             tool_label="external-cpp2023",
+            success_codes=manifest.misra.external_cpp_success_codes,
         )
         analyzers["external_cpp"]["completed"] = ext_ok
         analyzers["external_cpp"]["returncode"] = ext_rc
@@ -1839,24 +1882,20 @@ def run_misra_check(
 
     all_findings.sort(key=lambda f: (f.file, f.line, f.column, f.rule, f.tool))
 
-    # Mapped-sources completeness check (M4, N6, N24, N25).
-    mapped_missing: list[str] = []
-    if manifest.misra.require_all_sources_analyzed:
-        if manifest.misra.c_standard != "none":
-            expected_c = sorted(
-                {rel for rel in allowed_files if Path(rel).suffix.lower() in C_SOURCE_EXTS} | expected_c_headers
-            )
-            for rel in expected_c:
-                if rel not in c_analyzed and rel not in mapped_missing:
-                    mapped_missing.append(rel)
-        if manifest.misra.cpp_standard != "none":
-            expected_cpp = sorted(
-                {rel for rel in allowed_files if Path(rel).suffix.lower() in CPP_SOURCE_EXTS} | expected_cpp_headers
-            )
-            for rel in expected_cpp:
-                if rel not in cpp_analyzed and rel not in mapped_missing:
-                    mapped_missing.append(rel)
-    if mapped_missing:
+    # A relaxed local gate must not erase missing inputs from the evidence.
+    missing: set[str] = set()
+    if manifest.misra.c_standard != "none":
+        expected_c = {p for p in allowed_files if Path(p).suffix.lower() in C_SOURCE_EXTS} | expected_c_headers
+        missing.update(expected_c - c_analyzed)
+    if manifest.misra.cpp_standard != "none":
+        expected_cpp = {p for p in allowed_files if Path(p).suffix.lower() in CPP_SOURCE_EXTS} | expected_cpp_headers
+        missing.update(expected_cpp - cpp_analyzed)
+    mapped_missing = sorted(missing)
+    source_coverage_complete = not missing and allowed_files.issubset(c_analyzed | cpp_analyzed)
+    for name, analyzed in (("external_c", c_analyzed), ("external_cpp", cpp_analyzed)):
+        if analyzers[name]["enabled"] and not analyzed:
+            source_coverage_complete = False
+    if mapped_missing and manifest.misra.require_all_sources_analyzed:
         errors.append(f"Project source/header file(s) missing from MISRA analysis: {mapped_missing}")
 
     # Apply documented deviations and track hit counts for stale-deviation detection.
@@ -1866,6 +1905,9 @@ def run_misra_check(
         matched_dev: Deviation | None = None
         for dev in deviations:
             if dev.matches(f.file, f.rule, f.line, f.message):
+                if f.tool == "external-c2012" and is_mandatory_misra_rule(f.rule):
+                    errors.append(f"Cannot deviate mandatory MISRA C rule {f.rule}")
+                    break
                 matched_dev = dev
                 dev_hits[dev.id] += 1
                 break
@@ -1895,7 +1937,10 @@ def run_misra_check(
         for err in errors:
             print(f"\nERROR: {err}", file=sys.stderr)
 
-    if write_baseline and not errors:
+    effective_mode = "strict" if strict_override else manifest.misra.mode
+    if write_baseline and effective_mode != "ratchet":
+        raise RuntimeError("--write-baseline requires MISRA ratchet mode")
+    if write_baseline and not errors and not (manifest.misra.fail_on_stale_deviations and stale_devs):
         if not manifest.misra.baseline:
             raise RuntimeError("Cannot --write-baseline: misra.baseline is not set in .sfwa-qa.toml")
         out_path = manifest.root / manifest.misra.baseline
@@ -1912,7 +1957,6 @@ def run_misra_check(
             print(f"  - {d.id} ({d.rule} on {list(d.files)}): remove or set allow_unused = true", file=sys.stderr)
         exit_code = 1
 
-    effective_mode = "strict" if strict_override else manifest.misra.mode
     if effective_mode == "strict":
         if undeviated:
             proj_cnt = sum(1 for f in undeviated if f.file == "<project>")
@@ -1983,6 +2027,7 @@ def run_misra_check(
         "cppcheck_platform": resolved_platform,
         "analyzers": analyzers,
         "mapped_sources_missing": mapped_missing,
+        "source_coverage_complete": source_coverage_complete,
         "total_findings": len(all_findings),
         "deviated_count": deviated_total,
         "undeviated_count": len(undeviated),
@@ -1998,7 +2043,8 @@ def run_misra_check(
             for d in deviations
         ],
         "compliance_summary": _build_compliance_summary(
-            manifest, all_findings=all_findings, undeviated=undeviated, analyzers=analyzers
+            manifest, all_findings=all_findings, undeviated=undeviated, analyzers=analyzers,
+            source_coverage_complete=source_coverage_complete and exit_code == 0 and effective_mode == "strict",
         ),
         "errors": errors,
         "findings": [
@@ -2014,7 +2060,8 @@ def run_misra_check(
             for f in undeviated
         ],
     }
+    stamp(manifest, "misra", report)
     (odir / "misra.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (odir / "misra.md").write_text(_render_misra_md(report), encoding="utf-8")
 
-    return exit_code
+    return evaluate("misra", report).exit_code
