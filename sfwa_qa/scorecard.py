@@ -11,76 +11,12 @@ from pathlib import Path
 from typing import Any
 
 from . import CONFIGS_DIR
-from .coverage import commits_match, get_git_commit
+from .coverage import is_git_dirty
+from .evidence import (State, VerificationPlan, coupling_matches, coverage_counts, evaluate, file_digest, git_head,
+                       matrix_gaps, read_report, stamp)
+from .package_verify import verify_directory
 from .manifest import Manifest, ManifestError
-from .trace import TraceLink, _build_passed_svr_index, _link_matches_passed_svr
-
-
-def _load_json_if_exists(path: Path | None) -> dict[str, Any] | None:
-    if path is None or not path.is_file():
-        return None
-    try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
-def _verify_provenance(
-    head_commit: str | None,
-    artifacts: dict[str, dict[str, Any] | None],
-    *,
-    require_git_commit: bool = False,
-) -> list[str]:
-    """Verify every loaded evidence artifact matches current HEAD, is not dirty, and agrees on revision (N17)."""
-    violations: list[str] = []
-    observed_commits: dict[str, str] = {}
-    missing_commits: list[str] = []
-
-    if require_git_commit and head_commit is None:
-        violations.append(
-            "Repository git HEAD commit could not be determined (--require-git-commit / CI provenance check)."
-        )
-
-    for label, doc in artifacts.items():
-        if doc is None:
-            continue
-        if label == "svr.json" and doc.get("provenance_mode") == "imported_reused_with_justification":
-            continue
-        if doc.get("git_dirty") is True:
-            violations.append(
-                f"Dirty working-tree evidence rejected: {label} was generated with git_dirty=true "
-                "(commit tracked changes and re-run verification)."
-            )
-        ev_commit = doc.get("git_commit")
-        if head_commit is not None:
-            if not commits_match(head_commit, ev_commit):
-                violations.append(
-                    f"Evidence provenance mismatch: {label} recorded git_commit={ev_commit!r}, expected HEAD={head_commit!r}"
-                )
-        elif require_git_commit and not (isinstance(ev_commit, str) and ev_commit.strip()):
-            violations.append(
-                f"Evidence provenance missing: {label} recorded no git_commit (required by --require-git-commit)."
-            )
-        if isinstance(ev_commit, str) and ev_commit.strip():
-            observed_commits[label] = ev_commit.strip()
-        elif "git_commit" in doc:
-            missing_commits.append(label)
-
-    if head_commit is None and observed_commits:
-        if missing_commits:
-            violations.append(
-                f"Cross-artifact provenance gap: {missing_commits} lacked git_commit while "
-                f"{sorted(observed_commits)} recorded revisions."
-            )
-        if len(observed_commits) >= 2:
-            items = list(observed_commits.items())
-            ref_label, ref_commit = items[0]
-            for other_label, other_commit in items[1:]:
-                if not commits_match(ref_commit, other_commit):
-                    violations.append(
-                        f"Cross-artifact revision mismatch: {ref_label} ({ref_commit}) vs {other_label} ({other_commit})"
-                    )
-    return violations
+from .trace import _build_passed_svr_index, requirement_svr_verified
 
 
 def _rtm_level_svr_verified(rtm: dict[str, Any], svr: dict[str, Any], level: str) -> tuple[int, int]:
@@ -94,27 +30,7 @@ def _rtm_level_svr_verified(rtm: dict[str, Any], svr: dict[str, Any], level: str
         if "test" not in (req.get("verification") or []):
             continue
         required += 1
-        if req.get("svr_verified") is True:
-            verified += 1
-            continue
-        if req.get("svr_verified") is False:
-            continue
-        # Evaluate RTM test links directly against passed SVR test cases.
-        vlinks = req.get("verifies") or []
-        matched = False
-        for v in vlinks:
-            lk = TraceLink(
-                file=str(v.get("file", "")),
-                line=int(v.get("line", 0)),
-                req_id=str(req.get("id", "")),
-                kind="verifies",
-                test_types=tuple(v.get("test_types") or ()),
-                test_case=v.get("test_case"),
-            )
-            if _link_matches_passed_svr(lk, svr_index):
-                matched = True
-                break
-        if matched:
+        if requirement_svr_verified(req, svr_index):
             verified += 1
     return verified, required
 
@@ -143,6 +59,7 @@ def _evaluate_objective(
     rtm: dict[str, Any] | None,
     svr: dict[str, Any] | None,
     target_svr: dict[str, Any] | None,
+    embedded: dict[str, Any] | None,
     resources: dict[str, Any] | None,
     coupling: dict[str, Any] | None,
     do332: dict[str, Any] | None,
@@ -197,12 +114,11 @@ def _evaluate_objective(
     if key == "embedded_build":
         if not manifest.embedded.enabled:
             return "MISSING", "Enable `[embedded]` in `.sfwa-qa.toml`"
-        has_res = resources is not None and not resources.get("budget_violations")
-        has_tgt = target_svr is not None and target_svr.get("status") == "PASS"
-        if has_res or has_tgt:
-            ev = " + ".join(p for p, ok in (("`resources.json`", has_res), ("`target_svr.json`", has_tgt)) if ok)
-            return "PARTIAL", f"Upstream `{manifest.embedded.name}` cross-compile verified ({ev}); final flight link owned by integrator"
-        return "MISSING", "Run `sfwa-qa resources` and/or `sfwa-qa target-test` to attach live embedded build evidence"
+        if embedded and embedded.get("status") == "PASS":
+            return "PARTIAL", f"Upstream `{manifest.embedded.name}` build and configured symbol checks passed. Final link belongs to the integrator"
+        if not manifest.embedded.forbidden_profiles and not manifest.embedded.extra_forbidden_symbols and resources:
+            return "PARTIAL", "Embedded build measured by `resources.json`. Final link belongs to the integrator"
+        return "MISSING", "Run `sfwa-qa embedded` and supply `--embedded-dir` for the configured symbol checks"
 
     if key in ("requirements_hlr", "requirements_hlr_verifiable"):
         if rtm is not None and rtm["summary"]["violation_count"] == 0 and rtm["summary"]["hlr_count"] > 0:
@@ -236,9 +152,12 @@ def _evaluate_objective(
             s = rtm["summary"]
             tracked = int(s.get("tracked_source_files", s.get("compiled_source_files", 0)))
             traced = int(s.get("traced_source_files", 0))
-            if tracked > 0 and traced == tracked:
+            llrs = {r["id"] for r in rtm.get("requirements", []) if r.get("level") == "LLR"}
+            backward = rtm.get("backward_sources", {})
+            linked = sum(bool(llrs.intersection(backward.get(path, []))) for path in rtm.get("tracked_sources", []))
+            if tracked > 0 and traced == tracked and linked == tracked:
                 return "PREQUALIFIED", f"`rtm.json`: {traced}/{tracked} source/header file(s) traced, 0 violations"
-            return "MISSING", f"`rtm.json` reports {traced}/{tracked} traced sources (zero denominator or incomplete)"
+            return "MISSING", f"`rtm.json` reports {linked}/{tracked} sources linked to LLRs (zero denominator or incomplete)"
         return "MISSING", "Run `sfwa-qa trace` and resolve source traceability gaps"
 
     if key == "misra":
@@ -256,6 +175,8 @@ def _evaluate_objective(
                 f"Live `misra.json` FAILED (undeviated={misra_res.get('undeviated_count')}, "
                 f"missing_sources={len(misra_res.get('mapped_sources_missing') or [])})",
             )
+        if misra_res.get("source_coverage_complete") is not True:
+            return "PARTIAL", "Analysis did not demonstrate complete source coverage. Check standards marked not checked and analyzer inventories"
         if misra_res.get("mode") != "strict":
             return (
                 "PARTIAL",
@@ -317,7 +238,7 @@ def _evaluate_objective(
 
     if key == "resources_and_do332":
         parts: list[str] = []
-        has_res = resources is not None and not resources.get("budget_violations")
+        has_res = resources is not None and resources.get("measurement_verified") is True and not resources.get("budget_violations")
         has_d3 = do332 is not None and not do332.get("violations")
         if has_res:
             ss = resources["stack_summary"]
@@ -343,31 +264,18 @@ def _evaluate_objective(
             and svr.get("summary", {}).get("overall_status") == "PASS"
             and int(svr.get("summary", {}).get("passed", 0)) > 0
         )
-        has_tgt = target_svr is not None and target_svr.get("status") == "PASS"
+        has_tgt = (target_svr is not None and target_svr.get("status") == "PASS"
+                   and target_svr.get("measurement_verified") is True)
+        if has_tgt:
+            runner = "QEMU" if target_svr["mode"] == "qemu_cortex_m" else "Custom runner"
+            target_info = f"{runner} `{target_svr['cpu']}` PASS (stack HWM={target_svr['stack_hwm_bytes']} B)"
+            if key == "target_test":
+                return "PARTIAL", f"{target_info}. Flight hardware verification belongs to the integrator"
+            if has_svr:
+                return ("PARTIAL", f"Host SVR PASS ({svr['summary']['passed']}/{svr['summary']['total']}) + "
+                        f"{target_info}. Flight hardware verification belongs to the integrator")
         if key == "target_test":
-            if has_tgt:
-                hwm_part = (
-                    f", stack HWM={target_svr['stack_hwm_bytes']} B"
-                    if target_svr.get("stack_hwm_bytes") is not None
-                    else ""
-                )
-                return (
-                    "PARTIAL",
-                    f"QEMU `{target_svr['cpu']}` PASS (`DIV_0_TRP={target_svr.get('trap_div_zero', True)}`, "
-                    f"`UNALIGN_TRP={target_svr['trap_unaligned']}`{hwm_part}); flight HW run owned by integrator",
-                )
-            return "MISSING", "Run `sfwa-qa target-test` and pass `--target-svr-dir`"
-        if has_tgt and has_svr:
-            hwm_part = (
-                f", stack HWM={target_svr['stack_hwm_bytes']} B"
-                if target_svr.get("stack_hwm_bytes") is not None
-                else ""
-            )
-            return (
-                "PARTIAL",
-                f"Host SVR PASS ({svr['summary']['passed']}/{svr['summary']['total']}) + "
-                f"QEMU `{target_svr['cpu']}` PASS ({hwm_part.lstrip(', ') or 'ok'}); flight HW run by integrator",
-            )
+            return "MISSING", "Attach verified target measurements with `--target-svr-dir`"
         if has_svr:
             return (
                 "PARTIAL",
@@ -377,22 +285,13 @@ def _evaluate_objective(
 
     if key in ("robustness_tests_hlr", "robustness_tests_llr"):
         target_level = "HLR" if key == "robustness_tests_hlr" else "LLR"
-        svr_ok = svr is None or (
-            svr.get("summary", {}).get("overall_status") == "PASS"
-            and int(svr.get("summary", {}).get("passed", 0)) > 0
-        )
-        if rtm is not None and rtm["summary"]["violation_count"] == 0 and svr_ok:
-            rob = sum(
-                1
-                for r in rtm["requirements"]
-                if r.get("level") == target_level
-                and any("robustness" in v["test_types"] for v in r["verifies"])
-            )
-            if rob > 0:
-                return (
-                    "PARTIAL",
-                    f"{rob} {target_level}(s) linked to `[robustness]` tests in `rtm.json`; target HW execution by integrator",
-                )
+        if rtm and svr and svr["summary"]["overall_status"] == "PASS" and not rtm["summary"]["violation_count"]:
+            index = _build_passed_svr_index(svr)
+            relevant = [r for r in rtm["requirements"] if r["level"] == target_level and "test" in r["verification"]]
+            passed = sum(requirement_svr_verified(dict(r, required_test_types=["robustness"]), index)
+                         for r in relevant)
+            if passed and passed == len(relevant):
+                return "PARTIAL", f"{passed} {target_level} requirements linked to passed robustness tests"
         return "MISSING", f"Tag {target_level} robustness tests with `@verifies REQ-... [robustness]` and run `sfwa-qa trace`"
 
     if key == "svr_results":
@@ -468,10 +367,11 @@ def _evaluate_objective(
         metric = {"coverage_mcdc": "mcdc", "coverage_branch": "branches", "coverage_region": "regions"}[key]
         if metric == "regions" and cov_tc == "gcc":
             metric = "lines"
-        pcfg = cov_res.get("configs", {}).get(cov_res.get("primary_config", "default"), {})
-        m = pcfg.get("totals", {}).get(metric, {})
-        cnt = int(m.get("count", 0))
-        missed = int(m.get("missed", 0))
+        gaps = matrix_gaps(manifest, cov_res)
+        if gaps:
+            return "MISSING", ", ".join(gaps)
+        covered, cnt = coverage_counts(cov_res, metric)
+        missed = cnt - covered
         if metric == "mcdc" and not cov_res.get("mcdc_enabled", True):
             return "MISSING", "MC/DC instrumentation was disabled in live `coverage_result.json`"
         if cnt == 0:
@@ -489,14 +389,16 @@ def _evaluate_objective(
             )
             return (
                 "PARTIAL",
-                f"Live host {tc_disp} {metric} = 100.00% ({m['covered']}/{cnt}, 0 missed{deact_note}); "
+                f"Live host {tc_disp} {metric} = 100.00% ({covered}/{cnt}, 0 missed{deact_note}); "
                 "target execution + DO-330 TQL-5 or manual review by integrator",
             )
-        raw_pct = min(99.9999, 100.0 * int(m.get("covered", 0)) / cnt)
-        return "MISSING", f"Live host {tc_disp} {metric} = {m.get('covered', 0)}/{cnt} ({raw_pct:.4f}%, missed={missed})"
+        raw_pct = min(99.9999, 100.0 * covered / cnt)
+        return "MISSING", f"Live host {tc_disp} {metric} = {covered}/{cnt} ({raw_pct:.4f}%, missed={missed})"
 
     if key == "coupling":
         if coupling is not None and not coupling.get("violations"):
+            if matrix_gaps(manifest, coupling):
+                return "MISSING", "Coupling evidence must cover all configurations"
             s = coupling["summary"]
             if s.get("dynamic_coverage_attached") and s["covered_control_edges"] == s["control_edge_count"]:
                 return (
@@ -509,7 +411,9 @@ def _evaluate_objective(
         return "MISSING", "Run `sfwa-qa coupling --coverage-dir ...` and pass `--coupling-dir`"
 
     if key == "sci_items":
-        if sci is not None:
+        if sci and sci["items"].get("tests") and sci["items"].get("build_and_qa") and (
+            not manifest.trace.enabled or sci["items"].get("specifications")
+        ):
             return "PREQUALIFIED", f"QDP `SCI.json` ({len(sci['items']['sources'])} sources + specs/tests/build SHA-256 indexed)"
         return "MISSING", "Run `sfwa-qa release-pack` and pass `--qdp-dir` to attach `SCI.json`"
 
@@ -524,13 +428,13 @@ def _evaluate_objective(
         return "MISSING", "Run `sfwa-qa release-pack` and pass `--qdp-dir` to assemble verifiable QDP archive"
 
     if key == "opr_snapshot":
-        if opr is not None:
+        if opr and opr.get("source") != "offline-not-queried" and isinstance(opr.get("open_count"), int):
             return (
                 "PARTIAL",
                 f"QDP `OPR.json` snapshot captured ({opr.get('open_count', 0)} open problem report(s)); "
                 "formal CCB/airworthiness disposition owned by integrator",
             )
-        return "MISSING", "Run `sfwa-qa release-pack` and pass `--qdp-dir` to attach `OPR.json`"
+        return "MISSING", "Supply an OPR export via `release-pack --opr-file` or query GitHub issues"
 
     return "MISSING", "No evidence mapped"
 
@@ -596,6 +500,7 @@ def run_scorecard(
     trace_dir: Path | None = None,
     svr_dir: Path | None = None,
     target_svr_dir: Path | None = None,
+    embedded_dir: Path | None = None,
     resources_dir: Path | None = None,
     coupling_dir: Path | None = None,
     do332_dir: Path | None = None,
@@ -603,6 +508,10 @@ def run_scorecard(
     fail_on_missing: bool = False,
     require_git_commit: bool = False,
 ) -> int:
+    plan = VerificationPlan.from_manifest(manifest)
+    if "scorecard" not in plan.enabled:
+        print("[SCORECARD] SKIPPED (disabled by manifest)")
+        return 0
     eff_dal = (dal or manifest.scorecard.default_dal).upper()
     if eff_dal not in ("A", "B", "C", "D"):
         raise ManifestError(f"Invalid DAL {eff_dal!r} (expected A, B, C, or D)")
@@ -611,35 +520,68 @@ def run_scorecard(
     catalog = tomllib.loads(catalog_path.read_text(encoding="utf-8"))
     objectives = catalog.get("objective", [])
 
-    head_commit = get_git_commit(manifest.root)
-    cov_res = _load_json_if_exists((coverage_dir / "coverage_result.json") if coverage_dir else None)
-    misra_res = _load_json_if_exists((misra_dir / "misra.json") if misra_dir else None)
-    rtm = _load_json_if_exists((trace_dir / "rtm.json") if trace_dir else None)
-    svr = _load_json_if_exists((svr_dir / "svr.json") if svr_dir else None)
-    target_svr = _load_json_if_exists((target_svr_dir / "target_svr.json") if target_svr_dir else None)
-    resources = _load_json_if_exists((resources_dir / "resources.json") if resources_dir else None)
-    coupling = _load_json_if_exists((coupling_dir / "coupling.json") if coupling_dir else None)
-    do332 = _load_json_if_exists((do332_dir / "do332.json") if do332_dir else None)
-    sci = _load_json_if_exists((qdp_dir / "SCI.json") if qdp_dir else None)
-    opr = _load_json_if_exists((qdp_dir / "OPR.json") if qdp_dir else None)
+    head_commit = git_head(manifest.root)
+    provenance_violations: list[str] = []
+    if require_git_commit and is_git_dirty(manifest.root):
+        provenance_violations.append("Strict scorecard requires a clean working tree")
+    if require_git_commit and not head_commit:
+        provenance_violations.append("No Git revision available for strict scorecard")
+    if qdp_dir is not None:
+        verify_directory(qdp_dir, manifest, strict=require_git_commit)
+    gate_states = {}
+    bindings = {}
 
-    provenance_violations = _verify_provenance(
-        head_commit,
-        {
-            "coverage_result.json": cov_res,
-            "misra.json": misra_res,
-            "rtm.json": rtm,
-            "svr.json": svr,
-            "target_svr.json": target_svr,
-            "resources.json": resources,
-            "coupling.json": coupling,
-            "do332.json": do332,
-            "SCI.json": sci,
-            "OPR.json": opr if (opr is not None and "git_commit" in opr) else None,
-        },
-        require_git_commit=require_git_commit,
-    )
+    def load(kind: str, directory: Path | None, name: str) -> dict | None:
+        if directory is None:
+            return None
+        path = directory / name
+        doc = read_report(path)
+        verdict = evaluate(kind, doc, manifest=manifest, head=head_commit, strict=require_git_commit)
+        gate_states[kind] = verdict.state
+        bindings[kind] = file_digest(path)
+        if verdict.passed:
+            if not doc.get("evidence"):
+                gate_states[kind] = State.INCOMPLETE
+                provenance_violations.append(f"{kind}: missing evidence record. Re-run this gate with v0.4")
+                return None
+            return doc
+        if verdict.diagnostic_only:
+            return None
+        if verdict.state == State.FAIL and kind == "coverage":
+            return dict(doc, status="FAIL")  # Keep diagnostics for failed coverage objectives.
+        if verdict.state != State.FAIL:
+            provenance_violations.extend(verdict.reasons)
+        return None
 
+    cov_res = load("coverage", coverage_dir, "coverage_result.json")
+    misra_res = load("misra", misra_dir, "misra.json")
+    rtm = load("trace", trace_dir, "rtm.json")
+    svr = load("svr", svr_dir, "svr.json")
+    target_svr = load("target_test", target_svr_dir, "target_svr.json")
+    embedded = load("embedded", embedded_dir, "embedded.json")
+    resources = load("resources", resources_dir, "resources.json")
+    coupling = load("coupling", coupling_dir, "coupling.json")
+    do332 = load("do332", do332_dir, "do332.json")
+    sci = load("sci", qdp_dir, "SCI.json")
+    opr = load("opr", qdp_dir, "OPR.json")
+    if cov_res and cov_res.get("status") == "PASS":
+        if do332 and do332.get("coverage_result_sha256") != bindings["coverage"]:
+            provenance_violations.append("DO-332/coverage digest mismatch. Re-run do332 with --coverage-dir")
+            do332 = None
+        if coupling and coupling["summary"].get("dynamic_coverage_attached") and not coupling_matches(coupling, cov_res):
+            provenance_violations.append("Coupling/coverage digest mismatch. Check the selected exports")
+            coupling = None
+    if rtm and svr and rtm.get("svr_sha256") != bindings["svr"]:
+        provenance_violations.append("RTM/SVR digest mismatch. Re-run trace against the supplied SVR")
+        rtm = None
+    if require_git_commit and svr:
+        gaps = matrix_gaps(manifest, svr, host=True)
+        if gaps:
+            provenance_violations.extend(gaps)
+            svr = None
+
+    for kind in sorted(plan.enabled - {"scorecard"}):
+        gate_states.setdefault(kind, State.INCOMPLETE)
     rows: list[dict[str, Any]] = []
     counts: Counter[str] = Counter()
     indep_count = 0
@@ -654,6 +596,7 @@ def run_scorecard(
             rtm=rtm,
             svr=svr,
             target_svr=target_svr,
+            embedded=embedded,
             resources=resources,
             coupling=coupling,
             do332=do332,
@@ -686,6 +629,11 @@ def run_scorecard(
         "catalog_total_objectives": len(objectives),
         "dal": eff_dal,
         "git_commit": head_commit,
+        "git_dirty": is_git_dirty(manifest.root),
+        "status": ("FAIL" if provenance_violations or State.FAIL in gate_states.values()
+                   else "INCOMPLETE" if counts["MISSING"] else "PASS"),
+        "gate_states": gate_states,
+        "report_sha256": bindings,
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "applicable_count": applicable,
         "independence_count": indep_count,
@@ -696,6 +644,7 @@ def run_scorecard(
 
     odir = (out_dir or (manifest.root / "build-scorecard")).resolve()
     odir.mkdir(parents=True, exist_ok=True)
+    stamp(manifest, "scorecard", sc)
     stem = f"scorecard_dal_{eff_dal}"
     (odir / f"{stem}.json").write_text(json.dumps(sc, indent=2) + "\n", encoding="utf-8")
     (odir / f"{stem}.md").write_text(_render_scorecard_markdown(sc), encoding="utf-8")
@@ -714,7 +663,7 @@ def run_scorecard(
             print(f"  - {pv}", file=sys.stderr)
         return 1
 
-    if fail_on_missing and counts["MISSING"] > 0:
+    if fail_on_missing and (counts["MISSING"] > 0 or sc["status"] == "FAIL"):
         print(f"ERROR: {counts['MISSING']} pre-qualifiable DO-178C DAL {eff_dal} objective(s) are MISSING.", file=sys.stderr)
         return 1
     return 0

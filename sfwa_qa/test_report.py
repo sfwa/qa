@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
+import math
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -19,17 +20,12 @@ from .coverage import (
     _resolve_ctest_executable,
     commits_match,
     get_git_commit,
+    parse_cmake_cache,
     probe_tool_version,
 )
+from .evidence import file_digest as sha256_file
+from .evidence import git_head, input_inventory, read_report, stamp
 from .manifest import Manifest
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def is_git_dirty(root: Path) -> bool | None:
@@ -78,19 +74,24 @@ def _discover_ctest_test_to_binary(ctest_bin: str, build_dir: Path, ctest_regex:
 
 def parse_junit_xml(xml_path: Path) -> list[dict[str, Any]]:
     """Parse standard JUnit XML (CTest `--output-junit` or GoogleTest `--gtest_output=xml`)."""
-    tree = ET.parse(xml_path)
+    try:
+        tree = ET.parse(xml_path)
+    except ET.ParseError as exc:
+        raise RuntimeError(f"Invalid JUnit XML in {xml_path}: {exc}") from exc
     root = tree.getroot()
     cases: list[dict[str, Any]] = []
 
     for tc in root.iter("testcase"):
         name = tc.attrib.get("name", "")
         classname = tc.attrib.get("classname", "")
-        raw_status = tc.attrib.get("status", "")
+        raw_status = tc.attrib.get("status", "").strip().lower()
         try:
             time_s = float(tc.attrib.get("time", "0") or "0")
         except ValueError:
             time_s = 0.0
 
+        if not math.isfinite(time_s) or time_s < 0:
+            time_s = 0.0
         failure_el = tc.find("failure")
         error_el = tc.find("error")
         skipped_el = tc.find("skipped")
@@ -102,11 +103,14 @@ def parse_junit_xml(xml_path: Path) -> list[dict[str, Any]]:
         elif error_el is not None:
             status = "error"
             failure_msg = (error_el.attrib.get("message") or (error_el.text or "")).strip() or "error"
-        elif skipped_el is not None or raw_status.lower() in ("notrun", "disabled", "skipped"):
+        elif skipped_el is not None or raw_status in ("notrun", "disabled", "skipped"):
             status = "skipped"
-        elif raw_status.lower() in ("fail", "failed"):
+        elif raw_status in ("fail", "failed"):
             status = "failed"
             failure_msg = "failed"
+        elif not name.strip() or raw_status not in ("", "pass", "passed", "run", "success"):
+            status = "error"
+            failure_msg = f"Missing case name or unsupported JUnit status {raw_status!r}"
         else:
             status = "passed"
 
@@ -153,6 +157,17 @@ def render_svr_markdown(svr: dict[str, Any]) -> str:
             lines.append(f"  - {err}")
     lines.append("")
 
+    if svr.get("matrix"):
+        lines.extend(["## Host matrix", "", "| Platform | Configuration | Result | Passed / total | Report |",
+                      "| --- | --- | --- | ---: | --- |"])
+        for row in svr["matrix"]:
+            counts = row["summary"]
+            lines.append(
+                f"| `{row['platform']}` | `{row['name']}` | {counts['overall_status']} "
+                f"| {counts['passed']}/{counts['total']} | [SVR]({row['path']}) |"
+            )
+        lines.append("")
+
     if svr["test_binaries"]:
         lines.append("## Verified Test Binaries (SHA-256)")
         lines.append("")
@@ -178,6 +193,85 @@ def render_svr_markdown(svr: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _validate_provenance(prov: dict[str, Any], manifest: Manifest, junit_sha256: str) -> list[str]:
+    """Reject invalid evidence before trusting any case or per-binary associations."""
+    errors = []
+    if type(prov.get("schema_version")) is not int or prov["schema_version"] != 1:
+        errors.append("Invalid JUnit provenance schema")
+    if prov.get("project") != manifest.project.name:
+        errors.append("JUnit provenance project mismatch")
+    if prov.get("junit_sha256") != junit_sha256:
+        errors.append("JUnit XML SHA-256 mismatch")
+    commit = prov.get("git_commit")
+    if not isinstance(commit, str) or not re.fullmatch("[a-f0-9]{7,64}", commit):
+        errors.append("Missing or invalid JUnit source revision")
+    if prov.get("git_dirty") is not False:
+        errors.append("JUnit provenance requires a clean source tree")
+    for key in ("timestamp_utc", "host_platform", "compiler", "build_type"):
+        if not isinstance(prov.get(key), str) or not prov[key].strip():
+            errors.append(f"Missing or invalid JUnit provenance field: {key}")
+    args = prov.get("cmake_args")
+    if not isinstance(args, list) or not all(isinstance(arg, str) for arg in args):
+        errors.append("Invalid JUnit cmake_args")
+    binaries = prov.get("test_binaries")
+    if not isinstance(binaries, list) or not all(
+        isinstance(b, dict) and isinstance(b.get("name"), str) and b["name"].strip()
+        and isinstance(b.get("sha256"), str) and re.fullmatch("[a-f0-9]{64}", b["sha256"])
+        for b in binaries
+    ):
+        errors.append("Invalid JUnit test binary inventory")
+    if "test_rc" in prov and (type(prov["test_rc"]) is not int or prov["test_rc"] != 0):
+        errors.append("JUnit was generated by an unsuccessful test command")
+    if not isinstance(prov.get("matrix_name", "default"), str):
+        errors.append("Invalid JUnit host matrix name")
+    if prov.get("ctest_regex") is not None and not isinstance(prov["ctest_regex"], str):
+        errors.append("Invalid JUnit test selection")
+    targets = prov.get("build_targets", [])
+    if not isinstance(targets, list) or not all(isinstance(t, str) for t in targets):
+        errors.append("Invalid JUnit build target list")
+    mapping = prov.get("test_to_binary", {})
+    if not isinstance(mapping, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and v for k, v in mapping.items()
+    ):
+        errors.append("Invalid JUnit binary attribution")
+    if "revision" in prov:
+        rev = prov["revision"]
+        if not isinstance(rev, str) or not re.fullmatch("[a-f0-9]{40}|[a-f0-9]{64}", rev) or not rev.startswith(str(commit)):
+            errors.append("Invalid full JUnit source revision")
+    if "inputs" in prov and (not isinstance(prov["inputs"], dict) or not all(
+        isinstance(v, str) and re.fullmatch("[a-f0-9]{64}", v) for v in prov["inputs"].values()
+    )):
+        errors.append("Invalid JUnit input inventory")
+    return errors
+
+
+def invalidate_svr(odir: Path, *, keep_junit: bool = False) -> None:
+    """Retire the last result before a rerun can fail during configure, build or CTest."""
+    path = odir / "svr.json"
+    if not path.is_file():
+        return
+    try:
+        previous = read_report(path)
+    except RuntimeError:
+        return  # Invalid JSON cannot earn execution credit.
+    if previous.get("schema_version") != 2 or "test_cases" not in previous:
+        return
+    path.unlink()
+    (odir / "svr.md").unlink(missing_ok=True)
+    if not keep_junit:
+        for name, key in (("junit.xml", "junit_sha256"), ("junit.provenance.json", "provenance_sha256")):
+            member = odir / name
+            if member.is_file() and previous.get(key) == sha256_file(member):
+                member.unlink()
+
+
+def write_svr(manifest: Manifest, odir: Path, svr: dict[str, Any], *,
+              inputs: dict[str, str] | None = None, revision: str | None = None) -> None:
+    stamp(manifest, "svr", svr, inputs=inputs, revision=revision)
+    (odir / "svr.json").write_text(json.dumps(svr, indent=2) + "\n", encoding="utf-8")
+    (odir / "svr.md").write_text(render_svr_markdown(svr), encoding="utf-8")
+
+
 def run_test_report(
     manifest: Manifest,
     *,
@@ -194,11 +288,16 @@ def run_test_report(
     build_type: str = "Debug",
     extra_cmake_args: list[str] | None = None,
     ctest_regex: str | None = None,
+    build_targets: tuple[str, ...] = (),
+    matrix_name: str | None = None,
 ) -> int:
     bdir = (build_dir or (manifest.root / "build-svr")).resolve()
     odir = (out_dir or (bdir / "svr")).resolve()
     odir.mkdir(parents=True, exist_ok=True)
+    invalidate_svr(odir, keep_junit=from_junit is not None)
 
+    reuse_justification = (reuse_justification or "").strip() or None
+    allow_skipped_reason = (allow_skipped_reason or "").strip() or None
     current_commit = get_git_commit(manifest.root)
     current_dirty = is_git_dirty(manifest.root)
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -214,47 +313,45 @@ def run_test_report(
     exec_timestamp = now_utc
     eff_build_type = build_type
     junit_sha256: str | None = None
+    provenance_sha256: str | None = None
 
     if from_junit is not None:
+        # An import must never inherit the machine, revision or time of the importer.
+        provenance_mode = "imported_unverified"
+        tested_commit = tested_dirty = revision = None
+        inputs: dict[str, str] = {}
+        compiler_ver = exec_timestamp = host_plat = eff_build_type = "unknown"
+        used_cmake_args = []
         junit_path = from_junit.resolve()
         if not junit_path.is_file():
             raise RuntimeError(f"JUnit XML file not found: {junit_path}")
         junit_sha256 = sha256_file(junit_path)
-        compiler_ver = "unknown"
         test_rc = 0
-
         prov_path = provenance.resolve() if provenance is not None else junit_path.with_suffix(".provenance.json")
-        if provenance is not None and not prov_path.is_file():
-            provenance_errors.append(f"Specified provenance file not found: {prov_path}")
-            tested_commit = None
-            tested_dirty = None
-            provenance_mode = "imported_unverified"
-        elif prov_path.is_file():
-            try:
-                prov = json.loads(prov_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError) as exc:
-                provenance_errors.append(f"Failed to parse provenance sidecar {prov_path}: {exc}")
-                prov = None
-            if isinstance(prov, dict):
-                expected_sha = prov.get("junit_sha256")
-                if not expected_sha or expected_sha != junit_sha256:
-                    provenance_errors.append(
-                        f"JUnit XML SHA-256 mismatch against {prov_path.name} "
-                        f"(expected {expected_sha}, got {junit_sha256})"
-                    )
-                tested_commit = prov.get("git_commit")
-                tested_dirty = prov.get("git_dirty")
-                exec_timestamp = str(prov.get("timestamp_utc") or now_utc)
-                host_plat = str(prov.get("host_platform") or host_plat)
-                compiler_ver = str(prov.get("compiler") or "unknown")
-                eff_build_type = str(prov.get("build_type") or build_type)
-                used_cmake_args = list(prov.get("cmake_args") or [])
-                binaries_info = list(prov.get("test_binaries") or [])
-                raw_t2b = prov.get("test_to_binary")
-                if isinstance(raw_t2b, dict):
-                    test_to_bin = {str(k): str(v) for k, v in raw_t2b.items()}
-
-                if current_commit is not None and not commits_match(current_commit, tested_commit):
+        try:
+            prov = read_report(prov_path)
+            provenance_sha256 = sha256_file(prov_path)
+        except RuntimeError as exc:
+            provenance_errors.append(str(exc))
+        else:
+            provenance_errors.extend(_validate_provenance(prov, manifest, junit_sha256))
+            if not provenance_errors:
+                tested_commit = prov["git_commit"]
+                tested_dirty = prov["git_dirty"]
+                revision = prov.get("revision")
+                inputs = prov.get("inputs", {})
+                exec_timestamp = prov["timestamp_utc"]
+                host_plat = prov["host_platform"]
+                compiler_ver = prov["compiler"]
+                eff_build_type = prov["build_type"]
+                used_cmake_args = prov["cmake_args"]
+                # Per-binary pass counts always come from the selected XML.
+                binaries_info = [{"name": b["name"], "sha256": b["sha256"]} for b in prov["test_binaries"]]
+                test_to_bin = prov.get("test_to_binary", {})
+                matrix_name = prov.get("matrix_name")
+                build_targets = tuple(prov.get("build_targets", []))
+                ctest_regex = prov.get("ctest_regex")
+                if not commits_match(git_head(manifest.root), revision or tested_commit):
                     if reuse_justification:
                         provenance_mode = "imported_reused_with_justification"
                     else:
@@ -264,28 +361,32 @@ def run_test_report(
                             f"current HEAD '{current_commit}'. Pass --reuse-justification to document formal "
                             "verification credit reuse, or re-run tests on HEAD."
                         )
-                elif not provenance_errors:
+                elif "manifest_sha256" in prov and prov["manifest_sha256"] != sha256_file(manifest.path):
+                    provenance_errors.append("JUnit provenance manifest mismatch")
+                elif "inputs" in prov and inputs != input_inventory(manifest):
+                    provenance_errors.append("JUnit provenance input inventory mismatch")
+                else:
                     provenance_mode = "imported_verified"
-        else:
-            tested_commit = None
-            tested_dirty = None
-            if reuse_justification:
-                provenance_mode = "imported_reused_with_justification"
-            else:
-                provenance_mode = "imported_unverified"
-                provenance_errors.append(
-                    f"Imported JUnit XML '{junit_path.name}' has no provenance sidecar "
-                    f"('{prov_path.name}'); cannot verify source revision or binary identity. "
-                    "Provide --provenance <file> or --reuse-justification <text>."
-                )
+                if not provenance_errors:
+                    # Preserve the exact source files for later release-package verification.
+                    for source, name in ((junit_path, "junit.xml"), (prov_path, "junit.provenance.json")):
+                        if source != odir / name:
+                            shutil.copyfile(source, odir / name)
     else:
+        revision = git_head(manifest.root)
+        inputs = input_inventory(manifest)
         cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
         ctest_bin = shutil.which(ctest) or (ctest if Path(ctest).is_file() else None)
         if cmake_bin is None or ctest_bin is None:
             raise RuntimeError(f"cmake ({cmake!r}) or ctest ({ctest!r}) not found")
 
-        cc_bin = shutil.which(cc) or shutil.which("clang") or shutil.which("gcc")
-        cxx_bin = shutil.which(cxx) or shutil.which("clang++") or shutil.which("g++")
+        cc_bin = shutil.which(cc)
+        cxx_bin = shutil.which(cxx)
+        if matrix_name is None:
+            cc_bin = cc_bin or shutil.which("clang") or shutil.which("gcc")
+            cxx_bin = cxx_bin or shutil.which("clang++") or shutil.which("g++")
+        if (manifest.project.has_c and not cc_bin) or (manifest.project.has_cpp and not cxx_bin):
+            raise RuntimeError(f"Requested host compiler unavailable: {cc}/{cxx}")
         cfg_cmd = [
             cmake_bin,
             "-S",
@@ -301,11 +402,26 @@ def run_test_report(
         cfg_cmd.extend(used_cmake_args)
 
         subprocess.run(cfg_cmd, check=True)
-        subprocess.run([cmake_bin, "--build", str(bdir), "--parallel", str(os.cpu_count() or 2)], check=True)
+        cache = parse_cmake_cache(bdir / "CMakeCache.txt")
+        eff_build_type = cache.get("CMAKE_BUILD_TYPE", build_type)
+        if matrix_name and eff_build_type != build_type:
+            raise RuntimeError(f"{matrix_name}: CMake selected {eff_build_type}, expected {build_type}")
+        compilers = []
+        for language, enabled, requested in (("C", manifest.project.has_c, cc_bin),
+                                             ("CXX", manifest.project.has_cpp, cxx_bin)):
+            if enabled:
+                actual = cache.get(f"CMAKE_{language}_COMPILER", requested)
+                if matrix_name and requested and Path(actual).resolve() != Path(requested).resolve():
+                    raise RuntimeError(f"{matrix_name}: CMake selected {actual}, expected {requested}")
+                compilers.append(probe_tool_version(actual) or actual)
+        compiler_ver = " / ".join(compilers) or "unknown"
+        build_cmd = [cmake_bin, "--build", str(bdir), "--parallel", str(os.cpu_count() or 2)]
+        if build_targets:
+            build_cmd.extend(["--target", *build_targets])
+        subprocess.run(build_cmd, check=True)
 
         junit_path = odir / "junit.xml"
-        if junit_path.exists():
-            junit_path.unlink()
+        junit_path.unlink(missing_ok=True)
         ctest_cmd = [
             ctest_bin,
             "--test-dir",
@@ -323,7 +439,6 @@ def run_test_report(
         test_to_bin = _discover_ctest_test_to_binary(ctest_bin, bdir, ctest_regex)
         for b in _discover_ctest_binaries(ctest_bin, bdir, ctest_regex):
             binaries_info.append({"name": b.name, "sha256": sha256_file(b)})
-        compiler_ver = probe_tool_version(cxx_bin or cc_bin) or "unknown"
 
         if junit_path.is_file():
             junit_sha256 = sha256_file(junit_path)
@@ -332,19 +447,26 @@ def run_test_report(
                 "project": manifest.project.name,
                 "git_commit": tested_commit,
                 "git_dirty": tested_dirty,
+                "revision": revision,
+                "inputs": inputs,
+                "manifest_sha256": sha256_file(manifest.path),
                 "timestamp_utc": exec_timestamp,
                 "host_platform": host_plat,
                 "compiler": compiler_ver,
                 "build_type": eff_build_type,
+                "matrix_name": matrix_name or "default",
+                "build_targets": list(build_targets),
+                "ctest_regex": ctest_regex,
+                "test_rc": test_rc,
                 "cmake_args": used_cmake_args,
                 "test_binaries": binaries_info,
                 "test_to_binary": test_to_bin,
                 "junit_file": junit_path.name,
                 "junit_sha256": junit_sha256,
             }
-            junit_path.with_suffix(".provenance.json").write_text(
-                json.dumps(prov_payload, indent=2) + "\n", encoding="utf-8"
-            )
+            prov_path = junit_path.with_suffix(".provenance.json")
+            prov_path.write_text(json.dumps(prov_payload, indent=2) + "\n", encoding="utf-8")
+            provenance_sha256 = sha256_file(prov_path)
 
     cases = parse_junit_xml(junit_path) if junit_path.is_file() else []
     if test_to_bin:
@@ -394,6 +516,9 @@ def run_test_report(
         "schema_version": 2,
         "project": manifest.project.name,
         "provenance_mode": provenance_mode,
+        "matrix_name": matrix_name or "default",
+        "build_targets": list(build_targets),
+        "ctest_regex": ctest_regex,
         "git_commit": tested_commit,
         "git_dirty": tested_dirty,
         "imported_on_git_commit": current_commit if from_junit is not None else None,
@@ -401,6 +526,7 @@ def run_test_report(
         "skip_disposition": allow_skipped_reason,
         "provenance_errors": provenance_errors,
         "junit_sha256": junit_sha256,
+        "provenance_sha256": provenance_sha256,
         "timestamp_utc": exec_timestamp,
         "host_platform": host_plat,
         "compiler": compiler_ver,
@@ -418,8 +544,7 @@ def run_test_report(
         "test_cases": cases,
     }
 
-    (odir / "svr.json").write_text(json.dumps(svr, indent=2) + "\n", encoding="utf-8")
-    (odir / "svr.md").write_text(render_svr_markdown(svr), encoding="utf-8")
+    write_svr(manifest, odir, svr, inputs=inputs, revision=revision)
     print(
         f"[SVR] {manifest.project.name}: {svr['summary']['overall_status']} "
         f"({passed}/{len(cases)} passed, {failed} failed, {errors} errors, {skipped} skipped, "

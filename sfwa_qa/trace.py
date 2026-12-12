@@ -14,10 +14,10 @@ from typing import Any
 from .coverage import (
     HEADER_SOURCE_EXTS,
     _header_has_executable_code,
-    commits_match,
     get_git_commit,
     is_git_dirty,
 )
+from .evidence import evaluate, file_digest, read_report, stamp
 from .manifest import Manifest, ManifestError, resolve_project_files
 
 VALID_LEVELS = frozenset({"HLR", "LLR", "CON"})
@@ -280,18 +280,6 @@ def _build_passed_svr_index(svr: dict[str, Any]) -> SvrPassIndex:
         if p_cnt > 0 and bin_non_passed.get(stem, 0) == 0:
             passed_binary_stems.add(stem)
 
-    for b in svr.get("test_binaries") or []:
-        if not isinstance(b, dict) or not isinstance(b.get("name"), str):
-            continue
-        stem = Path(b["name"]).stem
-        if "passed" in b:
-            b_pass = int(b.get("passed") or 0)
-            b_bad = int(b.get("failed") or 0) + int(b.get("errors") or 0) + int(b.get("skipped") or 0)
-            if b_pass > 0 and b_bad == 0:
-                passed_binary_stems.add(stem)
-        elif stem in exact_full_names and stem not in non_passed_names:
-            passed_binary_stems.add(stem)
-
     return SvrPassIndex(
         exact_suite_case=frozenset(exact_suite_case),
         exact_full_names=frozenset(exact_full_names),
@@ -326,6 +314,32 @@ def _link_matches_passed_svr(lk: TraceLink, svr_index: SvrPassIndex) -> bool:
     if stem in svr_index.non_passed_names:
         return False
     return stem in svr_index.standalone_passed_names or stem in svr_index.passed_binary_stems
+
+
+def _passing_test_types(req: dict[str, Any], svr_index: SvrPassIndex) -> set[str]:
+    """Credit only the test types on links backed by a passing execution."""
+    passed = set()
+    for link in req.get("verifies") or []:
+        if not isinstance(link, dict) or not link.get("file"):
+            continue
+        lk = TraceLink(
+            file=link["file"], line=link.get("line", 0), req_id=req.get("id", ""),
+            kind="verifies", test_types=tuple(link.get("test_types", ["normal"])),
+            test_case=link.get("test_case"),
+        )
+        if _link_matches_passed_svr(lk, svr_index):
+            passed.update(lk.test_types)
+    return passed
+
+
+def _covers_required_types(passed: set[str], required: list[str]) -> bool:
+    return bool(passed) and passed.issuperset(required)
+
+
+def requirement_svr_verified(req: dict[str, Any], svr_index: SvrPassIndex) -> bool:
+    """Recheck an RTM row against the supplied SVR, ignoring cached verification."""
+    required = req.get("required_test_types", req.get("expected_test_types", []))
+    return _covers_required_types(_passing_test_types(req, svr_index), required)
 
 
 def render_rtm_markdown(rtm: dict[str, Any]) -> str:
@@ -427,6 +441,7 @@ def run_trace_check(
     violations: list[str] = []
 
     # Optional SVR linkage (T1, N8): verify requirement -> test case -> passing execution result.
+    svr_sha256 = None
     svr_data: dict[str, Any] | None = None
     svr_index: SvrPassIndex | None = None
     if svr_dir is not None:
@@ -434,20 +449,23 @@ def run_trace_check(
         if not svr_path.is_file():
             violations.append(f"SVR report not found at '{svr_path}' (required by --svr-dir)")
         else:
-            svr_data = json.loads(svr_path.read_text(encoding="utf-8"))
-            if (
-                head_commit is not None
-                and svr_data.get("provenance_mode") != "imported_reused_with_justification"
-                and not commits_match(head_commit, svr_data.get("git_commit"))
+            svr_data = read_report(svr_path)
+            svr_sha256 = file_digest(svr_path)
+            reused = svr_data.get("provenance_mode") == "imported_reused_with_justification"
+            if reused and not str(svr_data.get("reuse_justification") or "").strip():
+                violations.append("SVR reuse requires a documented justification")
+            verdict = evaluate("svr", svr_data, manifest=manifest, head=None if reused else head_commit)
+            violations.extend(verdict.reasons)
+            summary = svr_data.get("summary")
+            cases = svr_data.get("test_cases")
+            if not isinstance(summary, dict) or summary.get("overall_status") != "PASS":
+                violations.append("SVR overall_status must be PASS")
+            if not isinstance(cases, list) or not all(
+                isinstance(tc, dict) and tc.get("status") in ("passed", "skipped") for tc in cases
             ):
-                violations.append(
-                    f"SVR commit '{svr_data.get('git_commit')}' does not match HEAD '{head_commit}'"
-                )
-            if svr_data.get("summary", {}).get("overall_status") != "PASS":
-                violations.append(
-                    f"SVR overall_status is '{svr_data.get('summary', {}).get('overall_status')}' (expected PASS)"
-                )
-            svr_index = _build_passed_svr_index(svr_data)
+                violations.append("Invalid or unsuccessful SVR test cases")
+            # Invalid or failed evidence cannot give a row execution credit.
+            svr_index = _build_passed_svr_index({} if violations else svr_data)
 
     # Check parent references, cycles, and DO-178C A-4.6 (every LLR must trace to an HLR).
     for r in reqs:
@@ -572,7 +590,15 @@ def run_trace_check(
         r_tests = test_by_req[r.id]
         r_violations: list[str] = []
         svr_passed: bool | None = None
+        required_types = [t for t in r.test_types if t != "robustness" or tr.require_robustness_tests]
+        verification_links = [
+            {"file": lk.file, "line": lk.line, "test_types": list(lk.test_types), "test_case": lk.test_case}
+            for lk in r_tests
+        ]
 
+        passed_types = _passing_test_types(
+            {"id": r.id, "verifies": verification_links}, svr_index
+        ) if svr_index is not None else set()
         has_impl_child_llr = (
             r.level == "HLR"
             and any(
@@ -596,26 +622,24 @@ def run_trace_check(
                 r_violations.append(msg)
             else:
                 covered_types = {t for lk in r_tests for t in lk.test_types}
-                for req_tt in r.test_types:
-                    if req_tt == "robustness" and not tr.require_robustness_tests:
-                        continue
+                for req_tt in required_types:
                     if req_tt not in covered_types:
                         msg = f"Requirement {r.id} missing '{req_tt}' test verification tag"
                         violations.append(msg)
                         r_violations.append(msg)
                 if svr_index is not None:
-                    matched_pass = any(_link_matches_passed_svr(lk, svr_index) for lk in r_tests)
-                    svr_passed = matched_pass
-                    if matched_pass:
+                    svr_passed = _covers_required_types(passed_types, required_types)
+                    if svr_passed:
                         total_svr_verified += 1
                         if r.level == "HLR":
                             hlr_svr_verified += 1
                         elif r.level == "LLR":
                             llr_svr_verified += 1
                     else:
+                        missing = sorted(set(required_types) - passed_types)
                         msg = (
                             f"Requirement {r.id} has no linked passing test case execution in SVR "
-                            f"(linked cases: {[lk.test_case or lk.file for lk in r_tests]})"
+                            f"for {missing or 'any test type'} (linked cases: {[lk.test_case or lk.file for lk in r_tests]})"
                         )
                         violations.append(msg)
                         r_violations.append(msg)
@@ -633,15 +657,9 @@ def run_trace_check(
                 "spec_ref": r.spec_ref,
                 "spec_file": r.source_spec_file,
                 "implements": [{"file": lk.file, "line": lk.line} for lk in r_impls],
-                "verifies": [
-                    {
-                        "file": lk.file,
-                        "line": lk.line,
-                        "test_types": list(lk.test_types),
-                        "test_case": lk.test_case,
-                    }
-                    for lk in r_tests
-                ],
+                "verifies": verification_links,
+                "required_test_types": required_types,
+                "passed_test_types": sorted(passed_types),
                 "svr_verified": svr_passed,
                 "status": "OK" if not r_violations else "GAP",
             }
@@ -665,6 +683,7 @@ def run_trace_check(
         "project": manifest.project.name,
         "status": "PASS" if not violations else "FAIL",
         "git_commit": head_commit,
+        "svr_sha256": svr_sha256,
         "git_dirty": is_git_dirty(manifest.root),
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "summary": {
@@ -689,11 +708,13 @@ def run_trace_check(
             "violation_count": len(violations),
         },
         "requirements": req_rows,
+        "tracked_sources": tracked_src_rels,
         "backward_sources": {k: sorted(v) for k, v in sorted(backward_sources.items())},
         "backward_tests": {k: sorted(v) for k, v in sorted(backward_tests.items())},
         "violations": violations,
     }
 
+    stamp(manifest, "trace", rtm)
     (odir / "rtm.json").write_text(json.dumps(rtm, indent=2) + "\n", encoding="utf-8")
     (odir / "rtm.md").write_text(render_rtm_markdown(rtm), encoding="utf-8")
 

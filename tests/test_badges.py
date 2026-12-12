@@ -26,6 +26,7 @@ from sfwa_qa.badges import (
 )
 from sfwa_qa.cli import main as cli_main
 from sfwa_qa.manifest import load_manifest
+from sfwa_qa.evidence import stamp
 
 
 ALLOWED_MARKETPLACE_COLORS = {
@@ -61,6 +62,7 @@ def _write_minimal_manifest(root: Path) -> Path:
         'name = "sfwa/demo"\n'
         'languages = ["c++17"]\n'
         'sources = ["include/**/*.hpp", "src/**/*.cpp"]\n'
+        '[embedded]\nenabled = true\n'
         '[resources]\n'
         'enabled = true\n'
         'forbid_dynamic_stack = true\n'
@@ -83,6 +85,31 @@ def _write_minimal_manifest(root: Path) -> Path:
 
 def _write_json(path: Path, data: dict) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
+    manifest = load_manifest(next(parent / ".sfwa-qa.toml" for parent in path.parents
+                                  if (parent / ".sfwa-qa.toml").is_file()))
+    kind = {"coverage_result": "coverage", "target_svr": "target_test", "rtm": "trace",
+            "scorecard_dal_A": "scorecard"}.get(path.stem, path.stem)
+    data.update(project=manifest.project.name)
+    if kind == "scorecard":
+        data.update(status="PASS", git_dirty=False,
+                    objectives=[{"id": f"{state}-{i}", "status": state}
+                                for state, count in data["counts"].items() for i in range(count)])
+    elif kind == "coverage":
+        data.update(toolchain="clang", counting_rules_version=3, export_sha256=dict.fromkeys(data["configs"], "a"*64))
+    elif kind == "trace":
+        data["svr_sha256"] = "b"*64
+        for req in data["requirements"]:
+            req.update(required_test_types=["normal", "robustness"], verification=["test"],
+                       passed_test_types=["normal", "robustness"], svr_verified=True)
+    elif kind == "resources":
+        data["stack_summary"]["function_count"] = 1
+    elif kind == "embedded":
+        data["artifacts_checked"] = ["libdemo.a"]
+    elif kind == "target_test":
+        data["target_exit_code"] = 0
+    elif kind == "misra":
+        data.update(source_coverage_complete=True, analyzers={"cppcheck": {"enabled": True, "completed": True}})
+    stamp(manifest, kind, data)
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     return path
 
@@ -157,7 +184,7 @@ class MarketplaceActionMetadataTests(unittest.TestCase):
 
         # embedded-qa.yml must stay least-privilege (no id-token: write) so existing callers don't break
         self.assertNotIn("id-token: write", emb)
-        self.assertIn("badge-coverage-${{ matrix.config }}", emb)
+        self.assertIn("matrix-coverage-${{ matrix.platform.label }}--${{ matrix.config }}", emb)
         self.assertIn("prequal-embedded", emb)
 
         # publish-badges.yml owns OIDC publishing with pinned actions and strict provenance flags
@@ -375,7 +402,9 @@ class BadgePayloadAssemblyTests(unittest.TestCase):
             # Open-source PARTIAL scorecard with 0 MISSING must stay pass (not degrade overall to partial)
             self.assertEqual(gates["scorecard"]["status"], "pass")
             self.assertEqual(gates["scorecard"]["dal"], "A")
-            self.assertEqual(gates["scorecard"]["objectives_satisfied"], 48)
+            self.assertEqual(gates["scorecard"]["objectives_satisfied"], 46)
+            self.assertEqual(gates["scorecard"]["objectives_partial"], 2)
+            self.assertEqual(gates["scorecard"]["objectives_integrator_owned"], 23)
             self.assertEqual(gates["scorecard"]["objectives_total"], 71)
 
     def test_never_rounds_near_full_mcdc_to_100_and_fail_always_wins(self) -> None:
@@ -494,6 +523,7 @@ class BadgePayloadAssemblyTests(unittest.TestCase):
                 scorecard_dir=qdp,
                 require_git_commit=True,
             )
+            self.assertEqual(payload["overall_status"], "partial")
             self.assertNotIn("max_call_path_stack_bytes", payload["gates"]["resources"])
             self.assertEqual(payload["gates"]["resources"]["static_ram_bytes"], 0)
             self.assertEqual(payload["gates"]["trace"]["traced_percent"], 100.0)

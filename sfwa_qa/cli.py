@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -66,6 +67,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("sync", help="Generate repo-local IDE configs (e.g. .clang-tidy) from central policy")
     sub.add_parser("check-sync", help="Fail if synced repo-local configs have drifted from central policy")
 
+    p_verify = sub.add_parser("verify-package", help="Verify a downloaded package directory or tar.gz archive")
+    p_verify.add_argument("path", type=Path)
+    p_merge = sub.add_parser("merge-matrix", help="Validate every expected platform and configuration before packaging")
+    p_merge.add_argument("--inputs", required=True, type=Path)
+    p_merge.add_argument("--out-dir", required=True, type=Path)
+    for flag in ("--coverage-runners", "--coverage-configs", "--host-runners"):
+        p_merge.add_argument(flag, required=True, help="Expected workflow matrix as JSON")
     # coverage
     p_cov = sub.add_parser("coverage", help="Run Clang or GCC 14 coverage + MC/DC and enforce baselines/thresholds")
     p_cov.add_argument("--config", action="append", default=None, help="Run specific coverage config(s) from manifest")
@@ -123,6 +131,7 @@ def _build_parser() -> argparse.ArgumentParser:
     # host-tests
     p_host = sub.add_parser("host-tests", help="Run host compiler build & CTest matrix from manifest")
     p_host.add_argument("--name", action="append", default=None, help="Run specific matrix entry name(s)")
+    p_host.add_argument("--out-dir", type=Path, help="Collect per-entry test reports and a combined SVR")
     p_host.add_argument("--build-root", type=Path, default=None)
     p_host.add_argument("--cmake", default=os.environ.get("CMAKE", "cmake"))
     p_host.add_argument("--ctest", default=os.environ.get("CTEST", "ctest"))
@@ -164,7 +173,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_svr.add_argument(
         "--reuse-justification",
         default=None,
-        help="Formal justification when reusing JUnit XML from a different revision or without provenance sidecar",
+        help="Formal justification when reusing JUnit XML from a different revision with a verified provenance sidecar",
     )
     p_svr.add_argument(
         "--allow-skipped-reason",
@@ -191,6 +200,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_qdp.add_argument("--opr-file", type=Path, default=None, help="Pre-exported Open Problem Reports JSON file")
     p_qdp.add_argument("--fetch-gh-issues", action="store_true", help="Query open GitHub issues via `gh` for OPR snapshot")
     p_qdp.add_argument("--svr-dir", type=Path, default=None, help="Include svr.json/svr.md from directory")
+    p_qdp.add_argument("--embedded-dir", type=Path, help="Include embedded symbol evidence")
     p_qdp.add_argument("--resources-dir", type=Path, default=None, help="Include resources.json/resources.md from directory")
     p_qdp.add_argument("--coverage-dir", type=Path, default=None, help="Include live coverage_result.json/summary from directory")
     p_qdp.add_argument("--misra-dir", type=Path, default=None, help="Include live misra.json/misra.md from directory")
@@ -233,6 +243,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "coupling",
         help="Analyze cross-module Data & Control Coupling via LLVM IR and call-site region coverage",
     )
+    p_cp.add_argument("--config", help="Coverage configuration for this coupling analysis")
     p_cp.add_argument("--build-dir", type=Path, default=None)
     p_cp.add_argument("--out-dir", type=Path, default=None)
     p_cp.add_argument(
@@ -267,6 +278,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("--trace-dir", type=Path, default=None)
     p_sc.add_argument("--svr-dir", type=Path, default=None)
     p_sc.add_argument("--target-svr-dir", type=Path, default=None)
+    p_sc.add_argument("--embedded-dir", type=Path, help="Include embedded symbol evidence")
     p_sc.add_argument("--resources-dir", type=Path, default=None)
     p_sc.add_argument("--coupling-dir", type=Path, default=None)
     p_sc.add_argument("--do332-dir", type=Path, default=None)
@@ -344,7 +356,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     # symbols (standalone)
-    p_sym = sub.add_parser("symbols", help="Inspect .a/.o/.elf artifacts directly for forbidden undefined symbols")
+    p_sym = sub.add_parser("symbols", help="Inspect .a/.o/.elf for forbidden imports and definitions")
     p_sym.add_argument("--nm", default="arm-none-eabi-nm", help="nm executable (default: arm-none-eabi-nm)")
     p_sym.add_argument("--profile", action="append", default=[], help="Forbidden symbol profile name (repeatable)")
     p_sym.add_argument("--forbid", action="append", default=[], help="Extra forbidden symbol name or glob (repeatable)")
@@ -360,6 +372,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
+        if args.command == "verify-package":
+            from .release_pack import verify_package
+            return verify_package(args.path)
+
         if args.command == "symbols":
             violations = check_artifacts_symbols(
                 [p.resolve() for p in args.artifacts],
@@ -370,7 +386,7 @@ def main(argv: list[str] | None = None) -> int:
                 allow_undefined=tuple(args.allow),
             )
             if violations:
-                print("ERROR: Forbidden undefined symbols detected:", file=sys.stderr)
+                print("ERROR: Forbidden symbols detected:", file=sys.stderr)
                 for v in violations:
                     print(
                         f"  - [{v['profile']}] {v['symbol']} in {Path(v['artifact']).name} ({v['member']})",
@@ -398,6 +414,11 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         manifest = load_manifest(args.manifest)
+
+        if args.command == "merge-matrix":
+            from .matrix import merge_matrix
+            return merge_matrix(manifest, args.inputs, args.out_dir, args.coverage_runners,
+                                args.coverage_configs, args.host_runners)
 
         if args.command == "validate":
             dev_count = 0
@@ -431,6 +452,9 @@ def main(argv: list[str] | None = None) -> int:
             return sync_repo_configs(manifest, check_only=True)
 
         if args.command == "coverage":
+            for value in (args.min_region, args.min_line, args.min_branch, args.min_mcdc):
+                if value is not None and (not math.isfinite(value) or not 0 <= value <= 100):
+                    raise ManifestError("Coverage thresholds must be finite numbers between 0 and 100")
             wb: Path | None = None
             if args.write_baseline == "__FROM_MANIFEST__":
                 if not manifest.coverage.baseline:
@@ -489,8 +513,12 @@ def main(argv: list[str] | None = None) -> int:
             )
 
         if args.command == "host-tests":
+            if not manifest.host_tests_enabled:
+                print("[HOST-TESTS] SKIPPED (disabled by manifest)")
+                return 0
             return run_host_tests(
                 manifest,
+                out_dir=args.out_dir,
                 only_names=args.name,
                 build_root=args.build_root,
                 cmake=args.cmake,
@@ -546,6 +574,7 @@ def main(argv: list[str] | None = None) -> int:
                 opr_file=args.opr_file,
                 fetch_gh_issues=args.fetch_gh_issues,
                 svr_dir=args.svr_dir,
+                embedded_dir=args.embedded_dir,
                 resources_dir=args.resources_dir,
                 coverage_dir=args.coverage_dir,
                 misra_dir=args.misra_dir,
@@ -576,6 +605,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "coupling":
             return run_coupling_analysis(
                 manifest,
+                config=args.config,
                 build_dir=args.build_dir,
                 out_dir=args.out_dir,
                 coverage_dir=args.coverage_dir,
@@ -603,6 +633,7 @@ def main(argv: list[str] | None = None) -> int:
                 trace_dir=args.trace_dir,
                 svr_dir=args.svr_dir,
                 target_svr_dir=args.target_svr_dir,
+                embedded_dir=args.embedded_dir,
                 resources_dir=args.resources_dir,
                 coupling_dir=args.coupling_dir,
                 do332_dir=args.do332_dir,
@@ -639,7 +670,7 @@ def main(argv: list[str] | None = None) -> int:
                 skip_unsupported_ref=args.skip_unsupported_ref,
             )
 
-    except (ManifestError, RuntimeError, subprocess.CalledProcessError) as exc:
+    except (ManifestError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
