@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import fnmatch
+import math
 import re
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Any
 
+DEFAULT_TEST_FILES = tuple(f"{d}/**/*.{ext}" for d in ("tests", "test") for ext in ("c", "cc", "cpp", "cxx"))
 VALID_LANGUAGES = frozenset({"c99", "c11", "c17", "c++17", "c++20"})
 VALID_MODES = frozenset({"strict", "ratchet"})
 VALID_COVERAGE_RUNNERS = frozenset({"ctest", "executable_target", "cmake_target"})
@@ -95,10 +97,8 @@ MISRA_C_2012_MANDATORY_RULES: frozenset[str] = frozenset(
 def is_mandatory_misra_rule(rule_id: str) -> bool:
     """Return True if `rule_id` refers to a Mandatory MISRA C:2012 rule."""
     norm = rule_id.strip().lower()
-    for prefix in ("misra-c2012-", "misra-c2023-", "misra-c-"):
-        if norm.startswith(prefix):
-            return norm[len(prefix) :] in MISRA_C_2012_MANDATORY_RULES
-    return False
+    norm = re.sub(r"^misra[-_ ]?c(?:[-_: ]?(?:2012|2023))?[-_: ]+(?:rule[-_ ]+)?", "", norm)
+    return norm in MISRA_C_2012_MANDATORY_RULES
 
 
 class ManifestError(ValueError):
@@ -155,6 +155,7 @@ class CoverageConfig:
     build_targets: tuple[str, ...] = ()
     objects: tuple[str, ...] = ()
     ctest_regex: str | None = None
+    defines: tuple[str, ...] = ()
     mcdc: bool = True
     min_region: float | None = 100.0
     min_line: float | None = 100.0
@@ -185,6 +186,8 @@ class MisraConfig:
     cppcheck_platform: str = "auto"
     fail_on_loose_baseline: bool = False
     unincluded_h_language: str = "auto"
+    external_c_success_codes: tuple[int, ...] = (0,)
+    external_cpp_success_codes: tuple[int, ...] = (0,)
     external_c_checker: tuple[str, ...] = ()
     external_c_sarif: str | None = None
     external_cpp_checker: tuple[str, ...] = ()
@@ -251,8 +254,8 @@ class ResourcesConfig:
 class PrequalConfig:
     spdx_license: str | None = None
     safety_manual: str | None = None
-    spec_files: tuple[str, ...] = ("spec/**",)
-    test_files: tuple[str, ...] = ("tests/**", "test/**")
+    spec_files: tuple[str, ...] = ("spec/**/*",)
+    test_files: tuple[str, ...] = ("tests/**/*", "test/**/*")
     opr_safety_labels: tuple[str, ...] = ("safety-impact", "bug", "defect", "critical")
 
 
@@ -271,7 +274,7 @@ REQUIRED_SAFETY_MANUAL_HEADINGS: tuple[str, ...] = (
 class TraceConfig:
     enabled: bool = False
     specs: tuple[str, ...] = ("spec/reqs/*.toml",)
-    test_files: tuple[str, ...] = ("tests/**/*.c", "tests/**/*.cpp", "test/**/*.c", "test/**/*.cpp")
+    test_files: tuple[str, ...] = DEFAULT_TEST_FILES
     test_exclude: tuple[str, ...] = ()
     require_robustness_tests: bool = True
     require_all_sources_traced: bool = True
@@ -312,6 +315,7 @@ class CouplingConfig:
 class Do332Config:
     enabled: bool = False
     deactivated_code: str | None = "docs/deactivated_code.toml"
+    forbid_virtual_dispatch: bool = False
     forbid_rtti: bool = True
     forbid_exceptions: bool = True
     forbid_dynamic_cast: bool = True
@@ -325,6 +329,7 @@ class Do332Config:
 
 @dataclass(frozen=True)
 class ScorecardConfig:
+    enabled: bool = True
     default_dal: str = "A"
 
 
@@ -338,6 +343,7 @@ class Manifest:
     misra: MisraConfig
     host_tests: tuple[HostTestEntry, ...]
     embedded: EmbeddedConfig
+    host_tests_enabled: bool = True
     resources: ResourcesConfig = field(default_factory=ResourcesConfig)
     prequal: PrequalConfig = field(default_factory=PrequalConfig)
     trace: TraceConfig = field(default_factory=TraceConfig)
@@ -376,7 +382,7 @@ def _as_str_tuple(raw: Any, field_name: str, *, required: bool = False) -> tuple
         if required:
             raise ManifestError(f"Missing required list field '{field_name}'")
         return ()
-    if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
+    if not isinstance(raw, list) or (required and not raw) or not all(isinstance(x, str) and x.strip() for x in raw):
         raise ManifestError(f"Field '{field_name}' must be a list of non-empty strings")
     return tuple(raw)
 
@@ -395,9 +401,68 @@ def _as_opt_float(raw: Any, field_name: str) -> float | None:
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ManifestError(f"Field '{field_name}' must be a number")
     val = float(raw)
-    if val < 0.0 or val > 100.0:
+    if not math.isfinite(val) or val < 0.0 or val > 100.0:
         raise ManifestError(f"Field '{field_name}' must be between 0 and 100, got {val}")
     return val
+
+
+def _success_codes(raw: dict, name: str) -> tuple[int, ...]:
+    values = raw.get(name, [0])
+    if not isinstance(values, list) or not values or any(type(n) is not int or not 0 <= n <= 255 for n in values):
+        raise ManifestError(f"misra.{name} must contain process exit codes (0-255)")
+    return tuple(dict.fromkeys(values))
+
+
+def _check_table(raw: dict, name: str, schema: type) -> None:
+    if not isinstance(raw, dict):
+        raise ManifestError(f"{name} must be a table")
+    known = {f.name: f.type for f in fields(schema)}
+    for key, value in raw.items():
+        field_type = known.get(key)
+        if field_type is None:
+            raise ManifestError(f"Unknown field {name}.{key}")
+        scalar = {"bool": bool, "str": str, "int": int}.get(field_type)
+        if scalar is not None and type(value) is not scalar:
+            raise ManifestError(f"{name}.{key} must be {field_type}")
+
+
+def _validate_schema(data: dict) -> None:
+    sections = {"project": ProjectConfig, "coverage": CoverageConfig, "misra": MisraConfig,
+                "trace": TraceConfig, "embedded": EmbeddedConfig, "resources": ResourcesConfig,
+                "prequal": PrequalConfig, "target_test": TargetTestConfig, "do332": Do332Config,
+                "coupling": CouplingConfig, "scorecard": ScorecardConfig}
+    unknown = set(data) - sections.keys() - {"schema_version", "build", "host_tests"}
+    if unknown:
+        raise ManifestError(f"Unknown top-level keys: {sorted(unknown)}")
+    build = data.get("build", {})
+    if not isinstance(build, dict) or set(build) - {"cmake_args", "system"} or build.get("system", "cmake") != "cmake":
+        raise ManifestError("[build] accepts only system = 'cmake' and cmake_args")
+    host = data.get("host_tests", {})
+    if not isinstance(host, dict) or set(host) - {"matrix", "enabled"} or type(host.get("enabled", True)) is not bool:
+        raise ManifestError("[host_tests] accepts only a boolean enabled and a matrix")
+    trace = data.get("trace")
+    if isinstance(trace, dict):
+        for old, current in (("requirements_glob", "specs"), ("test_sources", "test_files"), ("tests", "test_files")):
+            if old in trace:
+                if current in trace:
+                    raise ManifestError(f"Conflicting trace keys {old} and {current}")
+                trace[current] = trace.pop(old)
+    cov = data.get("coverage")
+    if isinstance(cov, dict) and "suite" in cov:
+        if cov.pop("suite") != cov.get("runner", "ctest"):
+            raise ManifestError("Legacy coverage.suite must agree with coverage.runner")
+    for section, schema in sections.items():
+        _check_table(data.get(section, {}), section, schema)
+    for section, key, schema in (("coverage", "configs", CoverageMatrixEntry),
+                                 ("host_tests", "matrix", HostTestEntry),
+                                 ("embedded", "compile_checks", CompileCheck)):
+        entries = data.get(section, {}).get(key, [])
+        if not isinstance(entries, list):
+            raise ManifestError(f"{section}.{key} must be an array of tables")
+        for index, entry in enumerate(entries):
+            _check_table(entry, f"{section}.{key}[{index}]", schema)
+            if "name" in entry and ("--" in entry["name"] or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._+-]*", entry["name"])):
+                raise ManifestError(f"Invalid matrix name {entry['name']!r}")
 
 
 def load_manifest(manifest_path: Path) -> Manifest:
@@ -409,8 +474,9 @@ def load_manifest(manifest_path: Path) -> Manifest:
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ManifestError(f"Failed to parse {path}: {exc}") from exc
 
+    _validate_schema(data)
     schema_version = data.get("schema_version")
-    if schema_version != 1:
+    if type(schema_version) is not int or schema_version != 1:
         raise ManifestError(f"Unsupported or missing schema_version (expected 1, got {schema_version!r})")
 
     proj_raw = data.get("project")
@@ -497,6 +563,7 @@ def load_manifest(manifest_path: Path) -> Manifest:
         build_targets=_as_str_tuple(cov_raw.get("build_targets"), "coverage.build_targets"),
         objects=_as_str_tuple(cov_raw.get("objects"), "coverage.objects"),
         ctest_regex=_as_opt_str(cov_raw.get("ctest_regex"), "coverage.ctest_regex"),
+        defines=_as_str_tuple(cov_raw.get("defines"), "coverage.defines"),
         mcdc=bool(cov_raw.get("mcdc", True)),
         min_region=_as_opt_float(
             cov_raw.get("min_region", 100.0 if cov_mode == "strict" else None), "coverage.min_region"
@@ -568,6 +635,8 @@ def load_manifest(manifest_path: Path) -> Manifest:
         cppcheck_platform=_as_opt_str(misra_raw.get("cppcheck_platform"), "misra.cppcheck_platform") or "auto",
         fail_on_loose_baseline=bool(misra_raw.get("fail_on_loose_baseline", False)),
         unincluded_h_language=unincl_h_lang,
+        external_c_success_codes=_success_codes(misra_raw, "external_c_success_codes"),
+        external_cpp_success_codes=_success_codes(misra_raw, "external_cpp_success_codes"),
         external_c_checker=external_c_checker,
         external_c_sarif=external_c_sarif,
         external_cpp_checker=external_cpp_checker,
@@ -600,6 +669,8 @@ def load_manifest(manifest_path: Path) -> Manifest:
             raise ManifestError(
                 f"host_tests.matrix[{idx}].compiler must be one of {sorted(VALID_HOST_COMPILERS)}, got {hcomp!r}"
             )
+        if any(entry.name == hname for entry in host_entries):
+            raise ManifestError(f"Duplicate host_tests.matrix name {hname!r}")
         host_entries.append(
             HostTestEntry(
                 name=hname,
@@ -707,8 +778,8 @@ def load_manifest(manifest_path: Path) -> Manifest:
     prequal = PrequalConfig(
         spdx_license=_as_opt_str(pq_raw.get("spdx_license"), "prequal.spdx_license"),
         safety_manual=_as_opt_str(pq_raw.get("safety_manual"), "prequal.safety_manual"),
-        spec_files=_as_str_tuple(pq_raw.get("spec_files"), "prequal.spec_files") or ("spec/**",),
-        test_files=_as_str_tuple(pq_raw.get("test_files"), "prequal.test_files") or ("tests/**", "test/**"),
+        spec_files=_as_str_tuple(pq_raw.get("spec_files"), "prequal.spec_files") or ("spec/**/*",),
+        test_files=_as_str_tuple(pq_raw.get("test_files"), "prequal.test_files") or ("tests/**/*", "test/**/*"),
         opr_safety_labels=_as_str_tuple(pq_raw.get("opr_safety_labels"), "prequal.opr_safety_labels")
         or ("safety-impact", "bug", "defect", "critical"),
     )
@@ -720,7 +791,7 @@ def load_manifest(manifest_path: Path) -> Manifest:
         enabled=bool(tr_raw.get("enabled", False)),
         specs=_as_str_tuple(tr_raw.get("specs"), "trace.specs") or ("spec/reqs/*.toml",),
         test_files=_as_str_tuple(tr_raw.get("test_files"), "trace.test_files")
-        or ("tests/**/*.c", "tests/**/*.cpp", "test/**/*.c", "test/**/*.cpp"),
+        or DEFAULT_TEST_FILES,
         test_exclude=_as_str_tuple(tr_raw.get("test_exclude"), "trace.test_exclude"),
         require_robustness_tests=bool(tr_raw.get("require_robustness_tests", True)),
         require_all_sources_traced=bool(tr_raw.get("require_all_sources_traced", True)),
@@ -772,6 +843,7 @@ def load_manifest(manifest_path: Path) -> Manifest:
     do332 = Do332Config(
         enabled=bool(d3_raw.get("enabled", False)),
         deactivated_code=_as_opt_str(d3_raw.get("deactivated_code"), "do332.deactivated_code"),
+        forbid_virtual_dispatch=d3_raw.get("forbid_virtual_dispatch", False),
         forbid_rtti=bool(d3_raw.get("forbid_rtti", True)),
         forbid_exceptions=bool(d3_raw.get("forbid_exceptions", True)),
         forbid_dynamic_cast=bool(d3_raw.get("forbid_dynamic_cast", True)),
@@ -789,7 +861,22 @@ def load_manifest(manifest_path: Path) -> Manifest:
     dal = str(sc_raw.get("default_dal", "A")).upper()
     if dal not in ("A", "B", "C", "D"):
         raise ManifestError(f"Invalid scorecard.default_dal {dal!r} (valid: A, B, C, D)")
-    scorecard = ScorecardConfig(default_dal=dal)
+    scorecard = ScorecardConfig(enabled=sc_raw.get("enabled", True), default_dal=dal)
+    if embedded.enabled and (embedded.forbidden_profiles or embedded.extra_forbidden_symbols) and not embedded.artifacts:
+        raise ManifestError("Embedded symbol policies require embedded.artifacts")
+    if resources.enabled and not embedded.enabled:
+        raise ManifestError("resources.enabled requires embedded.enabled")
+    if embedded.forbidden_profiles:
+        from .symbols import resolve_forbidden_symbols
+        resolve_forbidden_symbols(embedded.forbidden_profiles, embedded.extra_forbidden_symbols)
+    if len({d.split("=", 1)[0] for d in coverage.defines}) != len(coverage.defines):
+        raise ManifestError("Duplicate names in coverage.defines")
+    for define in coverage.defines:
+        if not re.fullmatch(r"[A-Za-z_]\w*(?:=[^\s;]+)?", define):
+            raise ManifestError(f"Invalid coverage.defines entry {define!r}, use NAME or NAME=value")
+    if target_test.timeout_seconds <= 0 or do332.max_inheritance_depth < 0:
+        raise ManifestError("target_test.timeout_seconds must be positive and do332.max_inheritance_depth non-negative")
+
 
     return Manifest(
         root=path.parent,
@@ -798,7 +885,8 @@ def load_manifest(manifest_path: Path) -> Manifest:
         build_cmake_args=build_cmake_args,
         coverage=coverage,
         misra=misra,
-        host_tests=tuple(host_entries),
+        host_tests=tuple(host_entries) if host_raw.get("enabled", True) else (),
+        host_tests_enabled=host_raw.get("enabled", True),
         embedded=embedded,
         resources=resources,
         prequal=prequal,
@@ -868,6 +956,7 @@ def load_deviations(path: Path) -> tuple[Deviation, ...]:
     for idx, item in enumerate(raw_list):
         if not isinstance(item, dict):
             raise ManifestError(f"{path}: deviation[{idx}] must be a table")
+        _check_table(item, f"deviation[{idx}]", Deviation)
         if item.get("global_clang_tidy_disable"):
             raise ManifestError(
                 f"{path}: deviation[{idx}] sets forbidden 'global_clang_tidy_disable = true'; "
@@ -932,9 +1021,14 @@ def resolve_project_files(root: Path, sources: tuple[str, ...], exclude: tuple[s
     """Return sorted absolute paths matching `sources` globs while excluding `exclude` globs."""
     matched: dict[str, Path] = {}
     for pattern in sources:
-        for candidate in root.glob(pattern):
+        if Path(pattern).is_absolute() or ".." in Path(pattern).parts:
+            raise ManifestError(f"Source glob must be project-relative: {pattern!r}")
+        # A trailing ** matches directories only before Python 3.13.
+        for candidate in root.glob(pattern + "/*" if pattern == "**" or pattern.endswith("/**") else pattern):
             if not candidate.is_file():
                 continue
+            if not candidate.resolve().is_relative_to(root.resolve()):
+                raise ManifestError(f"Source resolves outside project: {candidate}")
             rel = candidate.resolve().relative_to(root.resolve()).as_posix()
             if any(fnmatch.fnmatchcase(rel, ex) for ex in exclude):
                 continue

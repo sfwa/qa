@@ -6,6 +6,7 @@ level = "HLR"
 title = "Safe clamping"
 text = "The library shall clamp signed 32-bit values to configured inclusive bounds."
 verification = ["test"]
+test_types = ["normal", "robustness"]
 
 [[requirement]]
 id = "REQ-CALC-001"
@@ -14,3 +15,4 @@ parent = "REQ-HLR-001"
 title = "calc_clamp"
 text = "calc_clamp shall return x when lo <= x <= hi, lo when x < lo, and hi when x > hi."
 verification = ["test"]
+test_types = ["normal", "robustness"]

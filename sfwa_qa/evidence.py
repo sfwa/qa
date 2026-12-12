@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import subprocess
 from dataclasses import dataclass
 from enum import StrEnum
@@ -32,6 +33,7 @@ class State(StrEnum):
 class Verdict:
     state: State
     reasons: tuple[str, ...] = ()
+    diagnostic_only: bool = False
 
     @property
     def passed(self) -> bool:
@@ -50,12 +52,13 @@ class VerificationPlan:
 
     @classmethod
     def from_manifest(cls, manifest: Manifest) -> VerificationPlan:
-        names = ("coverage", "misra", "trace", "resources", "target_test", "embedded", "coupling", "do332")
+        names = ("coverage", "misra", "trace", "resources", "target_test", "embedded", "coupling", "do332", "scorecard")
         enabled = {name for name in names if getattr(manifest, name).enabled}
-        if manifest.host_tests:
+        if manifest.host_tests_enabled:
             enabled.add("svr")
         return cls(tuple(e.name for e in manifest.coverage.configs) if manifest.coverage.enabled else (),
-                   tuple(e.name for e in manifest.host_tests), frozenset(enabled))
+                   tuple(e.name for e in manifest.host_tests) if manifest.host_tests_enabled else (),
+                   frozenset(enabled))
 
 
 def digest(value: Any) -> str:
@@ -81,9 +84,13 @@ def input_inventory(manifest: Manifest) -> dict[str, str]:
     paths = set(resolve_project_files(root, manifest.project.sources, manifest.project.exclude))
     for patterns in (manifest.trace.specs, manifest.trace.test_files, manifest.target_test.test_sources):
         paths.update(resolve_project_files(root, patterns))
-    for name in ("CMakeLists.txt", manifest.misra.deviations, manifest.do332.deactivated_code):
+    for name in ("CMakeLists.txt", "tests/CMakeLists.txt", "test/CMakeLists.txt", "Makefile",
+                 manifest.misra.deviations, manifest.do332.deactivated_code, manifest.prequal.safety_manual):
         if name and (root / name).is_file():
-            paths.add((root / name).resolve())
+            path = (root / name).resolve()
+            if not path.is_relative_to(root):
+                raise RuntimeError(f"Evidence input outside project: {name}")
+            paths.add(path)
     return {p.relative_to(root).as_posix(): file_digest(p) for p in sorted(paths)}
 
 
@@ -92,7 +99,7 @@ def stamp(manifest: Manifest, kind: str, doc: dict[str, Any], *,
     """Bind a producer's report in place. Never infer a revision for an imported report."""
     original = doc.get("git_commit")
     revision = revision or (git_head(manifest.root) if original else None)
-    if not original or not revision or not revision.startswith(original):
+    if not isinstance(original, str) or not original or not revision or not revision.startswith(original):
         revision = None
     doc.pop("evidence", None)
     metadata = {
@@ -122,18 +129,19 @@ def _invalid_number(value: str) -> None:
 
 
 def evaluate(kind: str, doc: dict[str, Any] | None, *, manifest: Manifest | None = None,
-             head: str | None = None, strict: bool = False) -> Verdict:
+             head: str | None = None, strict: bool = False,
+             allow_incomplete_scorecard: bool = False) -> Verdict:
     """Evaluate one report. A failed check, absent data and a tool error are distinct."""
     if doc is None:
         return Verdict(State.INCOMPLETE, (f"Missing {kind} report",))
     if not isinstance(doc, dict):
         return Verdict(State.ERROR, (f"Invalid {kind} report",))
     problems = []
-    if doc.get("git_dirty") is True:
-        problems.append("dirty working tree")
+    if (strict or head) and doc.get("git_dirty") is True:
+        problems.append("dirty working tree (git_dirty=true)")
     recorded = doc.get("git_commit")
-    if head and (not isinstance(recorded, str) or len(recorded) < 7 or
-                 not (head.startswith(recorded) or recorded.startswith(head))):
+    if head and (not isinstance(recorded, str) or not re.fullmatch("[0-9a-f]{7,64}", recorded)
+                 or not (head.startswith(recorded) or (not strict and recorded.startswith(head)))):
         problems.append(f"expected HEAD {head}, found {recorded!r}")
     if manifest and doc.get("project") not in (None, manifest.project.name):
         problems.append("project mismatch")
@@ -152,8 +160,11 @@ def evaluate(kind: str, doc: dict[str, Any] | None, *, manifest: Manifest | None
                 problems.append("manifest mismatch")
             if strict and manifest and meta.get("inputs") != input_inventory(manifest):
                 problems.append("input inventory mismatch")
-            if strict and (not head or meta.get("revision") != head):
+            if strict and (not head or not re.fullmatch("[0-9a-f]{40}|[0-9a-f]{64}", head)
+                           or meta.get("revision") != head):
                 problems.append("unverified revision")
+            if strict and (not meta.get("platform") or not meta.get("system") or meta.get("toolkit") != __version__):
+                problems.append("incompatible toolkit or missing platform")
     elif strict:
         problems.append("missing v0.4 evidence record")
     if strict and (not recorded or doc.get("git_dirty") is not False or not doc.get("project")):
@@ -169,7 +180,161 @@ def evaluate(kind: str, doc: dict[str, Any] | None, *, manifest: Manifest | None
                              "threshold_failures")
     ) or doc.get("baseline_ok") is False:
         return Verdict(State.FAIL, (f"{kind}: verification failed",))
-    if status != "PASS":
-        state = State(status) if status in {s.value for s in State} else State.INCOMPLETE
-        return Verdict(state, (f"{kind}: {status or 'no result'}",))
+    exploratory = (allow_incomplete_scorecard and kind == "scorecard" and status == "INCOMPLETE"
+                   and isinstance(doc.get("counts"), dict) and type(doc["counts"].get("MISSING")) is int
+                   and doc["counts"]["MISSING"] > 0)
+    if status != "PASS" and not exploratory:
+        try:
+            state = State(status)
+        except (ValueError, TypeError):
+            state = State.INCOMPLETE
+        offline = kind == "opr" and doc.get("source") == "offline-not-queried" and status == "INCOMPLETE"
+        return Verdict(state, (f"{kind}: {status or 'no result'}",), diagnostic_only=offline)
+    try:
+        _check_shape(kind, doc, strict)
+    except (KeyError, TypeError, AttributeError, ValueError) as exc:
+        return Verdict(State.INCOMPLETE, (f"{kind}: invalid measurements ({exc})",))
+    if kind == "resources" and (doc["stack_summary"].get("is_lower_bound") or
+                                 (doc.get("callgraph_summary") or {}).get("is_lower_bound")):
+        return Verdict(State.INCOMPLETE, ("resources: stack upper bound not verified",), diagnostic_only=True)
     return Verdict(State.PASS)
+
+
+def coverage_counts(doc: dict[str, Any], metric: str) -> tuple[int, int]:
+    """Return covered and instrumented counts over every independently measured cell."""
+    covered = count = 0
+    configs = doc.get("configs")
+    if not isinstance(configs, dict) or not configs:
+        raise ValueError("missing coverage configurations")
+    for name, entry in configs.items():
+        if not isinstance(entry, dict) or not isinstance(entry.get("totals"), dict):
+            raise ValueError(f"missing totals for {name}")
+        raw = entry["totals"].get(metric)
+        if not isinstance(raw, dict) or not all(type(raw.get(k)) is int and raw[k] >= 0
+                                                for k in ("count", "covered", "missed")):
+            raise ValueError(f"missing or invalid {metric} counts for {name}")
+        if raw["covered"] + raw["missed"] != raw["count"]:
+            raise ValueError(f"inconsistent {metric} counts for {name}")
+        covered += raw["covered"]
+        count += raw["count"]
+    return covered, count
+
+
+def _check_shape(kind: str, doc: dict, strict: bool) -> None:
+    """Reject empty successes. Every schema has distinct mandatory measurements."""
+    if kind == "coverage-export":
+        if not doc.get("config") or not doc.get("files_sha256"):
+            raise ValueError("incomplete coverage export")
+        return
+    if strict and doc.get("schema_version") != (1 if kind in {"sci", "opr", "embedded"} else 2):
+        raise ValueError("unsupported report schema")
+    if kind == "coverage":
+        for metric in ("regions", "lines", "branches", "mcdc"):
+            coverage_counts(doc, metric)
+        if strict and (doc.get("counting_rules_version") != 3 or doc.get("toolchain") not in ("gcc", "clang")
+                       or set(doc.get("export_sha256", {})) != set(doc["configs"])):
+            raise ValueError("missing coverage exports or incompatible counting rules")
+    elif kind == "svr":
+        cases = doc.get("test_cases")
+        summary = doc["summary"]
+        if not isinstance(cases, list) or not cases:
+            raise ValueError("missing executed cases")
+        if strict:
+            passed = sum(c.get("status") == "passed" for c in cases)
+            if (not passed or len(cases) != summary["total"] or passed != summary["passed"] or
+                    summary.get("failed") or summary.get("errors") or
+                    any(c.get("status") not in ("passed", "skipped") for c in cases) or
+                    (passed != len(cases) and not doc.get("skip_disposition"))):
+                raise ValueError("inconsistent test results")
+    elif kind == "trace":
+        if not isinstance(doc.get("requirements"), list) or not doc["requirements"]:
+            raise ValueError("missing requirements")
+        if doc["summary"]["total_requirements"] != len(doc["requirements"]):
+            raise ValueError("inconsistent requirement counts")
+    elif kind == "scorecard":
+        if not isinstance(doc.get("counts"), dict) or not doc.get("applicable_count"):
+            raise ValueError("missing scorecard totals")
+        if strict:
+            from collections import Counter
+            rows = doc["objectives"]
+            allowed = {"PREQUALIFIED", "PARTIAL", "INTEGRATOR_OWNED", "MISSING", "N/A"}
+            if (len({r["id"] for r in rows}) != len(rows) or len(rows) != 71
+                    or set(doc["counts"]) - allowed
+                    or (doc["status"] == "PASS" and doc["counts"].get("MISSING"))
+                    or Counter(r["status"] for r in rows) != Counter(doc["counts"])
+                    or doc["applicable_count"] != 71 - doc["counts"].get("N/A", 0)):
+                raise ValueError("inconsistent scorecard")
+    elif kind == "misra":
+        if not isinstance(doc.get("analyzers"), dict) or not doc["analyzers"]:
+            raise ValueError("missing analyzer results")
+        if strict and (doc.get("source_coverage_complete") is not True or doc.get("mapped_sources_missing")
+                       or not any(a.get("enabled") for a in doc["analyzers"].values())
+                       or any(a.get("enabled") and not a.get("completed") for a in doc["analyzers"].values())
+                       or (doc.get("mode") == "strict" and doc.get("undeviated_count") != 0)):
+            raise ValueError("incomplete analysis or outstanding strict findings")
+    elif kind == "resources":
+        if not doc.get("sections_total") or not doc.get("stack_summary"):
+            raise ValueError("missing resource measurements")
+        if strict and not doc["stack_summary"].get("function_count"):
+            raise ValueError("stack upper bound not verified")
+    elif kind == "embedded":
+        if "artifacts_checked" not in doc or (doc.get("profiles") and not doc["artifacts_checked"]):
+            raise ValueError("missing symbol check results")
+    elif kind == "target_test":
+        if doc.get("mode") not in ("custom_command", "qemu_cortex_m") or doc.get("target_exit_code") != 0:
+            raise ValueError("missing target execution results")
+        if strict and (doc.get("mode") == "custom_command" and doc.get("measurement_verified") is not True):
+            raise ValueError("exit-only command has no verified target measurement")
+    elif kind == "coupling":
+        summary = doc["summary"]
+        if any(type(summary.get(k)) is not int or summary[k] < 0 for k in ("control_edge_count", "mutable_global_count")):
+            raise ValueError("incomplete coupling measurements")
+        if summary.get("dynamic_coverage_attached") and not 0 <= summary["covered_control_edges"] <= summary["control_edge_count"]:
+            raise ValueError("impossible coupling counts")
+    elif kind == "do332":
+        if not isinstance(doc.get("object_inspection"), dict):
+            raise ValueError("missing object inspection")
+    elif kind == "sci":
+        if not doc["items"]["sources"]:
+            raise ValueError("missing source inventory")
+    elif kind == "opr":
+        if doc["source"] == "offline-not-queried" or len(doc["issues"]) != doc["open_count"]:
+            raise ValueError("unverified issue inventory")
+    else:
+        raise ValueError(f"unknown report kind {kind}")
+
+
+def matrix_gaps(manifest: Manifest, doc: dict, *, host: bool = False) -> list[str]:
+    """Require the full manifest matrix for each represented platform."""
+    plan = VerificationPlan.from_manifest(manifest)
+    if host and "svr" not in plan.enabled:
+        return ["host tests are disabled"]
+    if not host and not plan.coverage_configs:
+        return ["coverage is disabled"]
+    expected = (plan.host_entries or ("default",)) if host else plan.coverage_configs
+    rows = doc.get("matrix")
+    if rows is None:
+        if host:
+            if not plan.host_entries and doc.get("matrix_name", "default") == "default":
+                return []
+        elif set(doc.get("configs", {})) == set(expected) or (
+            "config" in doc and expected == (doc["config"],)
+        ):
+            return []
+    elif isinstance(rows, list) and rows and all(
+        isinstance(row, dict) and all(isinstance(row.get(k), str) and row[k] for k in ("platform", "name"))
+        for row in rows
+    ):
+        keys = {(row["platform"], row["name"]) for row in rows}
+        if (len(keys) == len(rows) and keys == {(label, name) for label, _ in keys for name in expected}
+                and ("configs" not in doc or set(doc["configs"]) == {f"{label}/{name}" for label, name in keys})):
+            return []
+    return [f"expected every configuration exactly once per platform: {expected}"]
+
+
+def coupling_matches(coupling: dict, coverage: dict) -> bool:
+    """A dynamic coupling result must use exactly the selected coverage exports."""
+    exports = coverage.get("export_sha256")
+    if "matrix" in coupling:
+        return bool(exports) and coupling.get("coverage_exports") == exports
+    return bool(exports) and {coupling.get("config"): coupling.get("coverage_export_sha256")} == exports

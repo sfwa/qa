@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -14,9 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .coverage import floor_percent, get_git_commit
+from .coverage import floor_percent, is_git_dirty
 from .manifest import Manifest, ManifestError
-from .scorecard import _verify_provenance
+from .evidence import State, evaluate, git_head, read_report
 
 DEFAULT_BADGE_SERVICE_URL = "https://sfwa-qa.e76.ch"
 QA_REPO_URL = "https://github.com/sfwa/qa"
@@ -51,16 +50,6 @@ def _format_target_name(raw: str | None) -> str | None:
     return trimmed[:48]
 
 
-def _load_json_file(path: Path) -> dict[str, Any]:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise RuntimeError(f"Failed to read JSON evidence file {path}: {exc}") from exc
-    if not isinstance(data, dict):
-        raise RuntimeError(f"Expected JSON object in {path}")
-    return data
-
-
 def _load_optional_evidence(
     directory: Path | None,
     filename: str,
@@ -71,7 +60,7 @@ def _load_optional_evidence(
         return None
     if directory.is_file():
         rc = directory.resolve()
-        return f"{filename} ({rc})", _load_json_file(rc)
+        return f"{filename} ({rc})", read_report(rc)
     candidates = [directory / filename]
     if qdp_category:
         candidates.append(directory / "evidence" / qdp_category / filename)
@@ -79,8 +68,8 @@ def _load_optional_evidence(
     for cand in candidates:
         if cand.is_file():
             rc = cand.resolve()
-            return f"{filename} ({rc})", _load_json_file(rc)
-    return None
+            return f"{filename} ({rc})", read_report(rc)
+    raise RuntimeError(f"Missing {filename} in {directory}")
 
 
 def _discover_coverage_results(coverage_dirs: list[Path] | None) -> list[tuple[str, dict[str, Any]]]:
@@ -104,13 +93,15 @@ def _discover_coverage_results(coverage_dirs: list[Path] | None) -> list[tuple[s
             for sub in sorted(p.glob("*/coverage_result.json")):
                 if sub.is_file():
                     candidates.append(sub)
+        if not candidates:
+            raise RuntimeError(f"Missing coverage_result.json in {p}")
         for cand in candidates:
             rc = cand.resolve()
             if rc in seen_paths:
                 continue
             seen_paths.add(rc)
             label = f"coverage_result.json ({rc})"
-            found.append((label, _load_json_file(rc)))
+            found.append((label, read_report(rc)))
     return found
 
 
@@ -122,20 +113,18 @@ def _find_scorecard_result(
         return None
     if scorecard_dir.is_file():
         rc = scorecard_dir.resolve()
-        return f"{rc.name} ({rc})", _load_json_file(rc)
-    if not scorecard_dir.is_dir():
-        return None
+        return f"{rc.name} ({rc})", read_report(rc)
     preferred_name = f"scorecard_dal_{default_dal.upper()}.json"
     for base in (scorecard_dir, scorecard_dir / "evidence" / "scorecard", scorecard_dir / "evidence"):
         preferred = base / preferred_name
         if preferred.is_file():
             rc = preferred.resolve()
-            return f"{rc.name} ({rc})", _load_json_file(rc)
+            return f"{rc.name} ({rc})", read_report(rc)
         matches = sorted(base.glob("scorecard_dal_*.json"))
         if matches:
             rc = matches[0].resolve()
-            return f"{rc.name} ({rc})", _load_json_file(rc)
-    return None
+            return f"{rc.name} ({rc})", read_report(rc)
+    raise RuntimeError(f"Missing scorecard in {scorecard_dir}")
 
 
 def _extract_coverage_gate(cov_docs: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
@@ -187,11 +176,14 @@ def _extract_coverage_gate(cov_docs: list[tuple[str, dict[str, Any]]]) -> dict[s
                 # Multi-config doc failed without per-config attribution (e.g. baseline regression)
                 cfg_pass = False
 
-            existing = per_config.get(cfg_name)
+            platform = doc.get("evidence", {}).get("platform", "local")
+            key = cfg_name if doc.get("matrix") else f"{platform}/{cfg_name}"
+            existing = per_config.get(key)
             if existing is None:
-                per_config[cfg_name] = {"passed": cfg_pass, "totals": totals}
+                per_config[key] = {"passed": cfg_pass, "totals": totals}
             else:
-                # Fail always wins if the same config is supplied more than once.
+                if existing["passed"] == cfg_pass and existing["totals"] != totals:
+                    raise RuntimeError(f"Conflicting coverage measurements for {key}")
                 if not cfg_pass:
                     existing["passed"] = False
                     existing["totals"] = totals
@@ -386,9 +378,11 @@ def _extract_trace_gate(rtm_doc: dict[str, Any], manifest: Manifest) -> dict[str
         gate["traced_percent"] = floor_percent(min(covered, total), total)
 
     if manifest.trace.require_robustness_tests:
-        violations = rtm_doc.get("violations") or []
-        has_rob_gap = any(isinstance(v, str) and "robustness" in v.lower() for v in violations)
-        gate["robustness_tests"] = (status == "pass") and not has_rob_gap
+        required = [r for r in reqs or [] if "test" in r.get("verification", [])]
+        gate["robustness_tests"] = bool(
+            status == "pass" and rtm_doc.get("svr_sha256") and required
+            and all("robustness" in r.get("passed_test_types", []) for r in required)
+        )
 
     return gate
 
@@ -446,8 +440,10 @@ def _extract_scorecard_gate(sc_doc: dict[str, Any]) -> dict[str, Any]:
         gate["dal"] = dal.strip().upper()[:8]
 
     if applicable > 0:
-        satisfied = min(prequal + partial, applicable)
-        gate["objectives_satisfied"] = satisfied
+        gate["objectives_satisfied"] = min(prequal, applicable)
+        gate["objectives_partial"] = partial
+        gate["objectives_integrator_owned"] = int(counts.get("INTEGRATOR_OWNED", 0))
+        gate["objectives_missing"] = missing
         gate["objectives_total"] = applicable
 
     return gate
@@ -499,20 +495,6 @@ def parse_gate_status_overrides(items: list[str] | None) -> dict[str, str]:
     return overrides
 
 
-def _get_full_git_commit(root: Path) -> str | None:
-    try:
-        res = subprocess.run(
-            ["git", "-C", str(root), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode == 0 and res.stdout.strip():
-            return res.stdout.strip()
-    except OSError:
-        pass
-    return get_git_commit(root)
-
-
 def build_badge_payload(
     manifest: Manifest,
     *,
@@ -533,7 +515,10 @@ def build_badge_payload(
     require_git_commit: bool = False,
 ) -> dict[str, Any]:
     """Assemble and provenance-verify a schema v1 badge payload from live evidence."""
-    head_commit = git_commit or _get_full_git_commit(manifest.root)
+    head = git_head(manifest.root)
+    if require_git_commit and (not head or (git_commit and git_commit != head) or is_git_dirty(manifest.root)):
+        raise RuntimeError("Strict badges require a clean checkout at the reported revision")
+    head_commit = git_commit or head
 
     cov_docs = _discover_coverage_results(coverage_dirs)
     misra_pair = _load_optional_evidence(misra_dir, "misra.json", qdp_category="misra")
@@ -545,30 +530,23 @@ def build_badge_payload(
     do332_pair = _load_optional_evidence(do332_dir, "do332.json", qdp_category="do332")
     scorecard_pair = _find_scorecard_result(scorecard_dir, manifest.scorecard.default_dal)
 
-    loaded_for_provenance: dict[str, dict[str, Any] | None] = {}
-    for label, doc in cov_docs:
-        loaded_for_provenance[label] = doc
-    for pair in (
-        misra_pair,
-        emb_pair,
-        res_pair,
-        tt_pair,
-        trace_pair,
-        coupling_pair,
-        do332_pair,
-        scorecard_pair,
-    ):
-        if pair is not None:
-            loaded_for_provenance[pair[0]] = pair[1]
-
-    provenance_violations = _verify_provenance(
-        head_commit,
-        loaded_for_provenance,
-        require_git_commit=require_git_commit,
-    )
-    if provenance_violations:
-        detail = "\n".join(f"  - {v}" for v in provenance_violations)
-        raise RuntimeError(f"Evidence provenance mismatch detected:\n{detail}")
+    evidence = [("coverage", pair) for pair in cov_docs]
+    evidence.extend((kind, pair) for kind, pair in (
+        ("misra", misra_pair), ("embedded", emb_pair), ("resources", res_pair),
+        ("target_test", tt_pair), ("trace", trace_pair), ("coupling", coupling_pair),
+        ("do332", do332_pair), ("scorecard", scorecard_pair),
+    ) if pair is not None)
+    overrides: dict[str, str] = {}
+    for kind, (label, doc) in evidence:
+        verdict = evaluate(kind, doc, manifest=manifest, head=head_commit, strict=require_git_commit,
+                           allow_incomplete_scorecard=True)
+        if verdict.state == State.FAIL:
+            overrides["static_analysis" if kind == "misra" else kind] = "fail"
+        elif kind == "resources" and verdict.diagnostic_only:
+            overrides["resources"] = "warn"
+        elif not verdict.passed:
+            detail = ", ".join(verdict.reasons)
+            raise RuntimeError(f"Evidence provenance mismatch or incomplete report {label}: {detail}")
 
     gates: dict[str, dict[str, Any]] = {}
     if cov_docs:
@@ -594,11 +572,16 @@ def build_badge_payload(
     if scorecard_pair is not None:
         gates["scorecard"] = _extract_scorecard_gate(scorecard_pair[1])
 
+    for name, status in overrides.items():
+        gates[name]["status"] = status
+
     # Apply explicit gate status overrides (fail always wins; never upgrade a failed artifact to pass).
     for gname, gstatus in (gate_status_overrides or {}).items():
         if gname in gates:
             if gstatus == "fail" or (gstatus == "warn" and gates[gname]["status"] == "pass"):
                 gates[gname]["status"] = gstatus
+        elif gstatus == "pass":
+            raise ManifestError(f"Cannot mark {gname} as passing without evidence")
         else:
             gates[gname] = {"status": gstatus}
 
@@ -617,7 +600,7 @@ def build_badge_payload(
 
     if any(s == "fail" for s in statuses) or overall_status == "fail":
         effective_overall = "fail"
-    elif any(s == "warn" for s in statuses) or overall_status == "partial":
+    elif "pass" not in statuses or "warn" in statuses or overall_status == "partial":
         effective_overall = "partial"
     else:
         effective_overall = "pass"
@@ -811,7 +794,7 @@ def run_publish_badges(
         overall_status=overall_status,
         repository=repository,
         is_default_branch=is_default_branch,
-        require_git_commit=require_git_commit,
+        require_git_commit=require_git_commit or not dry_run,
     )
 
     if out_path is not None:

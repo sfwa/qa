@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import gzip
 import hashlib
 import json
 import os
@@ -10,110 +11,111 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from . import QA_ROOT, __version__
-from .coverage import commits_match, get_git_commit, is_git_dirty, probe_tool_version
-from .manifest import Manifest, ManifestError, resolve_project_files
-from .test_report import sha256_file
-
-_QDP_MARKER = ".sfwa-qdp-manifest"
-
-
-def _is_recognized_qdp_dir(path: Path) -> bool:
-    """Return True if `path` is empty or clearly a prior sfwa-qa QDP directory safe to replace."""
-    if not path.is_dir():
-        return False
-    entries = list(path.iterdir())
-    if not entries:
-        return True
-    if (path / _QDP_MARKER).is_file():
-        return True
-    return (
-        (path / "SCI.json").is_file()
-        and (path / "VDD.md").is_file()
-        and (path / "SHA256SUMS.txt").is_file()
-    )
+from .coverage import is_git_dirty, probe_tool_version
+from .evidence import file_digest as sha256_file, git_head, read_report, stamp
+from .manifest import Manifest, resolve_project_files
+from .package_verify import CHECKSUMS, MARKER, PRIMARY, check_tracked, checksums, verify_directory, verify_package
 
 
-def _validate_bundled_evidence(
-    evidence_dir: Path,
-    *,
-    expected_commit: str | None,
-    require_git_commit: bool = False,
-) -> list[str]:
-    """Validate revision provenance, cleanliness, and pass status of every bundled JSON evidence file (N17, N18)."""
-    errors: list[str] = []
-    observed_commits: dict[str, str] = {}
-    missing_commits: list[str] = []
+def _check_destination(path: Path, project: str) -> None:
+    """Allow replacement only of intact packages for this project or empty directories."""
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        raise RuntimeError(f"Refusing to replace {path}: expected a dedicated QDP directory")
+    if path.exists() and any(path.iterdir()):
+        marker = path / MARKER
+        if (not marker.is_file() or marker.is_symlink()
+                or read_report(marker).get("project") != project):
+            raise RuntimeError(f"Refusing to overwrite unrelated directory: {path}")
+        verify_directory(path)
 
-    if require_git_commit and expected_commit is None:
-        errors.append("SCI git_commit is unknown (--require-git-commit requires a valid git HEAD revision)")
 
-    for jf in sorted(evidence_dir.rglob("*.json")):
-        rel = jf.relative_to(evidence_dir).as_posix()
-        # Skip checked-in baseline files at root of evidence/ (only validate live subdirectory evidence).
-        if "/" not in rel:
-            continue
+def _copy_evidence(evidence: Path, category: str, source: Path) -> None:
+    """Copy each report and its recognized sidecars, retaining the matrix layout."""
+    primary = PRIMARY[category]
+    if not source.is_dir() or source.is_symlink():
+        raise RuntimeError(f"Invalid {category} evidence directory: {source}")
+    reports = sorted(source.rglob(primary))
+    if not reports or not any(report.parent == source for report in reports):
+        raise RuntimeError(f"Missing {primary} in supplied {category} directory: {source}")
+    sidecars = {
+        "svr": ("junit.xml", "junit.provenance.json"),
+        "coverage": ("report.txt", "summary.json", "metadata.json", "template_inventory.json",
+                     "coverage.json", "mcdc.txt", "functions.txt"),
+    }
+    for report in reports:
+        parent = report.parent
+        destination = evidence / category / parent.relative_to(source)
+        destination.mkdir(parents=True, exist_ok=True)
+        names = [report.name, report.with_suffix(".md").name, *sidecars.get(category, ())]
+        for name in names:
+            src = parent / name
+            if src.is_symlink() or (src.exists() and not src.is_file()):
+                raise RuntimeError(f"Invalid evidence file: {src}")
+            if src.is_file():
+                shutil.copyfile(src, destination / name)
+
+
+def _generation_time(root: Path) -> str:
+    epoch = os.environ.get("SOURCE_DATE_EPOCH") or _git_output(root, "log", "-1", "--format=%ct")
+    try:
+        generated = datetime.fromtimestamp(int(epoch), timezone.utc) if epoch else datetime.now(timezone.utc)
+    except (ValueError, OSError, OverflowError) as exc:
+        raise RuntimeError("Invalid SOURCE_DATE_EPOCH") from exc
+    return generated.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _write_archive(root: Path, output: Path, prefix: str) -> None:
+    # Suppress gzip's filename and clock, and normalize filesystem-dependent tar metadata.
+    with output.open("wb") as stream, gzip.GzipFile(filename="", mode="wb", fileobj=stream, mtime=0) as gz:
+        with tarfile.open(fileobj=gz, mode="w|") as archive:
+            for path in sorted(p for p in root.rglob("*") if p.is_file()):
+                info = tarfile.TarInfo(f"{prefix}/{path.relative_to(root).as_posix()}")
+                info.size = path.stat().st_size
+                with path.open("rb") as data:
+                    archive.addfile(info, data)
+
+
+def _publish(staged: Path, destination: Path, tarball: Path | None, prefix: str) -> None:
+    """Prepare both outputs before replacing either. Roll back if a rename fails."""
+    pending = None
+    if tarball:
+        if tarball.is_symlink() or tarball.resolve().is_relative_to(destination):
+            raise RuntimeError("Choose a separate regular file outside the QDP directory for --tarball")
+        if tarball.exists():
+            if not tarball.is_file():
+                raise RuntimeError(f"Invalid archive destination: {tarball}")
+            verify_package(tarball)
+        tarball.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=tarball.parent, delete=False) as stream:
+            pending = Path(stream.name)
+    backup = staged.parent / (staged.name + ".previous")
+    try:
+        if pending:
+            _write_archive(staged, pending, prefix)
+            verify_package(pending)
+        if destination.exists():
+            destination.rename(backup)
         try:
-            doc = json.loads(jf.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            continue
-        if not isinstance(doc, dict):
-            continue
-
-        # Check revision provenance and cleanliness (N17)
-        is_reused_svr = rel == "svr/svr.json" and doc.get("provenance_mode") == "imported_reused_with_justification"
-        if not is_reused_svr and doc.get("git_dirty") is True:
-            errors.append(f"Bundled evidence '{rel}' was generated from a dirty working tree (git_dirty=true)")
-        if "git_commit" in doc and not is_reused_svr:
-            ev_commit = doc.get("git_commit")
-            if expected_commit is not None and not commits_match(expected_commit, ev_commit):
-                errors.append(
-                    f"Bundled evidence '{rel}' has git_commit={ev_commit!r}, which does not match SCI git_commit={expected_commit!r}"
-                )
-            elif require_git_commit and not (isinstance(ev_commit, str) and ev_commit.strip()):
-                errors.append(f"Bundled evidence '{rel}' has no git_commit (required by --require-git-commit)")
-            if isinstance(ev_commit, str) and ev_commit.strip():
-                observed_commits[rel] = ev_commit.strip()
-            else:
-                missing_commits.append(rel)
-
-        # Reject failed live verification evidence across all report schemas (N18)
-        if doc.get("status") == "FAIL":
-            errors.append(f"Bundled evidence '{rel}' recorded status=FAIL")
-        summary_obj = doc.get("summary")
-        if isinstance(summary_obj, dict):
-            if summary_obj.get("overall_status") == "FAIL":
-                errors.append(f"Bundled evidence '{rel}' recorded overall_status=FAIL")
-            if int(summary_obj.get("violation_count") or 0) > 0:
-                errors.append(
-                    f"Bundled evidence '{rel}' recorded summary.violation_count={summary_obj['violation_count']}"
-                )
-        if isinstance(doc.get("violations"), list) and doc["violations"]:
-            errors.append(f"Bundled evidence '{rel}' recorded {len(doc['violations'])} violation(s)")
-        if isinstance(doc.get("budget_violations"), list) and doc["budget_violations"]:
-            errors.append(f"Bundled evidence '{rel}' recorded {len(doc['budget_violations'])} budget violation(s)")
-        if doc.get("provenance_violations"):
-            errors.append(f"Bundled evidence '{rel}' recorded provenance_violations={doc['provenance_violations']}")
-        if doc.get("provenance_errors"):
-            errors.append(f"Bundled evidence '{rel}' recorded provenance_errors={doc['provenance_errors']}")
-
-    if expected_commit is None and observed_commits:
-        if missing_commits:
-            errors.append(
-                f"Cross-artifact provenance gap: {missing_commits} lacked git_commit while {sorted(observed_commits)} recorded revisions"
-            )
-        if len(observed_commits) >= 2:
-            items = list(observed_commits.items())
-            ref_rel, ref_c = items[0]
-            for other_rel, other_c in items[1:]:
-                if not commits_match(ref_c, other_c):
-                    errors.append(f"Cross-artifact commit mismatch: '{ref_rel}' ({ref_c}) vs '{other_rel}' ({other_c})")
-
-    return errors
+            staged.rename(destination)
+            if pending:
+                pending.replace(tarball)
+        except BaseException:
+            if not staged.exists():
+                destination.rename(staged)
+            if backup.exists():
+                backup.rename(destination)
+            raise
+        if backup.exists():
+            shutil.rmtree(backup)
+    finally:
+        if pending:
+            pending.unlink(missing_ok=True)
 
 
 def _is_dockerignored(rel_posix: str, patterns: list[str]) -> bool:
@@ -194,6 +196,8 @@ def _resolve_version(root: Path, override: str | None) -> str:
 
 
 def _collect_category_files(root: Path, patterns: tuple[str, ...], exclude: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    # A trailing ** only matches directories on Python 3.11/3.12.
+    patterns = tuple(p + "/*" if p.endswith("/**") else p for p in patterns)
     files = resolve_project_files(root, patterns, exclude)
     root_res = root.resolve()
     out: list[dict[str, Any]] = []
@@ -231,8 +235,10 @@ def _collect_build_qa_files(manifest: Manifest) -> list[dict[str, Any]]:
             continue
         p = (manifest.root / rel).resolve()
         if p.is_file():
+            if not p.is_relative_to(manifest.root):
+                raise RuntimeError(f"QA input outside project: {rel}")
             seen.add(rel)
-            out.append({"path": rel, "size_bytes": p.stat().st_size, "sha256": sha256_file(p)})
+            out.append({"path": p.relative_to(manifest.root).as_posix(), "size_bytes": p.stat().st_size, "sha256": sha256_file(p)})
     return out
 
 
@@ -241,45 +247,59 @@ def _build_opr_snapshot(
     *,
     opr_file: Path | None,
     fetch_gh_issues: bool,
+    generated_utc: str,
 ) -> dict[str, Any]:
     safety_labels = set(manifest.prequal.opr_safety_labels)
+    if opr_file is not None and fetch_gh_issues:
+        raise RuntimeError("Choose only one of --opr-file and --fetch-gh-issues")
     if opr_file is not None:
-        raw = json.loads(opr_file.read_text(encoding="utf-8"))
-        issues = raw if isinstance(raw, list) else raw.get("issues", [])
+        try:
+            raw = json.loads(opr_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"Could not load OPR export {opr_file}: {exc}") from exc
+        issues = raw.get("issues") if isinstance(raw, dict) else raw
+        if isinstance(raw, dict) and (raw.get("source") == "offline-not-queried" or
+                                     raw.get("project", manifest.project.name) != manifest.project.name):
+            raise RuntimeError("OPR export is unqueried or belongs to another project")
         source = f"file:{opr_file.name}"
     elif fetch_gh_issues:
         gh_bin = shutil.which("gh")
         if gh_bin is None:
             raise RuntimeError("--fetch-gh-issues requested but `gh` CLI is not on PATH")
         res = subprocess.run(
-            [
-                gh_bin,
-                "issue",
-                "list",
-                "-R",
-                manifest.project.name,
-                "--state",
-                "open",
-                "--limit",
-                "200",
-                "--json",
-                "number,title,labels,state,createdAt,updatedAt,url",
-            ],
-            capture_output=True,
-            text=True,
+            [gh_bin, "api", "--paginate", "--slurp",
+             f"repos/{manifest.project.name}/issues?state=open&per_page=100"],
+            capture_output=True, text=True,
         )
-        if res.returncode != 0:
-            raise RuntimeError(f"Failed to query GitHub issues for {manifest.project.name}:\n{res.stderr.strip()}")
-        issues = json.loads(res.stdout)
+        if res.returncode:
+            raise RuntimeError(f"Failed to query GitHub issues for {manifest.project.name}: {res.stderr.strip()}")
+        try:
+            pages = json.loads(res.stdout)
+        except ValueError as exc:
+            raise RuntimeError("Invalid response from GitHub issues API") from exc
+        if not isinstance(pages, list) or not pages or not all(isinstance(page, list) for page in pages):
+            raise RuntimeError("Invalid response from GitHub issues API")
+        issues = [item for page in pages for item in page]
         source = "github-issues"
     else:
         issues = []
         source = "offline-not-queried"
+    if not isinstance(issues, list) or not all(isinstance(i, dict) for i in issues):
+        raise RuntimeError("Expected an array of issues in OPR export")
 
     normalized: list[dict[str, Any]] = []
     safety_count = 0
     for item in issues:
+        if "pull_request" in item or str(item.get("state", "OPEN")).upper() == "CLOSED":
+            continue
+        if str(item.get("state", "OPEN")).upper() != "OPEN" or item.get("number", item.get("id")) is None:
+            raise RuntimeError("Invalid issue state or missing ID in OPR export")
         raw_labels = item.get("labels", [])
+        if not isinstance(raw_labels, list) or not all(
+            isinstance(label, str) or (isinstance(label, dict) and isinstance(label.get("name"), str))
+            for label in raw_labels
+        ):
+            raise RuntimeError("Invalid issue labels in OPR export")
         labels = [
             lbl["name"] if isinstance(lbl, dict) else str(lbl)
             for lbl in raw_labels
@@ -296,7 +316,7 @@ def _build_opr_snapshot(
                 "safety_relevant": is_safety,
                 "created_at": item.get("createdAt", item.get("created_at", "")),
                 "updated_at": item.get("updatedAt", item.get("updated_at", "")),
-                "url": item.get("url", ""),
+                "url": item.get("html_url", item.get("url", "")),
             }
         )
 
@@ -304,9 +324,10 @@ def _build_opr_snapshot(
         "schema_version": 1,
         "project": manifest.project.name,
         "source": source,
-        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "open_count": len(normalized),
-        "safety_relevant_count": safety_count,
+        "generated_utc": generated_utc,
+        "status": "INCOMPLETE" if source == "offline-not-queried" else "PASS",
+        "open_count": None if source == "offline-not-queried" else len(normalized),
+        "safety_relevant_count": None if source == "offline-not-queried" else safety_count,
         "safety_labels": sorted(safety_labels),
         "issues": normalized,
     }
@@ -357,6 +378,7 @@ def _render_vdd_markdown(
     prev_tag: str | None,
     commits: list[str],
     opr: dict[str, Any],
+    reports: list[str],
 ) -> str:
     lines: list[str] = [
         f"# {manifest.project.name} — Version Description Document (VDD)",
@@ -368,6 +390,7 @@ def _render_vdd_markdown(
         f"- **Languages:** `{', '.join(manifest.project.languages)}`",
         f"- **SPDX License:** `{manifest.prequal.spdx_license or 'unspecified'}`",
         f"- **Previous Baseline:** `{prev_tag or '(initial baseline)'}`",
+        "- **Open Problem Reports (OPRs):** Unknown (not queried)" if opr["open_count"] is None else
         f"- **Open Problem Reports (OPRs):** {opr['open_count']} open ({opr['safety_relevant_count']} safety-relevant; source: `{opr['source']}`)",
         "",
         "## Included Pre-Qualification Artifacts",
@@ -375,7 +398,7 @@ def _render_vdd_markdown(
         "- `SCI.json` / `SCI.md` — Software Configuration Index & SHA-256 inventory",
         "- `VDD.md` — Version Description Document & change history",
         "- `OPR.json` / `OPR.md` — Open Problem Reports snapshot",
-        "- `evidence/` — Coverage baselines, MISRA deviations/baseline, Safety Manual, deactivated-code registry, SVR, target SVR, RTM, resource bounds, data/control coupling, DO-332 audit, and DO-178C scorecard",
+        "- Live evidence in `evidence/` — " + (", ".join(reports) if reports else "none supplied"),
         "- `SHA256SUMS.txt` — Cryptographic integrity manifest of the entire package",
         "",
         "## Change History",
@@ -396,6 +419,7 @@ def _render_opr_markdown(opr: dict[str, Any]) -> str:
         "",
         f"- **Source:** `{opr['source']}`",
         f"- **Generated (UTC):** `{opr['generated_utc']}`",
+        "- **Open issues:** Unknown (not queried)" if opr["open_count"] is None else
         f"- **Open issues:** {opr['open_count']} ({opr['safety_relevant_count']} safety-relevant)",
         "",
     ]
@@ -430,6 +454,7 @@ def run_release_pack(
     fetch_gh_issues: bool = False,
     svr_dir: Path | None = None,
     resources_dir: Path | None = None,
+    embedded_dir: Path | None = None,
     coverage_dir: Path | None = None,
     misra_dir: Path | None = None,
     trace_dir: Path | None = None,
@@ -440,28 +465,25 @@ def run_release_pack(
     require_clean_git: bool = False,
     require_git_commit: bool = False,
 ) -> int:
-    import tempfile
     from .manifest import validate_safety_manual
 
     if manifest.prequal.safety_manual:
         sm_path = manifest.root / manifest.prequal.safety_manual
         validate_safety_manual(sm_path)
 
+    head = git_head(manifest.root)
+    if (require_clean_git or require_git_commit) and not head:
+        raise RuntimeError("Release packaging requires a valid git HEAD revision")
     dirty = is_git_dirty(manifest.root)
-    if require_clean_git and dirty:
-        raise RuntimeError("Working tree is dirty and --require-clean-git was specified.")
+    if (require_clean_git or require_git_commit) and dirty:
+        raise RuntimeError("Working tree is dirty and clean evidence is required.")
 
     ver = _resolve_version(manifest.root, version)
     safe_ver = ver.replace("/", "_")
-    pack_dir = (out_dir or (manifest.root / f"build-qdp-{safe_ver}")).resolve()
-
-    # Data-loss guard: never delete an existing non-empty directory unless it is a recognized prior QDP.
-    if pack_dir.exists():
-        if not _is_recognized_qdp_dir(pack_dir):
-            raise RuntimeError(
-                f"Refusing to overwrite non-empty directory '{pack_dir}': it is not a recognized sfwa-qa QDP "
-                f"(missing {_QDP_MARKER!r} or SCI.json/VDD.md/SHA256SUMS.txt). Choose a dedicated --out-dir."
-            )
+    destination = out_dir or manifest.root / f"build-qdp-{safe_ver}"
+    _check_destination(destination, manifest.project.name)
+    pack_dir = destination.resolve()
+    generated_utc = _generation_time(manifest.root)
 
     pack_dir.parent.mkdir(parents=True, exist_ok=True)
     staging_dir = Path(tempfile.mkdtemp(prefix=f".{pack_dir.name}.staging-", dir=str(pack_dir.parent)))
@@ -491,31 +513,39 @@ def run_release_pack(
 
         spec_patterns = tuple(dict.fromkeys((*manifest.prequal.spec_files, *manifest.trace.specs)))
 
+        test_patterns = (*manifest.prequal.test_files, *manifest.trace.test_files, *manifest.target_test.test_sources)
         sci: dict[str, Any] = {
             "schema_version": 1,
             "project": manifest.project.name,
             "version": ver,
-            "git_commit": get_git_commit(manifest.root),
+            "git_commit": head,
             "git_branch": _git_output(manifest.root, "rev-parse", "--abbrev-ref", "HEAD"),
             "git_dirty": dirty,
-            "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "generated_utc": generated_utc,
             "spdx_license": manifest.prequal.spdx_license,
             "license_file_present": (manifest.root / "LICENSE").is_file(),
             "qa_toolkit": {
                 "version": __version__,
-                "commit": get_git_commit(QA_ROOT),
+                "commit": git_head(QA_ROOT),
                 "container_image_digest": os.environ.get("SFWA_QA_IMAGE_DIGEST") or None,
             },
             "toolchains": toolchains,
             "items": {
                 "sources": _collect_category_files(manifest.root, manifest.project.sources, manifest.project.exclude),
                 "specifications": _collect_category_files(manifest.root, spec_patterns),
-                "tests": _collect_category_files(manifest.root, manifest.prequal.test_files),
+                "tests": _collect_category_files(manifest.root, test_patterns),
                 "build_and_qa": _collect_build_qa_files(manifest),
             },
         }
 
-        opr = _build_opr_snapshot(manifest, opr_file=opr_file, fetch_gh_issues=fetch_gh_issues)
+        if require_clean_git and not require_git_commit:
+            check_tracked(manifest.root, sci["items"], head)
+        sci["status"] = "PASS" if sci["items"]["sources"] else "INCOMPLETE"
+        stamp(manifest, "sci", sci, revision=head)
+        opr = _build_opr_snapshot(manifest, opr_file=opr_file, fetch_gh_issues=fetch_gh_issues,
+                                  generated_utc=generated_utc)
+        opr.update(git_commit=head, git_dirty=dirty)
+        stamp(manifest, "opr", opr, revision=head)
 
         # Copy checked-in and generated verification evidence into evidence/
         checked_in_evidence = [
@@ -532,95 +562,49 @@ def run_release_pack(
             src = (manifest.root / rel).resolve()
             if src.is_file():
                 dst = evidence_dir / Path(rel).name
-                shutil.copy2(src, dst)
+                if dst.exists() and sha256_file(src) != sha256_file(dst):
+                    raise RuntimeError(f"Conflicting evidence filenames: {src.name}")
+                shutil.copyfile(src, dst)
 
-        for cat_name, opt_dir, names in (
-            ("svr", svr_dir, ("svr.json", "svr.md", "junit.xml", "junit.provenance.json")),
-            ("target_svr", target_svr_dir, ("target_svr.json", "target_svr.md")),
-            ("resources", resources_dir, ("resources.json", "resources.md")),
-            ("coverage", coverage_dir, ("coverage_result.json", "report.txt", "summary.json", "metadata.json", "template_inventory.json")),
-            ("misra", misra_dir, ("misra.json", "misra.md")),
-            ("trace", trace_dir, ("rtm.json", "rtm.md")),
-            ("coupling", coupling_dir, ("coupling.json", "coupling.md")),
-            ("do332", do332_dir, ("do332.json", "do332.md")),
-        ):
-            if opt_dir is None:
-                continue
-            for fname in names:
-                src = (opt_dir / fname).resolve()
-                if src.is_file():
-                    dst_sub = evidence_dir / cat_name
-                    dst_sub.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst_sub / fname)
+        directories = {
+            "svr": svr_dir, "target_svr": target_svr_dir, "resources": resources_dir,
+            "embedded": embedded_dir, "coverage": coverage_dir, "misra": misra_dir,
+            "trace": trace_dir, "coupling": coupling_dir, "do332": do332_dir, "scorecard": scorecard_dir,
+        }
+        for category, source in directories.items():
+            if source is not None:
+                _copy_evidence(evidence_dir, category, source)
 
-        if scorecard_dir is not None and scorecard_dir.is_dir():
-            for src in sorted(scorecard_dir.glob("scorecard_dal_*.*")):
-                if src.is_file() and src.suffix in (".json", ".md"):
-                    dst_sub = evidence_dir / "scorecard"
-                    dst_sub.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, dst_sub / src.name)
-
-        # Verify revision provenance & pass status of all bundled evidence before publishing QDP.
-        ev_errors = _validate_bundled_evidence(
-            evidence_dir,
-            expected_commit=sci["git_commit"],
-            require_git_commit=require_git_commit,
-        )
-        if ev_errors:
-            raise RuntimeError(
-                "QDP evidence validation failed (refusing to package inconsistent or failed evidence):\n  - "
-                + "\n  - ".join(ev_errors)
-            )
-
-        (staging_dir / _QDP_MARKER).write_text(
-            json.dumps({"generator": "sfwa-qa", "version": __version__, "project": manifest.project.name}, indent=2) + "\n",
-            encoding="utf-8",
-        )
+        marker = {"generator": "sfwa-qa", "version": __version__, "project": manifest.project.name,
+                  "require_git_commit": require_git_commit}
+        (staging_dir / MARKER).write_text(json.dumps(marker, indent=2) + "\n", encoding="utf-8")
         (staging_dir / "SCI.json").write_text(json.dumps(sci, indent=2) + "\n", encoding="utf-8")
         (staging_dir / "SCI.md").write_text(_render_sci_markdown(sci), encoding="utf-8")
         (staging_dir / "VDD.md").write_text(
-            _render_vdd_markdown(manifest, version=ver, prev_tag=eff_prev, commits=commits, opr=opr),
+            _render_vdd_markdown(manifest, version=ver, prev_tag=eff_prev, commits=commits, opr=opr,
+                                 reports=[k for k, v in directories.items() if v is not None]),
             encoding="utf-8",
         )
         (staging_dir / "OPR.json").write_text(json.dumps(opr, indent=2) + "\n", encoding="utf-8")
         (staging_dir / "OPR.md").write_text(_render_opr_markdown(opr), encoding="utf-8")
 
-        # Compute deterministic SHA256SUMS.txt over all files in the QDP
-        sum_lines: list[str] = []
-        all_pack_files = sorted(p for p in staging_dir.rglob("*") if p.is_file() and p.name != "SHA256SUMS.txt")
-        for p in all_pack_files:
-            rel = p.relative_to(staging_dir).as_posix()
-            sum_lines.append(f"{sha256_file(p)}  {rel}")
-        (staging_dir / "SHA256SUMS.txt").write_text("\n".join(sum_lines) + "\n", encoding="utf-8")
-
-        # Replace existing recognized QDP directory only after full assembly & validation succeeded.
-        if pack_dir.exists():
-            shutil.rmtree(pack_dir)
-        staging_dir.rename(pack_dir)
-    except BaseException:
+        contents = checksums(staging_dir)
+        (staging_dir / CHECKSUMS).write_text(
+            "".join(f"{value}  {name}\n" for name, value in contents.items()), encoding="utf-8"
+        )
+        verify_directory(staging_dir, manifest)
+        prefix = f"{manifest.project.name.replace('/', '-')}-qdp-{safe_ver}"
+        _publish(staging_dir, pack_dir, tarball, prefix)
+    finally:
         if staging_dir.exists():
             shutil.rmtree(staging_dir, ignore_errors=True)
-        raise
 
-    if tarball is not None:
-        tb_path = tarball.resolve()
-        tb_path.parent.mkdir(parents=True, exist_ok=True)
-        archive_root = f"{manifest.project.name.replace('/', '-')}-qdp-{safe_ver}"
-        with tarfile.open(tb_path, "w:gz") as tf:
-            for p in sorted(p for p in pack_dir.rglob("*") if p.is_file()):
-                rel = p.relative_to(pack_dir).as_posix()
-                info = tf.gettarinfo(str(p), arcname=f"{archive_root}/{rel}")
-                info.uid = 0
-                info.gid = 0
-                info.uname = "root"
-                info.gname = "root"
-                info.mtime = 0
-                with p.open("rb") as fh:
-                    tf.addfile(info, fh)
-        print(f"[QDP] Wrote archive   : {tb_path} (sha256={sha256_file(tb_path)})")
+    if tarball:
+        print(f"[QDP] Wrote archive   : {tarball} (sha256={sha256_file(tarball)})")
+    count = opr["open_count"] if opr["open_count"] is not None else "unknown"
 
     print(
         f"[QDP] Built Pre-Qualification Data Package at {pack_dir} "
-        f"({len(sum_lines)} hashed files, sources={len(sci['items']['sources'])}, OPRs={opr['open_count']})"
+        f"({len(contents)} hashed files, sources={len(sci['items']['sources'])}, OPRs={count})"
     )
     return 0
