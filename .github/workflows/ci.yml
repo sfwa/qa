@@ -56,11 +56,12 @@ jobs:
 
       - name: Verify embedded-qa.yml container job shells and version guard inside container
         run: |
-          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-            --entrypoint python3 -v "$PWD:/workspace" -w /workspace sfwa-qa:ci - <<'PY'
-          import re, subprocess
+          docker run --rm -i --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            --entrypoint python3 -v "$PWD:/workspace" -w /workspace sfwa-qa:ci -P - <<'PY'
+          import re, subprocess, sfwa_qa
           from pathlib import Path
 
+          assert Path(sfwa_qa.__file__).is_relative_to("/opt/sfwa-qa"), sfwa_qa.__file__
           wf = Path(".github/workflows/embedded-qa.yml").read_text(encoding="utf-8")
           jobs_section = wf.split("\njobs:\n", 1)[1]
           job_blocks = re.split(r"(?m)^(?=  [a-z0-9_-]+:\s*$)", jobs_section)
@@ -79,12 +80,12 @@ jobs:
           script = (
               "set -euo pipefail\n"
               "ver=\"$(sfwa-qa --version 2>&1 | tr -d '\\r\\n')\"\n"
-              "case \"$ver\" in \"sfwa-qa 0.3.\"*) ;; *) exit 1 ;; esac\n"
+              "case \"$ver\" in \"sfwa-qa 0.4.0\") ;; *) exit 1 ;; esac\n"
               "args=(--out-dir build-qdp --require-clean-git --require-git-commit)\n"
               "[ \"${#args[@]}\" -eq 4 ]\n"
           )
           subprocess.run(["bash", "-c", script], check=True)
-          print(f"[CI] Verified {checked} container jobs in embedded-qa.yml (shell: bash + 0.3.x guard).")
+          print(f"[CI] Verified {checked} container jobs in embedded-qa.yml (shell: bash + 0.4.0 guard).")
           PY
 
       - name: Verify composite action.yml CLI execution
@@ -107,12 +108,11 @@ jobs:
           run_qa check-sync
           run_qa coverage --config default --build-dir build-coverage-default --no-html --jobs 2
           docker run --rm --user "$DUSER" -e HOME=/tmp --entrypoint env -v "$PWD:/workspace" -w /workspace sfwa-qa:ci \
-            PATH="" PYTHONPATH=/opt/sfwa-qa /usr/bin/python3 -m sfwa_qa \
+            PATH="" PYTHONPATH=/opt/sfwa-qa /usr/bin/python3 -P -m sfwa_qa \
             --manifest "$MANIFEST" coverage --config default --from-dir build-coverage-default/coverage
           run_qa coverage --toolchain gcc --build-dir build-coverage-gcc-default --no-html --no-check-baseline --jobs 2
           run_qa misra --out-dir build-misra/misra
-          run_qa host-tests
-          run_qa test-report --out-dir build-svr/svr
+          run_qa host-tests --out-dir build-svr/svr
           run_qa trace --svr-dir build-svr/svr --out-dir build-trace/trace
           run_qa embedded --out-dir build-embedded/embedded
           run_qa resources --out-dir build-resources/resources
@@ -123,7 +123,7 @@ jobs:
           docker run --rm --user "$DUSER" -e HOME=/tmp --entrypoint bash -v "$PWD:/workspace" -w /workspace sfwa-qa:ci -c '
             set -euo pipefail
             MANIFEST="tests/fixtures/ci_sample/.sfwa-qa.toml"
-            sfwa-qa --manifest "$MANIFEST" release-pack --out-dir build-qdp --require-clean-git --require-git-commit
+            sfwa-qa --manifest "$MANIFEST" release-pack --out-dir build-qdp --require-clean-git --require-git-commit --opr-file tests/fixtures/ci_sample/docs/opr.json
             args=(
               --out-dir build-scorecard
               --coverage-dir build-coverage-default/coverage
@@ -131,6 +131,7 @@ jobs:
               --trace-dir build-trace/trace
               --svr-dir build-svr/svr
               --target-svr-dir build-target-svr/target_svr
+              --embedded-dir build-embedded/embedded
               --resources-dir build-resources/resources
               --coupling-dir build-coupling/coupling
               --do332-dir build-do332/do332
@@ -142,11 +143,13 @@ jobs:
             pkg_args=(
               --out-dir build-qdp
               --tarball build-qdp.tar.gz
+              --opr-file tests/fixtures/ci_sample/docs/opr.json
               --coverage-dir build-coverage-default/coverage
               --misra-dir build-misra/misra
               --trace-dir build-trace/trace
               --svr-dir build-svr/svr
               --target-svr-dir build-target-svr/target_svr
+              --embedded-dir build-embedded/embedded
               --resources-dir build-resources/resources
               --coupling-dir build-coupling/coupling
               --do332-dir build-do332/do332
@@ -155,6 +158,8 @@ jobs:
               --require-git-commit
             )
             sfwa-qa --manifest "$MANIFEST" release-pack "${pkg_args[@]}"
+            sfwa-qa verify-package build-qdp
+            sfwa-qa verify-package build-qdp.tar.gz
           '
 
       - name: Verify composite action.yml publish-badges --dry-run on live ci_sample evidence
@@ -194,6 +199,31 @@ jobs:
           print("[CI] Verified live badge payload:", sorted(payload["gates"].keys()))
           PY
 
+  wheel:
+    name: Test an isolated wheel install
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Verify packaged configuration, policy and harness files
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          python3 -m pip install .
+          cd "$RUNNER_TEMP"
+          sfwa-qa init --dir sample --lang c++17 --embedded --prequal
+          sfwa-qa --manifest sample/.sfwa-qa.toml validate
+          sfwa-qa --manifest sample/.sfwa-qa.toml check-sync
+          sfwa-qa --manifest sample/.sfwa-qa.toml scorecard
+          python3 - <<'PY'
+          from sfwa_qa import TARGET_DIR, CMAKE_DIR
+          from sfwa_qa.symbols import load_symbol_profiles
+          assert "zero-heap" in load_symbol_profiles()
+          assert (TARGET_DIR / "qemu/startup_cortex_m.c").is_file()
+          assert (TARGET_DIR / "qemu/mps2-an500.ld").is_file()
+          assert (CMAKE_DIR / "SfwaCoverage.cmake").is_file()
+          PY
+
   workflow-preflight:
     name: Check reusable workflow image readiness
     runs-on: ubuntu-24.04
@@ -203,24 +233,25 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Check whether embedded-qa.yml default toolchain_image has moved off 0.2.0
+      - name: Detect the development tag or a pinned release candidate
         id: check
         run: |
-          set -euo pipefail
-          img="$(python3 -c '
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import re
           from pathlib import Path
-          txt = Path(".github/workflows/embedded-qa.yml").read_text(encoding="utf-8")
-          m = re.search(r"toolchain_image:.*?default:\s*\"([^\"]+)\"", txt, re.S)
-          print(m.group(1) if m else "")
-          ')"
-          echo "Default toolchain_image: ${img}"
-          if [[ "${img}" == *"af019c349dec427c7ab84a92e7df05ba35a7b116134d3b3ef1619f1e01f6ba9d"* ]]; then
-            echo "image_ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping live reusable-workflow-e2e until the 0.3.0 digest is pinned in embedded-qa.yml (N3 release step)."
-          else
-            echo "image_ready=true" >> "$GITHUB_OUTPUT"
-          fi
+          from sfwa_qa import __version__
+          workflow = Path(".github/workflows/embedded-qa.yml").read_text()
+          match = re.search(r'(?m)^      toolchain_image:\n(?:        [^\n]*\n)*?        default: "([^"]+)"', workflow)
+          if not match:
+              raise SystemExit("Missing toolchain_image default")
+          image = match.group(1)
+          if image == f"ghcr.io/sfwa/qa-toolchain:{__version__}":
+              print("image_ready=false")
+          elif re.fullmatch(r"ghcr\.io/sfwa/qa-toolchain(:[a-zA-Z0-9._-]+)?@sha256:[0-9a-f]{64}", image):
+              print("image_ready=true")
+          else:
+              raise SystemExit(f"Unexpected development tag or image digest: {image}")
+          PY
 
   reusable-workflow-e2e:
     name: Reusable embedded-qa.yml E2E (ci_sample)
@@ -229,6 +260,19 @@ jobs:
     uses: ./.github/workflows/embedded-qa.yml
     with:
       manifest: tests/fixtures/ci_sample/.sfwa-qa.toml
-      coverage_runners: '[{"label":"x86_64","runner":"ubuntu-24.04"}]'
-      host_runners: '[{"label":"x86_64","runner":"ubuntu-24.04"}]'
+      opr_file: tests/fixtures/ci_sample/docs/opr.json
       coverage_jobs: "2"
+
+  downloaded-package:
+    name: Verify the downloaded archive and expanded artifact
+    needs: reusable-workflow-e2e
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: prequal-data-package
+          path: downloaded
+      - run: |
+          python3 -m sfwa_qa verify-package downloaded/build-qdp
+          python3 -m sfwa_qa verify-package downloaded/build-qdp.tar.gz

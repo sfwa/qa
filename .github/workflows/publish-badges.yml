@@ -22,7 +22,7 @@ on:
         description: "sfwa/qa git ref used to run publish-badges (tag, branch, or SHA)"
         type: string
         required: false
-        default: "v0.3.0"
+        default: "v0.4.0"
       dry_run:
         description: "Assemble and validate the badge payload without OIDC upload"
         type: boolean
@@ -95,19 +95,17 @@ jobs:
 
       - name: Download QA evidence artifacts
         if: ${{ steps.eligibility.outputs.should_publish == 'true' }}
-        continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: prequal-*
           path: badge-artifacts/prequal
 
-      - name: Download per-config coverage artifacts
+      - name: Download matrix cells for runs without a package
         if: ${{ steps.eligibility.outputs.should_publish == 'true' }}
-        continue-on-error: true
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: badge-coverage-*
-          path: badge-artifacts/coverage
+          pattern: matrix-*
+          path: badge-artifacts/matrix
 
       - name: Assemble and publish live status badges via GitHub OIDC
         if: ${{ steps.eligibility.outputs.should_publish == 'true' }}
@@ -127,12 +125,15 @@ jobs:
           )
           found_any=0
 
-          if [ -d badge-artifacts/coverage ] && compgen -G "badge-artifacts/coverage/*/coverage_result.json" >/dev/null; then
-            args+=(--coverage-dir badge-artifacts/coverage)
-            found_any=1
+          qdp=badge-artifacts/prequal/prequal-data-package/build-qdp
+          if [[ -d "$qdp" ]]; then
+            python3 -P -m sfwa_qa verify-package "$qdp"
           fi
-          if [ -f badge-artifacts/prequal/prequal-coverage/coverage_result.json ]; then
-            args+=(--coverage-dir badge-artifacts/prequal/prequal-coverage)
+          if [[ -f "$qdp/evidence/coverage/coverage_result.json" ]]; then
+            args+=(--coverage-dir "$qdp/evidence/coverage")
+            found_any=1
+          elif compgen -G "badge-artifacts/matrix/matrix-coverage-*/coverage_result.json" >/dev/null; then
+            args+=(--coverage-dir badge-artifacts/matrix)
             found_any=1
           fi
 
@@ -161,11 +162,21 @@ jobs:
             args+=(--target-svr-dir badge-artifacts/prequal/prequal-target-svr)
             found_any=1
           fi
-          if [ -f badge-artifacts/prequal/prequal-coupling/coupling.json ]; then
-            args+=(--coupling-dir badge-artifacts/prequal/prequal-coupling)
+          shopt -s nullglob
+          coupling=(badge-artifacts/matrix/matrix-coupling-*/coupling.json)
+          if [[ -f "$qdp/evidence/coupling/coupling.json" ]]; then
+            args+=(--coupling-dir "$qdp/evidence/coupling")
             found_any=1
+          elif (( ${#coupling[@]} == 1 )); then
+            args+=(--coupling-dir "${coupling[0]%/*}")
+            found_any=1
+          elif (( ${#coupling[@]} > 1 )); then
+            echo "::warning::No merged coupling evidence. Omitting the coupling metric."
           fi
-          if [ -f badge-artifacts/prequal/prequal-do332/do332.json ]; then
+          if [[ -f "$qdp/evidence/do332/do332.json" ]]; then
+            args+=(--do332-dir "$qdp/evidence/do332")
+            found_any=1
+          elif [ -f badge-artifacts/prequal/prequal-do332/do332.json ]; then
             args+=(--do332-dir badge-artifacts/prequal/prequal-do332)
             found_any=1
           fi
@@ -175,9 +186,13 @@ jobs:
             found_any=1
           fi
 
-          if [ "${found_any}" -eq 0 ]; then
-            echo "::warning::No QA evidence artifacts were uploaded by the upstream job (qa_result=${QA_RESULT}); skipping badge publish."
-            exit 0
+          if [[ "$found_any" == 0 ]]; then
+            if [[ "$QA_RESULT" == "success" ]]; then
+              echo "::error::QA succeeded but no badge evidence was downloaded."
+              exit 1
+            fi
+            echo "::warning::QA failed before producing evidence. Publishing overall failure without metrics."
+            args+=(--gate-status coverage=skip)
           fi
 
           if [ "${QA_RESULT}" != "success" ]; then
@@ -187,4 +202,4 @@ jobs:
             args+=(--dry-run)
           fi
 
-          python3 -m sfwa_qa --manifest "${MANIFEST_PATH}" publish-badges "${args[@]}"
+          python3 -P -m sfwa_qa --manifest "${MANIFEST_PATH}" publish-badges "${args[@]}"

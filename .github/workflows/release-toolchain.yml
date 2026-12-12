@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       force_rebuild:
-        description: "Force a fresh multi-arch build even if a matching digest is already pinned"
+        description: "Build the development image without reusing cached layers"
         type: boolean
         required: false
         default: false
@@ -23,24 +23,20 @@ jobs:
     name: Resolve build vs. tag-alias mode
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      contents: read
     outputs:
       mode: ${{ steps.check.outputs.mode }}
       pinned_digest: ${{ steps.check.outputs.pinned_digest }}
+      expected_context: ${{ steps.check.outputs.expected_context }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - id: check
+      - name: Check release version and require an immutable image
+        id: check
         run: |
           set -euo pipefail
-          if [ "${GITHUB_EVENT_NAME}" != "push" ] || [ "${{ inputs.force_rebuild }}" = "true" ]; then
+          if [ "${GITHUB_EVENT_NAME}" != "push" ]; then
             echo "Building fresh multi-arch image (${GITHUB_EVENT_NAME})."
             echo "mode=build" >> "$GITHUB_OUTPUT"
             echo "pinned_digest=" >> "$GITHUB_OUTPUT"
@@ -48,48 +44,68 @@ jobs:
           fi
 
           expected_ver="sfwa-qa ${GITHUB_REF_NAME#v}"
+          package_version="$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
+          if [[ "$GITHUB_REF_NAME" != "v$package_version" || "$(python3 -m sfwa_qa --version)" != "$expected_ver" ]]; then
+            echo "::error::Release tag, toolkit and package versions must agree."
+            exit 1
+          fi
           expected_ctx="$(python3 -c 'from pathlib import Path; from sfwa_qa.release_pack import compute_docker_context_sha256; print(compute_docker_context_sha256(Path(".")))')"
-          pinned_digest="$(grep -oE 'ghcr\.io/sfwa/qa-toolchain(:[^@[:space:]\"]+)?@sha256:[0-9a-f]{64}' .github/workflows/embedded-qa.yml | head -n 1 | grep -oE 'sha256:[0-9a-f]{64}' || true)"
-
-          if [ -z "$pinned_digest" ]; then
-            echo "No pinned digest found in embedded-qa.yml; building fresh."
-            echo "mode=build" >> "$GITHUB_OUTPUT"
-            echo "pinned_digest=" >> "$GITHUB_OUTPUT"
-            exit 0
+          image="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+          workflow = Path(".github/workflows/embedded-qa.yml").read_text()
+          match = re.search(r'(?ms)^      toolchain_image:\n(?:(?:        [^\n]*)\n)*?        default: "([^"]+)"', workflow)
+          print(match.group(1) if match else "")
+          PY
+          )"
+          if [[ ! "$image" =~ ^ghcr\.io/sfwa/qa-toolchain(:[a-zA-Z0-9._-]+)?@(sha256:[0-9a-f]{64})$ ]]; then
+            echo "::error::Run the manual prebuild and pin its multi-arch digest in embedded-qa.yml before tagging."
+            exit 1
           fi
+          pinned_digest="${BASH_REMATCH[2]}"
 
-          echo "Checking pre-built pinned digest: ${IMAGE_NAME}@${pinned_digest}"
-          echo "Expected build context SHA-256  : ${expected_ctx}"
-          inspect_out="$(docker buildx imagetools inspect "${IMAGE_NAME}@${pinned_digest}" 2>&1 || true)"
-          if ! grep -q 'linux/amd64' <<< "$inspect_out" || ! grep -q 'linux/arm64' <<< "$inspect_out"; then
-            echo "Pinned digest does not contain both linux/amd64 and linux/arm64; building fresh."
-            echo "mode=build" >> "$GITHUB_OUTPUT"
-            echo "pinned_digest=" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
+          echo "mode=alias" >> "$GITHUB_OUTPUT"
+          echo "pinned_digest=${pinned_digest}" >> "$GITHUB_OUTPUT"
+          echo "expected_context=${expected_ctx}" >> "$GITHUB_OUTPUT"
 
-          actual_ver="$(docker run --rm "${IMAGE_NAME}@${pinned_digest}" --version | tr -d '\r')"
-          actual_ctx_amd64="$(docker image inspect --format '{{index .Config.Labels "org.sfwa.qa.build_context_sha256"}}' "${IMAGE_NAME}@${pinned_digest}" | tr -d '\r')"
-          actual_ctx_arm64="$(docker buildx imagetools inspect --format '{{index (index .Image "linux/arm64").Config.Labels "org.sfwa.qa.build_context_sha256"}}' "${IMAGE_NAME}@${pinned_digest}" 2>/dev/null | tr -d '\r' || true)"
-          if [ -z "$actual_ctx_arm64" ]; then
-            docker pull --platform linux/arm64 "${IMAGE_NAME}@${pinned_digest}" >/dev/null
-            actual_ctx_arm64="$(docker image inspect --format '{{index .Config.Labels "org.sfwa.qa.build_context_sha256"}}' "${IMAGE_NAME}@${pinned_digest}" | tr -d '\r')"
-          fi
+  verify-release:
+    name: Verify prebuilt image on ${{ matrix.platform }}
+    needs: resolve
+    if: ${{ needs.resolve.outputs.mode == 'alias' }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
-          echo "Container version     : '${actual_ver}' (expected: '${expected_ver}')"
-          echo "Container ctx (amd64) : '${actual_ctx_amd64}'"
-          echo "Container ctx (arm64) : '${actual_ctx_arm64}'"
-
-          if [ "$actual_ver" = "$expected_ver" ] \
-            && [ "$actual_ctx_amd64" = "$expected_ctx" ] \
-            && [ "$actual_ctx_arm64" = "$expected_ctx" ]; then
-            echo "Verified exact pre-built multi-arch image and build context for ${GITHUB_REF_NAME}; using fast tag-alias."
-            echo "mode=alias" >> "$GITHUB_OUTPUT"
-            echo "pinned_digest=${pinned_digest}" >> "$GITHUB_OUTPUT"
-          else
-            echo "Pinned container does not match tagged version or build inputs; falling back to fresh build."
-            echo "mode=build" >> "$GITHUB_OUTPUT"
-            echo "pinned_digest=" >> "$GITHUB_OUTPUT"
+      - name: Check native architecture, context and toolkit version
+        env:
+          EXPECTED_PLATFORM: ${{ matrix.platform }}
+          PINNED_DIGEST: ${{ needs.resolve.outputs.pinned_digest }}
+          EXPECTED_CONTEXT: ${{ needs.resolve.outputs.expected_context }}
+        run: |
+          set -euo pipefail
+          image="${IMAGE_NAME}@${PINNED_DIGEST}"
+          docker pull --platform "$EXPECTED_PLATFORM" "$image"
+          platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")"
+          context="$(docker image inspect --format '{{index .Config.Labels "org.sfwa.qa.build_context_sha256"}}' "$image")"
+          version="$(docker run --pull never --rm "$image" --version)"
+          if [[ "$platform" != "$EXPECTED_PLATFORM" || "$context" != "$EXPECTED_CONTEXT" || "$version" != "sfwa-qa ${GITHUB_REF_NAME#v}" ]]; then
+            echo "::error::Unexpected pinned image: platform=$platform, context=$context, version=$version. Prebuild and pin again."
+            exit 1
           fi
 
   build:
@@ -139,6 +155,7 @@ jobs:
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
+          no-cache: ${{ inputs.force_rebuild }}
           platforms: ${{ matrix.platform }}
           build-args: |
             BUILD_CONTEXT_SHA256=${{ steps.ctx.outputs.sha256 }}
@@ -182,32 +199,11 @@ jobs:
 
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
-      - id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5
-        with:
-          images: ${{ env.IMAGE_NAME }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}
-
       - name: Create & push multi-arch manifest list
         run: |
           set -euo pipefail
-          tag_args=()
-          first_tag=""
-          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            while IFS= read -r t; do
-              if [ -n "$t" ]; then
-                tag_args+=(-t "$t")
-                [ -z "$first_tag" ] && first_tag="$t"
-              fi
-            done <<< "${{ steps.meta.outputs.tags }}"
-          else
-            short_sha="${GITHUB_SHA:0:7}"
-            first_tag="${IMAGE_NAME}:sha-${short_sha}"
-            tag_args+=(-t "$first_tag")
-          fi
+          first_tag="${IMAGE_NAME}:sha-${GITHUB_SHA:0:7}"
+          tag_args=(-t "$first_tag")
 
           digest_refs=()
           for f in /tmp/digests/*; do
@@ -221,7 +217,7 @@ jobs:
 
   alias:
     name: Alias verified pre-built digest to release tags
-    needs: [resolve]
+    needs: [resolve, verify-release]
     if: ${{ needs.resolve.outputs.mode == 'alias' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
