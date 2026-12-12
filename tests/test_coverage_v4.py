@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from sfwa_qa.cli import main
-from sfwa_qa.coverage import check_against_baseline
+from sfwa_qa.coverage import _check_instrumentation, check_against_baseline
 from sfwa_qa.evidence import evaluate, git_head
 from sfwa_qa.manifest import load_manifest
 
@@ -175,6 +175,58 @@ class CoverageV4Tests(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.build("clang"), 1)
             self.assertFalse(self.result.exists())
+
+    @unittest.skipUnless(shutil.which("clang-20") and shutil.which("gcc-14"), "needs clang-20 and gcc-14")
+    def test_uninstrumented_vendor_and_fetched_dependencies_are_out_of_scope(self):
+        self.project(["app.c", "api.h", "vendor/*.c"], cmake="""
+            set(fetched "${CMAKE_BINARY_DIR}/_deps/helper-src")
+            file(MAKE_DIRECTORY "${fetched}")
+            file(WRITE "${fetched}/helper.c" "int helper(void){return 0;}")
+            add_library(vendor STATIC vendor/lib.c "${fetched}/helper.c")
+            if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+                target_compile_options(vendor PRIVATE -fno-condition-coverage)
+            else()
+                target_compile_options(vendor PRIVATE -fno-coverage-mcdc)
+            endif()
+            target_link_libraries(example PRIVATE vendor)
+        """)
+        self.manifest.write_text(self.manifest.read_text().replace(
+            "[coverage]", 'exclude=["vendor/**"]\n[coverage]'))
+        (self.root / "vendor").mkdir()
+        (self.root / "api.h").write_text("int lib(void); int helper(void);\n")
+        (self.root / "vendor/lib.c").write_text('#include "../api.h"\nint lib(void){return helper();}\n')
+        (self.root / "app.c").write_text('#include "api.h"\nint main(void){return lib();}\n')
+        for tc in ("clang", "gcc"):
+            with self.subTest(toolchain=tc):
+                self.assertEqual(self.build(tc), 0)
+                self.assertGreater(self.totals()["lines"]["covered"], 0)
+                report = json.loads(self.result.read_text())["configs"]["default"]
+                self.assertEqual([file["file"] for file in report["files"]], ["app.c"])
+
+    @unittest.skipUnless(shutil.which("clang-20"), "needs clang-20")
+    def test_missing_instrumentation_still_fails_for_direct_and_included_code(self):
+        self.project(["app.c", "lib.c", "inline.h"])
+        (self.root / "inline.h").write_text("static inline int inc(int n){return n+1;}\n")
+        (self.root / "forward.h").write_text('#include "inline.h"\n')
+        (self.root / "lib.c").write_text("int lib(void){return 0;}\n")
+        (self.root / "app.c").write_text("int main(void){return 0;}\n")
+        (self.root / "consumer.c").write_text('#include "forward.h"\n')
+        (self.root / "unity.c").write_text('#include "lib.c"\n')
+        manifest = load_manifest(self.manifest)
+        build = self.out.parent
+        build.mkdir()
+        for filename in ("app.c", "consumer.c", "unity.c"):
+            with self.subTest(source=filename):
+                args = ["clang-20", "-fprofile-instr-generate", "-fcoverage-mapping",
+                        "-fcoverage-mcdc", "-fno-coverage-mcdc", "-c", f"../{filename}", "-o", f"{filename}.o"]
+                # Exercise both retained Make depfiles and the fallback for consumed depfiles.
+                if filename == "consumer.c":
+                    args.extend(["-MD", "-MP"])
+                entry = {"file": f"../{filename}", "directory": str(build), "arguments": args}
+                (build / "compile_commands.json").write_text(json.dumps([entry]))
+                subprocess.run(args, cwd=build, check=True)
+                with self.assertRaisesRegex(RuntimeError, "coverage compile option '-fcoverage-mcdc'"):
+                    _check_instrumentation(build, manifest, "clang", True)
 
     @unittest.skipUnless(shutil.which("clang-20") and shutil.which("gcc-14"), "needs clang-20 and gcc-14")
     def test_defines_are_effective_and_recorded(self):
