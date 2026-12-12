@@ -7,7 +7,7 @@ branding:
 
 inputs:
   command:
-    description: "sfwa-qa subcommand: init, validate, sync, check-sync, coverage, misra, host-tests, embedded, resources, test-report, trace, target-test, coupling, do332, scorecard, release-pack, publish-badges, symbols, or setup"
+    description: "sfwa-qa subcommand: init, validate, sync, check-sync, coverage, misra, host-tests, embedded, resources, test-report, trace, target-test, coupling, do332, scorecard, release-pack, verify-package, merge-matrix, publish-badges, symbols, or setup"
     required: true
   manifest:
     description: "Path to the repository .sfwa-qa.toml manifest"
@@ -43,13 +43,15 @@ runs:
     - name: Install required QA toolchain packages (Ubuntu)
       if: ${{ inputs.install-tools == 'auto' && inputs.toolchain != 'none' }}
       shell: bash
+      env:
+        TOOLCHAIN: ${{ inputs.toolchain }}
       run: |
         set -euo pipefail
         pkgs=()
         need_arm_gnu=0
         need_cmd() { ! command -v "$1" >/dev/null 2>&1; }
 
-        case "${{ inputs.toolchain }}" in
+        case "$TOOLCHAIN" in
           coverage|coupling)
             if need_cmd clang-20 || need_cmd llvm-cov-20 || [ ! -d /usr/lib/llvm-20/lib/clang ]; then
               pkgs+=(clang-20 llvm-20 libclang-rt-20-dev)
@@ -57,7 +59,7 @@ runs:
             if ! python3 -c "import clang.cindex" >/dev/null 2>&1; then
               pkgs+=(python3-clang-20 libclang1-20)
             fi
-            if [ "${{ inputs.toolchain }}" = "coverage" ] && (need_cmd gcc-14 || need_cmd g++-14); then
+            if [ "$TOOLCHAIN" = "coverage" ] && (need_cmd gcc-14 || need_cmd g++-14); then
               pkgs+=(gcc-14 g++-14)
             fi
             if need_cmd cmake; then pkgs+=(cmake); fi
@@ -83,7 +85,7 @@ runs:
             if need_cmd arm-none-eabi-gcc; then
               need_arm_gnu=1
             fi
-            if [ "${{ inputs.toolchain }}" = "do332" ]; then
+            if [ "$TOOLCHAIN" = "do332" ]; then
               if need_cmd clang-20; then pkgs+=(clang-20); fi
               if ! python3 -c "import clang.cindex" >/dev/null 2>&1; then
                 pkgs+=(python3-clang-20 libclang1-20)
@@ -103,7 +105,7 @@ runs:
             fi
             ;;
           *)
-            echo "Unknown toolchain bundle: ${{ inputs.toolchain }}" >&2
+            echo "Unknown toolchain bundle: $TOOLCHAIN" >&2
             exit 1
             ;;
         esac
@@ -148,11 +150,13 @@ runs:
         SFWA_QA_ARGS: ${{ inputs.args }}
       run: |
         set -euo pipefail
-        export PYTHONPATH="${{ github.action_path }}${PYTHONPATH:+:$PYTHONPATH}"
-        if [ "$SFWA_QA_CMD" = "symbols" ]; then
-          # shellcheck disable=SC2086
-          python3 -m sfwa_qa symbols $SFWA_QA_ARGS
-        else
-          # shellcheck disable=SC2086
-          python3 -m sfwa_qa --manifest "$SFWA_QA_MANIFEST" "$SFWA_QA_CMD" $SFWA_QA_ARGS
-        fi
+        export PYTHONPATH="${SFWA_QA_ROOT}${PYTHONPATH:+:$PYTHONPATH}"
+        # Preserve quoted arguments, including paths with spaces. Shell word
+        # splitting would drop empty arguments and expand file patterns.
+        python3 -P - <<'PY'
+        import os
+        import shlex
+        from sfwa_qa.cli import main
+        args = ["--manifest", os.environ["SFWA_QA_MANIFEST"], os.environ["SFWA_QA_CMD"]]
+        raise SystemExit(main([*args, *shlex.split(os.environ["SFWA_QA_ARGS"])]))
+        PY

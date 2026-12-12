@@ -12,8 +12,8 @@ on:
         description: "Pinned multi-arch SFWA QA toolchain container image (with @sha256 digest)"
         type: string
         required: false
-        # Pinned 0.3.0 multi-arch image digest (linux/amd64 + linux/arm64).
-        default: "ghcr.io/sfwa/qa-toolchain@sha256:eda1149ca9bd3065601f85333be12e625c667bb85653cc84dff47cbd3f8d2444"
+        # Development tag until the release prebuild supplies its verified multi-arch digest.
+        default: "ghcr.io/sfwa/qa-toolchain:0.4.0"
       run_sync_check:
         description: "Validate manifest, safety manual, and synced IDE configs"
         type: boolean
@@ -44,6 +44,11 @@ on:
         type: boolean
         required: false
         default: true
+      opr_file:
+        description: "Repository-relative path to an export of open problem reports for A-8.3"
+        type: string
+        required: false
+        default: ""
       scorecard_fail_on_missing:
         description: "Fail CI if any pre-qualifiable DO-178C Annex A objective is MISSING in the scorecard"
         type: boolean
@@ -84,6 +89,10 @@ permissions:
   contents: read
   packages: read
 
+env:
+  SFWA_QA_MANIFEST: ${{ inputs.manifest }}
+  SFWA_QA_IMAGE_DIGEST: ${{ inputs.toolchain_image }}
+
 jobs:
   policy-sync:
     if: ${{ inputs.run_sync_check }}
@@ -98,46 +107,41 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
+      - name: Verify the toolkit version
         run: |
-          set -euo pipefail
-          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
-          echo "Container toolkit: ${ver}"
-          case "${ver}" in
-            "sfwa-qa 0.3."*) ;;
-            *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
-              exit 1
-              ;;
-          esac
+          version="$(sfwa-qa --version)"
+          if [[ "$version" != "sfwa-qa 0.4.0" ]]; then
+            echo "::error::Expected sfwa-qa 0.4.0 in $SFWA_QA_IMAGE_DIGEST, found $version"
+            exit 1
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Inspect enabled gates in manifest
         id: gates
-        env:
-          SFWA_QA_MANIFEST: ${{ inputs.manifest }}
         run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          python3 -P - <<'PY' >> "$GITHUB_OUTPUT"
           import os
           from pathlib import Path
+          from sfwa_qa.evidence import VerificationPlan
           from sfwa_qa.manifest import load_manifest
           m = load_manifest(Path(os.environ["SFWA_QA_MANIFEST"]))
-          print(f"trace_enabled={'true' if m.trace.enabled else 'false'}")
+          plan = VerificationPlan.from_manifest(m)
+          print(f"trace_enabled={'true' if 'trace' in plan.enabled else 'false'}")
           PY
 
       - name: Validate manifest, deviation schemas, and AC 20-148 safety manual
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" validate
+        run: sfwa-qa --manifest "$SFWA_QA_MANIFEST" validate
 
       - name: Verify synced IDE configs have not drifted
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" check-sync
+        run: sfwa-qa --manifest "$SFWA_QA_MANIFEST" check-sync
 
       - name: Verify bidirectional requirements traceability (RTM)
         if: ${{ steps.gates.outputs.trace_enabled == 'true' }}
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" trace --out-dir build-trace/trace
+        run: sfwa-qa --manifest "$SFWA_QA_MANIFEST" trace --out-dir build-trace/trace
 
       - name: Upload RTM artifacts
-        if: ${{ steps.gates.outputs.trace_enabled == 'true' }}
+        if: ${{ always() && steps.gates.outputs.trace_enabled == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-trace
@@ -153,7 +157,13 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      SFWA_QA_PLATFORM: ${{ matrix.platform.label }}
+      CONFIG: ${{ matrix.config }}
+      COVERAGE_RUNNERS: ${{ inputs.coverage_runners }}
+      COVERAGE_CONFIGS: ${{ inputs.coverage_configs }}
     outputs:
+      coverage_enabled: ${{ steps.gates.outputs.coverage_enabled }}
       coupling_enabled: ${{ steps.gates.outputs.coupling_enabled }}
     strategy:
       fail-fast: false
@@ -163,88 +173,83 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
+      - name: Verify the toolkit version
         run: |
-          set -euo pipefail
-          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
-          echo "Container toolkit: ${ver}"
-          case "${ver}" in
-            "sfwa-qa 0.3."*) ;;
-            *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
-              exit 1
-              ;;
-          esac
+          version="$(sfwa-qa --version)"
+          if [[ "$version" != "sfwa-qa 0.4.0" ]]; then
+            echo "::error::Expected sfwa-qa 0.4.0 in $SFWA_QA_IMAGE_DIGEST, found $version"
+            exit 1
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Inspect enabled gates in manifest
+      - name: Inspect coverage and coupling matrix
         id: gates
-        env:
-          SFWA_QA_MANIFEST: ${{ inputs.manifest }}
         run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          python3 -P - <<'PY' >> "$GITHUB_OUTPUT"
           import os
           from pathlib import Path
+          from sfwa_qa.evidence import VerificationPlan
           from sfwa_qa.manifest import load_manifest
+          from sfwa_qa.matrix import matrix_names
           m = load_manifest(Path(os.environ["SFWA_QA_MANIFEST"]))
-          print(f"coupling_enabled={'true' if m.coupling.enabled else 'false'}")
+          plan = VerificationPlan.from_manifest(m)
+          matrix_names(os.environ["COVERAGE_RUNNERS"], runners=True)
+          requested = matrix_names(os.environ["COVERAGE_CONFIGS"])
+          if 'coverage' in plan.enabled and requested != sorted(plan.coverage_configs):
+              raise SystemExit("coverage_configs must list every manifest configuration exactly once")
+          if 'coupling' in plan.enabled and 'coverage' not in plan.enabled:
+              raise SystemExit("Coupling verification requires enabled coverage")
+          print(f"coverage_enabled={'true' if 'coverage' in plan.enabled else 'false'}")
+          print(f"coupling_enabled={'true' if 'coupling' in plan.enabled else 'false'}")
           PY
 
       - name: Run coverage (region/line/branch/MC/DC) gate
+        if: ${{ steps.gates.outputs.coverage_enabled == 'true' }}
         env:
           COVERAGE_JOBS: ${{ inputs.coverage_jobs }}
         run: |
           set -euo pipefail
           cov_args=(
-            --config "${{ matrix.config }}"
-            --build-dir "build-coverage-${{ matrix.config }}"
+            --config "$CONFIG"
+            --build-dir "build-coverage-${CONFIG}"
             --no-html
           )
           if [ -n "${COVERAGE_JOBS}" ]; then
             cov_args+=(--jobs "${COVERAGE_JOBS}")
           fi
-          sfwa-qa --manifest "${{ inputs.manifest }}" coverage "${cov_args[@]}"
+          sfwa-qa --manifest "$SFWA_QA_MANIFEST" coverage "${cov_args[@]}"
 
       - name: Verify offline --from-dir analysis without toolchain
-        if: ${{ inputs.verify_offline_from_dir }}
+        if: ${{ inputs.verify_offline_from_dir && steps.gates.outputs.coverage_enabled == 'true' }}
         run: |
-          env PATH="" PYTHONPATH="${SFWA_QA_ROOT}" /usr/bin/python3 -m sfwa_qa \
-            --manifest "${{ inputs.manifest }}" \
+          env PATH="" PYTHONPATH="${SFWA_QA_ROOT}" /usr/bin/python3 -P -m sfwa_qa \
+            --manifest "$SFWA_QA_MANIFEST" \
             coverage \
-            --config "${{ matrix.config }}" \
-            --from-dir "build-coverage-${{ matrix.config }}/coverage"
+            --config "$CONFIG" \
+            --from-dir "build-coverage-${CONFIG}/coverage"
 
-      - name: Upload live coverage artifacts
-        if: ${{ matrix.platform.label == fromJSON(inputs.coverage_runners)[0].label && matrix.config == fromJSON(inputs.coverage_configs)[0] }}
+      - name: Upload coverage evidence for every platform and configuration
+        if: ${{ always() && steps.gates.outputs.coverage_enabled == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: prequal-coverage
+          name: matrix-coverage-${{ matrix.platform.label }}--${{ matrix.config }}
           path: build-coverage-${{ matrix.config }}/coverage/
           if-no-files-found: error
           retention-days: 30
 
-      - name: Upload per-config coverage summary for status badges
-        if: ${{ always() && matrix.platform.label == fromJSON(inputs.coverage_runners)[0].label }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: badge-coverage-${{ matrix.config }}
-          path: build-coverage-${{ matrix.config }}/coverage/coverage_result.json
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Analyze cross-module Data & Control Coupling against call-site dynamic coverage
-        if: ${{ steps.gates.outputs.coupling_enabled == 'true' && matrix.platform.label == fromJSON(inputs.coverage_runners)[0].label && matrix.config == fromJSON(inputs.coverage_configs)[0] }}
+      - name: Analyze coupling using the same coverage configuration
+        if: ${{ steps.gates.outputs.coupling_enabled == 'true' && steps.gates.outputs.coverage_enabled == 'true' }}
         run: |
-          sfwa-qa --manifest "${{ inputs.manifest }}" coupling \
-            --coverage-dir "build-coverage-${{ matrix.config }}/coverage" \
+          sfwa-qa --manifest "$SFWA_QA_MANIFEST" coupling --config "$CONFIG" \
+            --coverage-dir "build-coverage-${CONFIG}/coverage" \
             --out-dir build-coupling/coupling
 
-      - name: Upload Data & Control Coupling artifacts
-        if: ${{ steps.gates.outputs.coupling_enabled == 'true' && matrix.platform.label == fromJSON(inputs.coverage_runners)[0].label && matrix.config == fromJSON(inputs.coverage_configs)[0] }}
+      - name: Upload coupling evidence
+        if: ${{ always() && steps.gates.outputs.coupling_enabled == 'true' && steps.gates.outputs.coverage_enabled == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: prequal-coupling
+          name: matrix-coupling-${{ matrix.platform.label }}--${{ matrix.config }}
           path: build-coupling/coupling/
           if-no-files-found: error
           retention-days: 30
@@ -262,40 +267,35 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
+      - name: Verify the toolkit version
         run: |
-          set -euo pipefail
-          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
-          echo "Container toolkit: ${ver}"
-          case "${ver}" in
-            "sfwa-qa 0.3."*) ;;
-            *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
-              exit 1
-              ;;
-          esac
+          version="$(sfwa-qa --version)"
+          if [[ "$version" != "sfwa-qa 0.4.0" ]]; then
+            echo "::error::Expected sfwa-qa 0.4.0 in $SFWA_QA_IMAGE_DIGEST, found $version"
+            exit 1
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Inspect enabled gates in manifest
         id: gates
-        env:
-          SFWA_QA_MANIFEST: ${{ inputs.manifest }}
         run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          python3 -P - <<'PY' >> "$GITHUB_OUTPUT"
           import os
           from pathlib import Path
+          from sfwa_qa.evidence import VerificationPlan
           from sfwa_qa.manifest import load_manifest
           m = load_manifest(Path(os.environ["SFWA_QA_MANIFEST"]))
-          print(f"misra_enabled={'true' if m.misra.enabled else 'false'}")
+          plan = VerificationPlan.from_manifest(m)
+          print(f"misra_enabled={'true' if 'misra' in plan.enabled else 'false'}")
           PY
 
       - name: Run MISRA-C:2012, C++ safety, and structural checks
         if: ${{ steps.gates.outputs.misra_enabled == 'true' }}
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" misra --out-dir build-misra/misra
+        run: sfwa-qa --manifest "$SFWA_QA_MANIFEST" misra --out-dir build-misra/misra
 
       - name: Upload MISRA & static-analysis artifacts
-        if: ${{ steps.gates.outputs.misra_enabled == 'true' }}
+        if: ${{ always() && steps.gates.outputs.misra_enabled == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-misra
@@ -311,6 +311,11 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      SFWA_QA_PLATFORM: ${{ matrix.platform.label }}
+      HOST_RUNNERS: ${{ inputs.host_runners }}
+    outputs:
+      host_enabled: ${{ steps.gates.outputs.host_enabled }}
     strategy:
       fail-fast: false
       matrix:
@@ -318,33 +323,40 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
+      - name: Verify the toolkit version
         run: |
-          set -euo pipefail
-          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
-          echo "Container toolkit: ${ver}"
-          case "${ver}" in
-            "sfwa-qa 0.3."*) ;;
-            *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
-              exit 1
-              ;;
-          esac
+          version="$(sfwa-qa --version)"
+          if [[ "$version" != "sfwa-qa 0.4.0" ]]; then
+            echo "::error::Expected sfwa-qa 0.4.0 in $SFWA_QA_IMAGE_DIGEST, found $version"
+            exit 1
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Build and run host compiler matrix
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" host-tests
+      - name: Inspect the host test policy
+        id: gates
+        run: |
+          python3 -P - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from pathlib import Path
+          from sfwa_qa.evidence import VerificationPlan
+          from sfwa_qa.manifest import load_manifest
+          from sfwa_qa.matrix import matrix_names
+          m = load_manifest(Path(os.environ["SFWA_QA_MANIFEST"]))
+          plan = VerificationPlan.from_manifest(m)
+          matrix_names(os.environ["HOST_RUNNERS"], runners=True)
+          print(f"host_enabled={'true' if 'svr' in plan.enabled else 'false'}")
+          PY
 
-      - name: Generate structured Software Verification Results (SVR)
-        if: ${{ matrix.platform.label == fromJSON(inputs.host_runners)[0].label }}
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" test-report --out-dir build-svr/svr
+      - name: Collect the actual host compiler matrix results
+        if: ${{ steps.gates.outputs.host_enabled == 'true' }}
+        run: sfwa-qa --manifest "$SFWA_QA_MANIFEST" host-tests --out-dir build-svr/svr
 
-      - name: Upload SVR artifacts
-        if: ${{ matrix.platform.label == fromJSON(inputs.host_runners)[0].label }}
+      - name: Upload platform SVR artifacts
+        if: ${{ always() && steps.gates.outputs.host_enabled == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: prequal-svr
+          name: matrix-svr-${{ matrix.platform.label }}
           path: build-svr/svr/
           if-no-files-found: error
           retention-days: 30
@@ -365,58 +377,47 @@ jobs:
     container:
       image: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
+      - name: Verify the toolkit version
         run: |
-          set -euo pipefail
-          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
-          echo "Container toolkit: ${ver}"
-          case "${ver}" in
-            "sfwa-qa 0.3."*) ;;
-            *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
-              exit 1
-              ;;
-          esac
+          version="$(sfwa-qa --version)"
+          if [[ "$version" != "sfwa-qa 0.4.0" ]]; then
+            echo "::error::Expected sfwa-qa 0.4.0 in $SFWA_QA_IMAGE_DIGEST, found $version"
+            exit 1
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Inspect enabled gates in manifest
         id: gates
-        env:
-          SFWA_QA_MANIFEST: ${{ inputs.manifest }}
         run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          python3 -P - <<'PY' >> "$GITHUB_OUTPUT"
           import os
           from pathlib import Path
+          from sfwa_qa.evidence import VerificationPlan
           from sfwa_qa.manifest import load_manifest
           m = load_manifest(Path(os.environ["SFWA_QA_MANIFEST"]))
-          print(f"embedded_enabled={'true' if m.embedded.enabled else 'false'}")
-          print(f"resources_enabled={'true' if m.resources.enabled else 'false'}")
-          print(f"target_test_enabled={'true' if m.target_test.enabled else 'false'}")
-          print(f"do332_enabled={'true' if m.do332.enabled else 'false'}")
+          plan = VerificationPlan.from_manifest(m)
+          print(f"embedded_enabled={'true' if 'embedded' in plan.enabled else 'false'}")
+          print(f"resources_enabled={'true' if 'resources' in plan.enabled else 'false'}")
+          print(f"target_test_enabled={'true' if 'target_test' in plan.enabled else 'false'}")
+          print(f"do332_enabled={'true' if 'do332' in plan.enabled else 'false'}")
           PY
 
       - name: Cross-compile and verify forbidden symbols
         if: ${{ steps.gates.outputs.embedded_enabled == 'true' }}
-        run: |
-          set -euo pipefail
-          if sfwa-qa embedded --help 2>&1 | grep -q -- '--out-dir'; then
-            sfwa-qa --manifest "${{ inputs.manifest }}" embedded --out-dir build-embedded/embedded
-          else
-            sfwa-qa --manifest "${{ inputs.manifest }}" embedded
-          fi
+        run: sfwa-qa --manifest "$SFWA_QA_MANIFEST" embedded --out-dir build-embedded/embedded
 
       - name: Measure call-graph stack depth (-fcallgraph-info=su) and Flash/RAM footprint
         if: ${{ steps.gates.outputs.resources_enabled == 'true' }}
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" resources --out-dir build-resources/resources
+        run: sfwa-qa --manifest "$SFWA_QA_MANIFEST" resources --out-dir build-resources/resources
 
       - name: Run bare-metal target tests (QEMU Cortex-M / custom target)
         if: ${{ steps.gates.outputs.target_test_enabled == 'true' }}
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" target-test --out-dir build-target-svr/target_svr
+        run: sfwa-qa --manifest "$SFWA_QA_MANIFEST" target-test --out-dir build-target-svr/target_svr
 
       - name: Run DO-332 OOT inventory and deactivated-code audit
         if: ${{ steps.gates.outputs.do332_enabled == 'true' }}
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" do332 --out-dir build-do332/do332
+        run: sfwa-qa --manifest "$SFWA_QA_MANIFEST" do332 --out-dir build-do332/do332
 
       - name: Upload embedded symbol hygiene artifacts
         if: ${{ always() && steps.gates.outputs.embedded_enabled == 'true' }}
@@ -424,11 +425,11 @@ jobs:
         with:
           name: prequal-embedded
           path: build-embedded/embedded/
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 30
 
       - name: Upload static resource & stack usage artifacts
-        if: ${{ steps.gates.outputs.resources_enabled == 'true' }}
+        if: ${{ always() && steps.gates.outputs.resources_enabled == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-resources
@@ -437,7 +438,7 @@ jobs:
           retention-days: 30
 
       - name: Upload target execution SVR artifacts
-        if: ${{ steps.gates.outputs.target_test_enabled == 'true' }}
+        if: ${{ always() && steps.gates.outputs.target_test_enabled == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-target-svr
@@ -446,7 +447,7 @@ jobs:
           retention-days: 30
 
       - name: Upload DO-332 & deactivated-code audit artifacts
-        if: ${{ steps.gates.outputs.do332_enabled == 'true' }}
+        if: ${{ always() && steps.gates.outputs.do332_enabled == 'true' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-do332
@@ -465,21 +466,14 @@ jobs:
         shell: bash
     container:
       image: ${{ inputs.toolchain_image }}
-    env:
-      SFWA_QA_IMAGE_DIGEST: ${{ inputs.toolchain_image }}
     steps:
-      - name: Verify toolchain container sfwa-qa version matches workflow (0.3.x)
+      - name: Verify the toolkit version
         run: |
-          set -euo pipefail
-          ver="$(sfwa-qa --version 2>&1 | tr -d '\r\n')"
-          echo "Container toolkit: ${ver}"
-          case "${ver}" in
-            "sfwa-qa 0.3."*) ;;
-            *)
-              echo "::error::embedded-qa.yml requires sfwa-qa 0.3.x inside toolchain_image (${{ inputs.toolchain_image }}), found '${ver}'. Publish and pin the 0.3.0 digest via release-toolchain.yml first." >&2
-              exit 1
-              ;;
-          esac
+          version="$(sfwa-qa --version)"
+          if [[ "$version" != "sfwa-qa 0.4.0" ]]; then
+            echo "::error::Expected sfwa-qa 0.4.0 in $SFWA_QA_IMAGE_DIGEST, found $version"
+            exit 1
+          fi
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -492,19 +486,22 @@ jobs:
           name: prequal-trace
           path: qdp-inputs/trace
 
-      - name: Download live coverage artifacts
-        if: ${{ inputs.run_coverage }}
+      - name: Download all matrix cells into separate directories
+        if: ${{ needs.coverage.outputs.coverage_enabled == 'true' || needs.host-tests.outputs.host_enabled == 'true' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: prequal-coverage
-          path: qdp-inputs/coverage
+          pattern: matrix-*
+          path: qdp-inputs
 
-      - name: Download coupling artifacts
-        if: ${{ inputs.run_coverage && needs.coverage.outputs.coupling_enabled == 'true' }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: prequal-coupling
-          path: qdp-inputs/coupling
+      - name: Validate and merge matrix evidence
+        if: ${{ needs.coverage.outputs.coverage_enabled == 'true' || needs.host-tests.outputs.host_enabled == 'true' }}
+        env:
+          COVERAGE_RUNNERS: ${{ needs.coverage.outputs.coverage_enabled == 'true' && inputs.coverage_runners || '[]' }}
+          COVERAGE_CONFIGS: ${{ needs.coverage.outputs.coverage_enabled == 'true' && inputs.coverage_configs || '[]' }}
+          HOST_RUNNERS: ${{ needs.host-tests.outputs.host_enabled == 'true' && inputs.host_runners || '[]' }}
+        run: |
+          sfwa-qa --manifest "$SFWA_QA_MANIFEST" merge-matrix --inputs qdp-inputs --out-dir qdp-inputs \
+            --coverage-runners "$COVERAGE_RUNNERS" --coverage-configs "$COVERAGE_CONFIGS" --host-runners "$HOST_RUNNERS"
 
       - name: Download MISRA artifacts
         if: ${{ inputs.run_misra && needs.misra.outputs.misra_enabled == 'true' }}
@@ -513,12 +510,12 @@ jobs:
           name: prequal-misra
           path: qdp-inputs/misra
 
-      - name: Download SVR artifacts
-        if: ${{ inputs.run_host_tests }}
+      - name: Download embedded symbol verification
+        if: ${{ inputs.run_embedded && needs.embedded.outputs.embedded_enabled == 'true' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: prequal-svr
-          path: qdp-inputs/svr
+          name: prequal-embedded
+          path: qdp-inputs/embedded
 
       - name: Download resource artifacts
         if: ${{ inputs.run_embedded && needs.embedded.outputs.resources_enabled == 'true' }}
@@ -534,70 +531,76 @@ jobs:
           name: prequal-target-svr
           path: qdp-inputs/target_svr
 
-      - name: Download DO-332 artifacts
-        if: ${{ inputs.run_embedded && needs.embedded.outputs.do332_enabled == 'true' }}
+      - name: Download static DO-332 artifacts when coverage was disabled
+        if: ${{ needs.embedded.outputs.do332_enabled == 'true' && needs.coverage.outputs.coverage_enabled != 'true' }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: prequal-do332
           path: qdp-inputs/do332
 
-      - name: Verify requirement-to-SVR test-case execution linkage
-        if: ${{ inputs.run_sync_check && needs.policy-sync.outputs.trace_enabled == 'true' && inputs.run_host_tests }}
+      - name: Verify DO-332 against merged coverage
+        if: ${{ needs.embedded.outputs.do332_enabled == 'true' && needs.coverage.outputs.coverage_enabled == 'true' }}
         run: |
-          sfwa-qa --manifest "${{ inputs.manifest }}" trace \
+          sfwa-qa --manifest "$SFWA_QA_MANIFEST" do332 \
+            --coverage-dir qdp-inputs/coverage --out-dir qdp-inputs/do332
+
+      - name: Verify requirement-to-SVR test-case execution linkage
+        if: ${{ inputs.run_sync_check && needs.policy-sync.outputs.trace_enabled == 'true' && needs.host-tests.outputs.host_enabled == 'true' }}
+        run: |
+          sfwa-qa --manifest "$SFWA_QA_MANIFEST" trace \
             --svr-dir qdp-inputs/svr \
             --out-dir qdp-inputs/trace
 
-      - name: Generate initial SCI for scorecard evaluation
-        run: sfwa-qa --manifest "${{ inputs.manifest }}" release-pack --out-dir build-qdp --require-clean-git --require-git-commit
+      - name: Inspect scorecard policy
+        id: gates
+        run: |
+          python3 -P - <<'PY' >> "$GITHUB_OUTPUT"
+          import os
+          from pathlib import Path
+          from sfwa_qa.evidence import VerificationPlan
+          from sfwa_qa.manifest import load_manifest
+          m = load_manifest(Path(os.environ["SFWA_QA_MANIFEST"]))
+          plan = VerificationPlan.from_manifest(m)
+          print(f"scorecard_enabled={'true' if 'scorecard' in plan.enabled else 'false'}")
+          PY
 
-      - name: Generate DO-178C Annex A Pre-Qualification Scorecard (all 71 objectives)
+      - name: Evaluate the scorecard and assemble the verified package
         env:
+          SCORECARD_ENABLED: ${{ steps.gates.outputs.scorecard_enabled }}
           FAIL_ON_MISSING: ${{ inputs.scorecard_fail_on_missing }}
+          OPR_FILE: ${{ inputs.opr_file }}
         run: |
           set -euo pipefail
-          args=(
-            --out-dir qdp-inputs/scorecard
-            --qdp-dir build-qdp
-            --require-git-commit
-          )
-          [ -d qdp-inputs/coverage ] && args+=(--coverage-dir qdp-inputs/coverage)
-          [ -d qdp-inputs/misra ] && args+=(--misra-dir qdp-inputs/misra)
-          [ -d qdp-inputs/trace ] && args+=(--trace-dir qdp-inputs/trace)
-          [ -d qdp-inputs/svr ] && args+=(--svr-dir qdp-inputs/svr)
-          [ -d qdp-inputs/target_svr ] && args+=(--target-svr-dir qdp-inputs/target_svr)
-          [ -d qdp-inputs/resources ] && args+=(--resources-dir qdp-inputs/resources)
-          [ -d qdp-inputs/coupling ] && args+=(--coupling-dir qdp-inputs/coupling)
-          [ -d qdp-inputs/do332 ] && args+=(--do332-dir qdp-inputs/do332)
-          if [ "$FAIL_ON_MISSING" = "true" ]; then
-            args+=(--fail-on-missing)
+          qa=(sfwa-qa --manifest "$SFWA_QA_MANIFEST")
+          package=(--out-dir build-qdp --require-clean-git --require-git-commit)
+          if [[ -n "$OPR_FILE" ]]; then
+            package+=(--opr-file "$OPR_FILE")
           fi
-          sfwa-qa --manifest "${{ inputs.manifest }}" scorecard "${args[@]}"
-
-      - name: Assemble final Pre-Qualification Data Package (SCI, VDD, OPR, evidence, scorecard, SHA256SUMS)
-        run: |
-          set -euo pipefail
-          args=(
-            --out-dir build-qdp
-            --tarball build-qdp.tar.gz
-            --scorecard-dir qdp-inputs/scorecard
-            --require-clean-git
-            --require-git-commit
-          )
-          [ -d qdp-inputs/coverage ] && args+=(--coverage-dir qdp-inputs/coverage)
-          [ -d qdp-inputs/misra ] && args+=(--misra-dir qdp-inputs/misra)
-          [ -d qdp-inputs/trace ] && args+=(--trace-dir qdp-inputs/trace)
-          [ -d qdp-inputs/svr ] && args+=(--svr-dir qdp-inputs/svr)
-          [ -d qdp-inputs/target_svr ] && args+=(--target-svr-dir qdp-inputs/target_svr)
-          [ -d qdp-inputs/resources ] && args+=(--resources-dir qdp-inputs/resources)
-          [ -d qdp-inputs/coupling ] && args+=(--coupling-dir qdp-inputs/coupling)
-          [ -d qdp-inputs/do332 ] && args+=(--do332-dir qdp-inputs/do332)
-          sfwa-qa --manifest "${{ inputs.manifest }}" release-pack "${args[@]}"
+          evidence=()
+          for gate in coverage misra trace svr embedded target_svr resources coupling do332; do
+            dir="qdp-inputs/$gate"
+            if [[ -d "$dir" ]]; then
+              evidence+=("--${gate//_/-}-dir" "$dir")
+            fi
+          done
+          if [[ "$SCORECARD_ENABLED" == "true" ]]; then
+            "${qa[@]}" release-pack "${package[@]}"
+            scorecard=(--out-dir qdp-inputs/scorecard --qdp-dir build-qdp --require-git-commit)
+            if [[ "$FAIL_ON_MISSING" == "true" ]]; then
+              scorecard+=(--fail-on-missing)
+            fi
+            "${qa[@]}" scorecard "${scorecard[@]}" "${evidence[@]}"
+            package+=(--scorecard-dir qdp-inputs/scorecard)
+          fi
+          "${qa[@]}" release-pack "${package[@]}" "${evidence[@]}" --tarball build-qdp.tar.gz
+          "${qa[@]}" verify-package build-qdp
+          "${qa[@]}" verify-package build-qdp.tar.gz
 
       - name: Upload Pre-Qualification Data Package
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: prequal-data-package
+          include-hidden-files: true
           path: |
             build-qdp/
             build-qdp.tar.gz

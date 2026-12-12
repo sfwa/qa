@@ -47,6 +47,7 @@ if str(QA_ROOT) not in sys.path:
     sys.path.insert(0, str(QA_ROOT))
 
 from sfwa_qa.cli import main as cli_main
+from sfwa_qa.evidence import stamp
 from sfwa_qa.coverage import (
     COVERAGE_COUNTING_RULES_VERSION,
     _count_fn_lines_from_regions,
@@ -1254,11 +1255,14 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
                         "undeviated_count": 0,
                         "deviated_count": 0,
                         "mapped_sources_missing": [],
+                        "source_coverage_complete": True,
                         "analyzers": {"clang_tidy": {"enabled": True, "completed": True}},
                     }
                 ),
                 encoding="utf-8",
             )
+            report = misra_dir / "misra.json"
+            report.write_text(json.dumps(stamp(load_manifest(manifest), "misra", json.loads(report.read_text()))))
             self.assertEqual(
                 cli_main(["--manifest", str(manifest), "scorecard", "--dal", "A", "--misra-dir", str(misra_dir), "--out-dir", str(sc_out)]),
                 0,
@@ -1289,11 +1293,14 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
                         "undeviated_count": 0,
                         "deviated_count": 0,
                         "mapped_sources_missing": [],
+                        "source_coverage_complete": True,
                         "analyzers": {"cppcheck": {"enabled": True, "completed": True}},
                     }
                 ),
                 encoding="utf-8",
             )
+            report = misra_dir / "misra.json"
+            report.write_text(json.dumps(stamp(load_manifest(manifest_c), "misra", json.loads(report.read_text()))))
             self.assertEqual(
                 cli_main(["--manifest", str(manifest_c), "scorecard", "--dal", "A", "--misra-dir", str(misra_dir), "--out-dir", str(sc_out)]),
                 0,
@@ -1325,6 +1332,7 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
                         "undeviated_count": 0,
                         "deviated_count": 0,
                         "mapped_sources_missing": [],
+                        "source_coverage_complete": True,
                         "analyzers": {
                             "external_c": {
                                 "enabled": True,
@@ -1338,6 +1346,8 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            report = misra_dir / "misra.json"
+            report.write_text(json.dumps(stamp(load_manifest(manifest_c_ext), "misra", json.loads(report.read_text()))))
             self.assertEqual(
                 cli_main(["--manifest", str(manifest_c_ext), "scorecard", "--dal", "A", "--misra-dir", str(misra_dir), "--out-dir", str(sc_out)]),
                 0,
@@ -1359,6 +1369,7 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
                         "undeviated_count": 0,
                         "deviated_count": 0,
                         "mapped_sources_missing": [],
+                        "source_coverage_complete": True,
                         "analyzers": {"cppcheck": {"enabled": True, "completed": True}},
                     }
                 ),
@@ -1492,6 +1503,7 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
             )
             mtxt = mtxt.replace('test_sources = []', 'test_sources = ["tests/test_calc.c"]')
             mpath.write_text(mtxt, encoding="utf-8")
+            (root / "opr.json").write_text("[]\n", encoding="utf-8")
             _git_init_and_commit(root, "initial e2e fixture")
 
             self.assertEqual(cli_main(["--manifest", str(mpath), "validate"]), 0)
@@ -1505,18 +1517,18 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
                 0,
             )
             self.assertEqual(
-                cli_main(["--manifest", str(mpath), "host-tests", "--build-root", str(root / "b-host")]),
+                cli_main(["--manifest", str(mpath), "host-tests", "--build-root", str(root / "b-host"), "--out-dir", str(root / "out-svr")]),
                 0,
             )
             self.assertEqual(
-                cli_main(["--manifest", str(mpath), "test-report", "--build-dir", str(root / "b-svr"), "--out-dir", str(root / "out-svr")]),
+                cli_main(["--manifest", str(mpath), "test-report", "--build-dir", str(root / "b-svr"), "--out-dir", str(root / "out-single-svr")]),
                 0,
             )
             self.assertEqual(
                 cli_main(["--manifest", str(mpath), "trace", "--svr-dir", str(root / "out-svr"), "--out-dir", str(root / "out-trace")]),
                 0,
             )
-            self.assertEqual(cli_main(["--manifest", str(mpath), "embedded", "--build-dir", str(root / "b-emb")]), 0)
+            self.assertEqual(cli_main(["--manifest", str(mpath), "embedded", "--build-dir", str(root / "b-emb"), "--out-dir", str(root / "out-emb")]), 0)
             self.assertEqual(
                 cli_main(["--manifest", str(mpath), "resources", "--build-dir", str(root / "b-res"), "--out-dir", str(root / "out-res")]),
                 0,
@@ -1558,7 +1570,7 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
                 0,
             )
             self.assertEqual(
-                cli_main(["--manifest", str(mpath), "release-pack", "--out-dir", str(root / "qdp")]),
+                cli_main(["--manifest", str(mpath), "release-pack", "--opr-file", str(root / "opr.json"), "--out-dir", str(root / "qdp")]),
                 0,
             )
             self.assertEqual(
@@ -1579,6 +1591,8 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
                         str(root / "out-svr"),
                         "--target-svr-dir",
                         str(root / "out-tgt"),
+                        "--embedded-dir",
+                        str(root / "out-emb"),
                         "--resources-dir",
                         str(root / "out-res"),
                         "--coupling-dir",
@@ -1600,6 +1614,7 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
                         "--manifest",
                         str(mpath),
                         "release-pack",
+                        "--opr-file", str(root / "opr.json"),
                         "--out-dir",
                         str(root / "qdp"),
                         "--tarball",
@@ -1614,6 +1629,8 @@ class ScorecardProvenanceReleasePackAndWorkflowTests(unittest.TestCase):
                         str(root / "out-svr"),
                         "--target-svr-dir",
                         str(root / "out-tgt"),
+                        "--embedded-dir",
+                        str(root / "out-emb"),
                         "--resources-dir",
                         str(root / "out-res"),
                         "--coupling-dir",
@@ -1784,9 +1801,9 @@ class PR6ReviewRegressionTests(unittest.TestCase):
             container_jobs += 1
             # N2: every container job sets defaults.run.shell: bash
             self.assertIn("shell: bash", blk, f"Job {m.group(1)} missing shell: bash")
-            # N3: every container job checks sfwa-qa --version against 0.3.x
+            # N3: every container job checks sfwa-qa --version against 0.4.0
             self.assertIn("sfwa-qa --version", blk, f"Job {m.group(1)} missing sfwa-qa version guard")
-            self.assertIn("sfwa-qa 0.3.", blk, f"Job {m.group(1)} missing 0.3.x version check")
+            self.assertIn("sfwa-qa 0.4.0", blk, f"Job {m.group(1)} missing 0.4.0 version check")
         self.assertEqual(container_jobs, 6)
         self.assertIn("--require-git-commit", emb)
         self.assertIn("--require-clean-git", emb)
@@ -3233,6 +3250,8 @@ class PR6ReReviewRegressionTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            report = misra_dir / "misra.json"
+            report.write_text(json.dumps(stamp(load_manifest(manifest), "misra", json.loads(report.read_text()))))
             sc_out = root / "sc-out"
             rc = cli_main(["--manifest", str(manifest), "scorecard", "--dal", "A", "--misra-dir", str(misra_dir), "--out-dir", str(sc_out)])
             self.assertEqual(rc, 0)
@@ -4414,7 +4433,7 @@ class Round4ReReviewRegressionTests(unittest.TestCase):
             base = json.loads(base_path.read_text(encoding="utf-8"))
             self.assertEqual(base["toolchain"], "clang")
             self.assertEqual(base["counting_rules_version"], COVERAGE_COUNTING_RULES_VERSION)
-            self.assertEqual(base["counting_rules"], "per-instantiation-v2")
+            self.assertEqual(base["counting_rules"], "per-instantiation-v3")
             self.assertEqual(base["statement_policy"], "per-instantiation")
             self.assertEqual(base["branch_policy"], "per-instantiation")
 

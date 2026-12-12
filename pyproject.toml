@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sfwa-qa"
-version = "0.3.0"
+version = "0.4.0"
 description = "Unified coverage (MC/DC), MISRA-C / C++ safety analysis, bare-metal Cortex-M verification, and DO-178C pre-qualification toolkit for SFWA C/C++ repositories."
 readme = "README.md"
 license = {text = "MIT"}
@@ -14,6 +14,15 @@ dependencies = []
 [project.scripts]
 sfwa-qa = "sfwa_qa.cli:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
-include = ["sfwa_qa*"]
+[tool.setuptools]
+packages = ["sfwa_qa", "sfwa_qa.configs", "sfwa_qa.cmake", "sfwa_qa.target.qemu"]
+
+[tool.setuptools.package-dir]
+"sfwa_qa.configs" = "configs"
+"sfwa_qa.cmake" = "cmake"
+"sfwa_qa.target.qemu" = "target/qemu"
+
+[tool.setuptools.package-data]
+"sfwa_qa.configs" = ["*.yml", "*.toml", "*.md", "*.json", "*.cmake"]
+"sfwa_qa.cmake" = ["*.cmake"]
+"sfwa_qa.target.qemu" = ["*.ld", "*.c"]
