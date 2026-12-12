@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .clang_ast import collect_templates_from_ccdb
+from .evidence import digest, evaluate, file_digest, git_head, input_inventory, stamp
 from .manifest import CoverageMatrixEntry, Manifest, resolve_project_files
 
 COMPILED_SOURCE_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})
@@ -34,8 +35,9 @@ HEADER_SOURCE_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx"})
 # v1 (unversioned): pre-N38/N40 file-level Clang statements / unmerged static-inline copies.
 # v2: per-instantiation statements (LLVM 20 exact line rules, N41), branches, and MC/DC with
 #     canonical function identity merging C/C++ static-inline copies and dropping placeholders (N40).
-COVERAGE_COUNTING_RULES_VERSION = 2
-COVERAGE_COUNTING_RULES_ID = "per-instantiation-v2"
+# v3: retain unused GCC functions and distinguish incompatible decision shapes.
+COVERAGE_COUNTING_RULES_VERSION = 3
+COVERAGE_COUNTING_RULES_ID = "per-instantiation-v3"
 
 
 def _run(
@@ -597,6 +599,68 @@ def _find_built_executable(build_dir: Path, target_name: str) -> Path:
 _CMAKE_TARGET_DIR_RE = re.compile(r"CMakeFiles/([^/]+)\.dir/")
 
 
+def _executed_targets(build_dir: Path, binaries: list[Path] | tuple[Path, ...]) -> set[str]:
+    """Resolve renamed executables and their linked libraries via the CMake File API."""
+    reply = build_dir / ".cmake/api/v1/reply"
+    remaining = {b.resolve() for b in binaries}
+    names: set[str] = set()
+    try:
+        models = sorted(reply.glob("codemodel-v2-*.json"), key=lambda p: p.stat().st_mtime)
+        if models and remaining:
+            model = json.loads(models[-1].read_text(encoding="utf-8"))
+            for config in model["configurations"]:
+                targets = {
+                    entry["id"]: json.loads((reply / entry["jsonFile"]).read_text(encoding="utf-8"))
+                    for entry in config["targets"]
+                }
+                pending = []
+                for tid, target in targets.items():
+                    for artifact in target.get("artifacts", []):
+                        binary = (build_dir / artifact["path"]).resolve()
+                        if binary in remaining:
+                            pending.append(tid)
+                            remaining.remove(binary)
+                visited = set()
+                while pending:
+                    tid = pending.pop()
+                    if tid in visited or tid not in targets:
+                        continue
+                    visited.add(tid)
+                    names.add(targets[tid]["name"])
+                    pending.extend(dep["id"] for dep in targets[tid].get("dependencies", []))
+    except (OSError, ValueError, KeyError, TypeError):
+        # Older generators may only expose compile_commands.json.
+        remaining = set(binaries)
+        names.clear()
+    return names | {s for b in remaining for s in (b.name, b.stem)}
+
+
+def _included_c_files(directory: Path, output: str, source: Path, args: list[str]) -> set[Path]:
+    """Detect C files compiled by inclusion, using the compiler's depfile when available."""
+    depfile = directory / (output + ".d")
+    included = set()
+    try:
+        if output and depfile.is_file():
+            text = depfile.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
+            for token in shlex.split(text.partition(":")[2]):
+                if token.endswith(".c"):
+                    included.add((directory / token).resolve())
+        elif source.is_file():
+            # Ninja normally consumes the depfile. Resolve direct includes
+            # against the source and include search paths in that case.
+            dirs = [source.parent, *(directory / arg[2:] for arg in args if arg.startswith("-I") and len(arg) > 2)]
+            text = source.read_text(encoding="utf-8", errors="replace")
+            for name in re.findall(r'(?m)^\s*#\s*include\s*["<]([^">]+\.c)[">]', text):
+                for base in dirs:
+                    if (base / name).is_file():
+                        included.add((base / name).resolve())
+                        break
+    except (OSError, ValueError):
+        pass
+    included.discard(source.resolve())
+    return included
+
+
 def _extract_c_tu_gnu_mode(
     compile_commands_path: Path,
     *,
@@ -620,10 +684,7 @@ def _extract_c_tu_gnu_mode(
     if not isinstance(entries, list):
         return {}, {}
 
-    bin_targets: set[str] = set()
-    for b in binaries:
-        bin_targets.add(b.name)
-        bin_targets.add(b.stem)
+    bin_targets = _executed_targets(compile_commands_path.parent, binaries)
 
     per_file: dict[str, list[tuple[bool, str | None]]] = {}
     for entry in entries:
@@ -733,6 +794,9 @@ def _extract_c_tu_gnu_mode(
 
         rel = normalize_rel_path(str(file_p), root, source_roots)
         per_file.setdefault(rel, []).append((gnu_mode and not ndebug, target_name))
+        for included in _included_c_files(Path(raw_dir), out_path, file_p, argv):
+            included_rel = normalize_rel_path(str(included), root, source_roots)
+            per_file.setdefault(included_rel, []).append((gnu_mode and not ndebug, target_name))
 
     c_tu_mode: dict[str, str] = {}
     by_base_vals: dict[str, set[str]] = {}
@@ -1716,13 +1780,8 @@ def _resolve_clang_fn_c_tu_mode(
         tu_low = tu_prefix.lower()
         if tu_low.endswith((".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx")) or tu_prefix.endswith(".C"):
             return "cpp"
-    if main_loc is not None:
-        def_file = main_loc[0]
-        if def_file in c_tu_mode:
-            return c_tu_mode[def_file]
-        def_low = def_file.lower()
-        if def_low.endswith((".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx")) or def_file.endswith(".C"):
-            return "cpp"
+    # A TU-local symbol carries the instantiating TU, even when another
+    # executable compiles the included .c definition in a different dialect.
     if tu_prefix:
         tu_rel = normalize_rel_path(tu_prefix, root, source_roots)
         if tu_rel in c_tu_mode:
@@ -1736,6 +1795,12 @@ def _resolve_clang_fn_c_tu_mode(
         base = Path(tu_prefix).name
         if base in c_tu_mode_by_basename:
             return c_tu_mode_by_basename[base]
+    if main_loc is not None:
+        def_file = main_loc[0]
+        if def_file in c_tu_mode:
+            return c_tu_mode[def_file]
+        if def_file.lower().endswith((".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx")) or def_file.endswith(".C"):
+            return "cpp"
     if main_loc is not None and main_loc[0].lower().endswith(".h") and c_tu_mode:
         all_modes = set(c_tu_mode.values())
         if len(all_modes) == 1:
@@ -2032,6 +2097,7 @@ def _find_glibc_c_assert_sizeof_skips(
     src_cache: dict[str, list[str]],
     assert_macros_box: list[dict[str, list[str]] | None],
     warned_assert_sites: set[tuple[str, int, int]],
+    warnings: list[str],
 ) -> tuple[set[int], set[int], set[int]]:
     """Identify glibc GNU-C unevaluated `sizeof ((expr) ? 1 : 0)` duplicate regions, branches, and MC/DC decisions (N53, N55, N56).
 
@@ -2047,7 +2113,7 @@ def _find_glibc_c_assert_sizeof_skips(
         return skip_regions, skip_branches, skip_mcdc
 
     fn_branches = fn_entry.get("branches")
-    if not isinstance(fn_branches, list) or len(fn_branches) < 2:
+    if not isinstance(fn_branches, list) or not fn_branches:
         return skip_regions, skip_branches, skip_mcdc
 
     # Group zero-width branches by `(frel, ls, cs)` in exact export order.
@@ -2114,8 +2180,6 @@ def _find_glibc_c_assert_sizeof_skips(
                 zw_mcdc.setdefault((frel, ls, cs), []).append((rec_idx, conds, show_entry))
 
     for site, site_brs in zw_branches.items():
-        if len(site_brs) < 2:
-            continue
         frel, ls, cs = site
         site_recs = zw_mcdc.get(site, [])
         site_zregs = zw_regions.get(site, [])
@@ -2123,6 +2187,11 @@ def _find_glibc_c_assert_sizeof_skips(
             manifest, frel, ls, cs, src_cache, assert_macros_box, included_files, source_roots
         )
         if not is_known_assert and not is_ident_site:
+            continue
+        if is_known_assert and tu_mode == "mixed" and site not in warned_assert_sites:
+            warned_assert_sites.add(site)
+            warnings.append(f"{frel}:{ls}:{cs} has mixed C dialects. Only unambiguous GNU assert pairs are excluded.")
+        if len(site_brs) < 2:
             continue
 
         paired = _pair_gnu_c_assert_site(
@@ -2139,11 +2208,8 @@ def _find_glibc_c_assert_sizeof_skips(
             skip_mcdc.update(s_mc)
         elif is_known_assert and tu_mode == "gnu" and site not in warned_assert_sites:
             warned_assert_sites.add(site)
-            print(
-                f"[COV] WARNING: Could not structurally pair GNU C glibc assert copy at "
-                f"{frel}:{ls}:{cs}; compile C coverage builds with -std=c99 (CMAKE_C_EXTENSIONS OFF) or -DNDEBUG.",
-                file=sys.stderr,
-            )
+            warnings.append(f"Could not structurally pair GNU C glibc assert copy at {frel}:{ls}:{cs}. "
+                            "Use -std=c99 (CMAKE_C_EXTENSIONS OFF) or -DNDEBUG.")
 
     return skip_regions, skip_branches, skip_mcdc
 
@@ -2230,6 +2296,7 @@ def load_coverage_dir(
     src_cache: dict[str, list[str]] = {}
     assert_macros_box: list[dict[str, list[str]] | None] = [None]
     warned_assert_sites: set[tuple[str, int, int]] = set()
+    warnings: list[str] = []
     files_summary: list[dict[str, Any]] = []
     mcdc_decisions: list[dict[str, Any]] = []
 
@@ -2249,9 +2316,10 @@ def load_coverage_dir(
     #   - GCC gcov export records: `("gcov", "", 0, 0, name)` (already canonicalized by `_export_gcc_gcov_dir`).
     FnId = tuple[str, str, int, int, str]
 
-    per_inst_raw: dict[tuple[str, FnId, int, int, int, int, int], list[bool]] = {}
-    per_inst_mcdc_folded: dict[tuple[str, FnId, int, int, int, int, int], set[int]] = {}
-    per_inst_mcdc_vecs: dict[tuple[str, FnId, int, int, int, int, int], set[tuple[tuple[str, ...], str]]] = {}
+    Decision = tuple[str, FnId, int, int, int, int, int, int]
+    per_inst_raw: dict[Decision, list[bool]] = {}
+    per_inst_mcdc_folded: dict[Decision, set[int]] = {}
+    per_inst_mcdc_vecs: dict[Decision, set[tuple[tuple[str, ...], str]]] = {}
     has_func_mcdc = False
 
     # Per-instantiation branch entry keyed by (file, fn_id, ls, cs, le, ce, kind, occ): [tc, fc, t_folded, f_folded] (N30, N47, N57).
@@ -2596,6 +2664,7 @@ def load_coverage_dir(
                     src_cache=src_cache,
                     assert_macros_box=assert_macros_box,
                     warned_assert_sites=warned_assert_sites,
+                    warnings=warnings,
                 )
             else:
                 skip_region_indices = set()
@@ -2705,11 +2774,13 @@ def load_coverage_dir(
                 mspan = (frel, ls, cs, le, ce)
                 m_occ = mcdc_span_occ.get(mspan, 0)
                 mcdc_span_occ[mspan] = m_occ + 1
-                key = (frel, fn_id, ls, cs, le, ce, m_occ)
                 conds = [bool(c) for c in rec[-1]]
+                # Macro variants at the same location can have different arities.
+                # Never drop the second decision or union incompatible vectors.
+                key = (frel, fn_id, ls, cs, le, ce, m_occ, len(conds))
                 if key not in per_inst_raw:
                     per_inst_raw[key] = conds
-                elif len(per_inst_raw[key]) == len(conds):
+                else:
                     per_inst_raw[key] = [a or b for a, b in zip(per_inst_raw[key], conds)]
 
                 if not is_gcov_export:
@@ -2752,7 +2823,7 @@ def load_coverage_dir(
 
     per_inst_by_file: dict[str, list[dict[str, Any]]] = {}
     for key, conds in sorted(per_inst_raw.items()):
-        frel, fn_id, ls, cs, le, ce, _m_occ = key
+        frel, fn_id, ls, cs, le, ce, _m_occ, _arity = key
         folded = per_inst_mcdc_folded.get(key) or set()
         # Exclude constant-folded conditions matching llvm-cov (N47).
         active_conds = [b for idx, b in enumerate(conds) if idx not in folded]
@@ -2999,10 +3070,13 @@ def load_coverage_dir(
         "mcdc": totals_mcdc,
     }
 
+    for warning in warnings:
+        print(f"[COV] WARNING: {warning}", file=sys.stderr)
     return {
         "name": config_name,
+        "warnings": warnings,
         "description": config_description or f"SFWA coverage config ({config_name})",
-        "defines": [],
+        "defines": list(manifest.coverage.defines),
         "ldflags": [],
         "totals": totals,
         "files": files_summary,
@@ -3061,6 +3135,7 @@ def build_baseline_payload(summary: dict[str, Any]) -> dict[str, Any]:
     for name, cfg in summary["configs"].items():
         payload["configs"][name] = {
             "description": cfg["description"],
+            "warnings": cfg.get("warnings", []),
             "defines": cfg["defines"],
             "ldflags": cfg["ldflags"],
             "totals": cfg["totals"],
@@ -3107,6 +3182,10 @@ def render_markdown(summary: dict[str, Any]) -> str:
     lines.append(f"- **Primary config:** `{summary['primary_config']}` — {primary['description']}")
     lines.append("- **Machine-readable snapshot:** [`docs/coverage_baseline.json`](coverage_baseline.json)")
     lines.append("")
+    for name, cfg in summary["configs"].items():
+        for warning in cfg.get("warnings", []):
+            lines.append(f"> **Warning ({name})** {warning}")
+            lines.append("")
     lines.append("### Reproduction")
     lines.append("")
     lines.append("```sh")
@@ -3210,7 +3289,11 @@ def check_against_baseline(
         return False
 
     base_configs = baseline.get("configs", {})
-    primary_base = baseline.get("primary_config")
+    if (not isinstance(base_configs, dict) or
+            baseline.get("project") != current.get("project") or
+            baseline.get("mcdc_enabled") != current.get("mcdc_enabled")):
+        print("ERROR: Incompatible project or MC/DC mode in coverage baseline.", file=sys.stderr)
+        return False
     ok = True
     print(f"\nBaseline comparison against {baseline_path}:")
     print(f"{'Config':18s} | {'Metric':9s} | {'Baseline':>18s} | {'Current':>18s} | {'Delta':>10s}")
@@ -3219,13 +3302,15 @@ def check_against_baseline(
     checked_base_keys: set[str] = set()
     for name, cfg in current["configs"].items():
         base_key = (config_map or {}).get(name, name)
-        if base_key not in base_configs and single_config_mode and primary_base in base_configs:
-            base_key = primary_base
         if base_key not in base_configs:
-            print(f"{name:18s} | (not in baseline)")
+            ok = False
+            print(f"{name:18s} | config {base_key!r} missing from baseline")
             continue
         checked_base_keys.add(base_key)
         b_cfg = base_configs[base_key]
+        if b_cfg.get("defines", []) != cfg.get("defines", []):
+            print(f"{name:18s} | coverage defines differ from baseline")
+            ok = False
         b_totals = b_cfg["totals"]
         c_totals = cfg["totals"]
         for key in ("regions", "functions", "lines", "branches", "mcdc"):
@@ -3519,6 +3604,20 @@ def _export_gcc_gcov_dir(
         fb = file_branches.setdefault(rel, {})
         fc = file_conds.setdefault(rel, {})
 
+        # Do not merge copies with different branch topology or MC/DC arity.
+        # Only structural fields are included, never observed execution counts.
+        shapes: dict[str, list[Any]] = {}
+        for ln in fentry.get("lines") or []:
+            branches = [
+                (b.get("source_block_id"), b.get("destination_block_id"), b.get("fallthrough"))
+                for b in ln.get("branches") or [] if not b.get("throw")
+            ]
+            arities = [c["count"] for c in ln.get("conditions") or []]
+            if branches or arities:
+                shapes.setdefault(ln.get("function_name", ""), []).append(
+                    (ln["line_number"], branches, arities)
+                )
+
         tu_fn_map: dict[str, str] = {}
         for fn in fentry.get("functions") or []:
             mangled = str(fn.get("name") or "")
@@ -3537,6 +3636,8 @@ def _export_gcc_gcov_dir(
                     canon_key = mangled
             else:
                 canon_key = mangled
+            if mangled in shapes:
+                canon_key += "#" + digest(shapes[mangled])[:16]
             tu_fn_map[mangled] = canon_key
             cnt = int(fn.get("execution_count", 0))
             if canon_key not in ff:
@@ -3585,13 +3686,17 @@ def _export_gcc_gcov_dir(
             if mcdc:
                 for c_idx, cond in enumerate(ln.get("conditions") or []):
                     c_tot = int(cond.get("count", 0))
-                    if c_tot <= 0:
-                        continue
                     n_true = {int(x) for x in (cond.get("not_covered_true") or [])}
                     n_false = {int(x) for x in (cond.get("not_covered_false") or [])}
+                    if (c_tot <= 0 or c_tot % 2 or
+                            any(i < 0 or i >= c_tot // 2 for i in n_true | n_false) or
+                            cond.get("covered") != c_tot - len(n_true) - len(n_false)):
+                        raise RuntimeError(f"Inconsistent gcov condition counts at {rel}:{lno}")
                     ckey = (fn_name, lno, c_idx)
                     if ckey not in fc:
                         fc[ckey] = {"count": c_tot, "not_true": n_true, "not_false": n_false}
+                    elif fc[ckey]["count"] != c_tot:
+                        raise RuntimeError(f"Conflicting gcov decision shapes at {rel}:{lno}")
                     else:
                         # Same instantiation across two TUs: an outcome covered in either TU is covered.
                         fc[ckey]["not_true"] &= n_true
@@ -3821,6 +3926,66 @@ def _clean_stale_cmake_cache(
             shutil.rmtree(cmf, ignore_errors=True)
 
 
+def _coverage_build(cmd: list[str], *, mcdc: bool) -> None:
+    """Watch for instrumentation refusals even when the compiler exits zero.
+
+    Clang's unsupported-expression diagnostics have no warning group and
+    survive -Werror. Replay compilation so a repeated run cannot reuse an
+    object whose missing instrumentation was already diagnosed.
+    """
+    if not mcdc:
+        _run(cmd, capture=False)
+        return
+    skipped = False
+    with subprocess.Popen([*cmd, "--clean-first"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          text=True, errors="replace") as proc:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            print(line, end="")
+            if re.search(r"unsupported MC/DC|will not be covered|giving up coverage", line, re.I):
+                skipped = True
+    if proc.returncode:
+        raise RuntimeError(f"Coverage build failed (exit {proc.returncode}): {shlex.join(cmd)}")
+    if skipped:
+        raise RuntimeError("Compiler skipped MC/DC instrumentation. Review the build diagnostics.")
+
+
+def _check_instrumentation(build_dir: Path, manifest: Manifest, toolchain: str, mcdc: bool) -> None:
+    """Detect flags dropped by a later CMake override, including target options."""
+    ccdb = build_dir / "compile_commands.json"
+    if not ccdb.is_file():
+        raise RuntimeError("Cannot verify instrumentation without compile_commands.json")
+    flags = ["-fcondition-coverage"] if toolchain == "gcc" else ["-fcoverage-mcdc"]
+    if not mcdc:
+        flags.clear()
+    if toolchain == "gcc":
+        flags.extend(["-fkeep-inline-functions", "-fkeep-static-functions"])
+    else:
+        flags.append("-fcoverage-mapping")
+    owned = set(resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude))
+    for entry in json.loads(ccdb.read_text(encoding="utf-8")):
+        directory = Path(entry["directory"])
+        source = (directory / entry["file"]).resolve()
+        if source.suffix.lower() not in COMPILED_SOURCE_EXTS:
+            continue
+        # Third-party dependencies or unbuilt targets need not be instrumented.
+        if source not in owned and not _is_relative_to(source, manifest.root):
+            continue
+        args = entry.get("arguments") or shlex.split(entry["command"])
+        output = entry.get("output") or (args[args.index("-o") + 1] if "-o" in args else None)
+        if output and not (directory / output).is_file():
+            continue
+        required = flags + ["-D" + d for d in manifest.coverage.defines]
+        for flag in required:
+            if flag.startswith("-D"):
+                key = flag.split("=", 1)[0][2:]
+                matches = [a for a in args if a.split("=", 1)[0] in ("-D" + key, "-U" + key)]
+            else:
+                matches = [a for a in args if a in (flag, "-fno-" + flag[2:])]
+            if not matches or matches[-1] != flag:
+                raise RuntimeError(f"{source}: coverage compile option {flag!r} missing or overridden")
+
+
 def _run_single_config_build(
     manifest: Manifest,
     entry: CoverageMatrixEntry,
@@ -3837,6 +4002,7 @@ def _run_single_config_build(
     parallel_jobs: int | None = None,
 ) -> tuple[Path, str, str]:
     cov_cfg = manifest.coverage
+    define_flags = shlex.join(["-D" + d for d in cov_cfg.defines])
     cmake_bin = shutil.which(cmake) or (cmake if Path(cmake).is_file() else None)
     if cmake_bin is None:
         raise RuntimeError(f"CMake executable not found: {cmake!r}")
@@ -3853,7 +4019,7 @@ def _run_single_config_build(
         if manifest.project.has_cpp and cxx_bin is None:
             raise RuntimeError(f"GCC 14 C++ compiler not found: {eff_cxx!r}")
 
-        probe_bin = cxx_bin or cc_bin
+        probe_bin = cxx_bin if manifest.project.has_cpp else cc_bin
         assert probe_bin is not None
         if mcdc:
             if manifest.project.has_c and cc_bin and not _check_gcc_mcdc_support(cc_bin, "c"):
@@ -3866,9 +4032,13 @@ def _run_single_config_build(
             raise RuntimeError("gcov-14 (or matching gcov) is required for GCC coverage")
         compiler_ver = probe_tool_version(probe_bin) or "unknown"
 
-        cov_flags = "-O0 -g --coverage"
+        # GCC normally elides unreferenced inline and compile-time-only
+        # constexpr definitions entirely, leaving no zero-hit gcov records.
+        cov_flags = "-O0 -g --coverage -fkeep-inline-functions -fkeep-static-functions"
         if mcdc:
-            cov_flags += " -fcondition-coverage"
+            cov_flags += " -fcondition-coverage -Werror=coverage-too-many-conditions"
+        if define_flags:
+            cov_flags += " " + define_flags
 
         _clean_stale_cmake_cache(build_dir, expected_c=cc_bin, expected_cxx=cxx_bin)
 
@@ -3908,18 +4078,18 @@ def _run_single_config_build(
 
         if cov_cfg.runner == "executable_target":
             assert cov_cfg.target is not None
-            _run([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], capture=False)
+            _coverage_build([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], mcdc=mcdc)
             exe = _find_built_executable(build_dir, cov_cfg.target)
             _run([str(exe)], cwd=manifest.root, capture=False)
         elif cov_cfg.runner == "cmake_target":
             assert cov_cfg.target is not None
-            _run([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], capture=False)
+            _coverage_build([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], mcdc=mcdc)
         else:
             build_cmd = [cmake_bin, "--build", str(build_dir), "--parallel", jobs]
             targets = entry.build_targets or cov_cfg.build_targets
             for t in targets:
                 build_cmd.extend(["--target", t])
-            _run(build_cmd, capture=False)
+            _coverage_build(build_cmd, mcdc=mcdc)
             ctest_bin = shutil.which(ctest) or (ctest if Path(ctest).is_file() else None)
             if ctest_bin is None:
                 raise RuntimeError(f"ctest executable not found: {ctest!r}")
@@ -3929,6 +4099,7 @@ def _run_single_config_build(
                 test_cmd.extend(["-R", regex])
             _run(test_cmd, capture=False)
 
+        _check_instrumentation(build_dir, manifest, toolchain, mcdc)
         cov_dir = build_dir / "coverage"
         cov_files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
         gcov_ver = _export_gcc_gcov_dir(
@@ -3953,7 +4124,7 @@ def _run_single_config_build(
     if manifest.project.has_cpp and cxx_bin is None:
         raise RuntimeError(f"Clang C++ compiler not found: {cxx!r}")
 
-    probe_bin = cxx_bin or cc_bin
+    probe_bin = cxx_bin if manifest.project.has_cpp else cc_bin
     assert probe_bin is not None
     if mcdc:
         if manifest.project.has_c and cc_bin and not _check_mcdc_support(cc_bin, "c"):
@@ -3973,9 +4144,14 @@ def _run_single_config_build(
     cov_flags = "-O0 -g -fprofile-instr-generate -fcoverage-mapping"
     if mcdc:
         cov_flags += " -fcoverage-mcdc"
+    if define_flags:
+        cov_flags += " " + define_flags
 
     _clean_stale_cmake_cache(build_dir, expected_c=cc_bin, expected_cxx=cxx_bin)
 
+    query = build_dir / ".cmake/api/v1/query/client-sfwa-qa/codemodel-v2"
+    query.parent.mkdir(parents=True, exist_ok=True)
+    query.touch()
     cfg_cmd = [
         cmake_bin,
         "-S",
@@ -3992,6 +4168,8 @@ def _run_single_config_build(
         cfg_cmd.append(f"-DCMAKE_CXX_COMPILER={cxx_bin}")
 
     if cov_cfg.runner == "cmake_target":
+        if define_flags:
+            cfg_cmd.extend([f"-DCMAKE_C_FLAGS={define_flags}", f"-DCMAKE_CXX_FLAGS={define_flags}"])
         cfg_cmd.extend(
             [
                 *manifest.build_cmake_args,
@@ -4002,7 +4180,8 @@ def _run_single_config_build(
         )
         _run(cfg_cmd, capture=False)
         assert cov_cfg.target is not None
-        _run([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], capture=False)
+        _coverage_build([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], mcdc=mcdc)
+        _check_instrumentation(build_dir, manifest, toolchain, mcdc)
         cov_dir = build_dir / "coverage"
         if manifest.project.has_cpp and cov_cfg.check_uninstantiated_templates and cxx_bin:
             _collect_template_inventory(manifest, build_dir=build_dir, cov_dir=cov_dir, cxx_bin=cxx_bin)
@@ -4035,7 +4214,7 @@ def _run_single_config_build(
 
     if cov_cfg.runner == "executable_target":
         assert cov_cfg.target is not None
-        _run([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], capture=False)
+        _coverage_build([cmake_bin, "--build", str(build_dir), "--target", cov_cfg.target, "--parallel", jobs], mcdc=mcdc)
         exe = _find_built_executable(build_dir, cov_cfg.target)
         run_env["LLVM_PROFILE_FILE"] = str(profraw_dir / f"{cov_cfg.target}_%m_%p.profraw")
         _run([str(exe)], env=run_env, cwd=manifest.root, capture=False)
@@ -4046,7 +4225,7 @@ def _run_single_config_build(
         targets = entry.build_targets or cov_cfg.build_targets
         for t in targets:
             build_cmd.extend(["--target", t])
-        _run(build_cmd, capture=False)
+        _coverage_build(build_cmd, mcdc=mcdc)
 
         ctest_bin = shutil.which(ctest) or (ctest if Path(ctest).is_file() else None)
         if ctest_bin is None:
@@ -4070,6 +4249,7 @@ def _run_single_config_build(
         else:
             binaries = _discover_ctest_binaries(ctest_bin, build_dir, regex)
 
+    _check_instrumentation(build_dir, manifest, toolchain, mcdc)
     cov_files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
     profraw_files = sorted(profraw_dir.glob("*.profraw"))
     assert llvm_profdata is not None and llvm_cov is not None
@@ -4090,6 +4270,76 @@ def _run_single_config_build(
     if manifest.project.has_cpp and cov_cfg.check_uninstantiated_templates and cxx_bin:
         _collect_template_inventory(manifest, build_dir=build_dir, cov_dir=cov_dir, cxx_bin=cxx_bin)
     return cov_dir, compiler_ver, llvm_cov_ver
+
+
+def _export_checksums(cov_dir: Path) -> dict[str, str]:
+    """Bind all files used for offline counting, including optional sidecars."""
+    names = ("coverage.json", "mcdc.txt", "functions.txt", "template_inventory.json")
+    return {name: file_digest(cov_dir / name) for name in names if (cov_dir / name).is_file()}
+
+
+def _seal_export(manifest: Manifest, cov_dir: Path, entry: CoverageMatrixEntry, *,
+                 toolchain: str, compiler: str, reporter: str, mcdc: bool,
+                 extra_cmake_args: list[str], revision: str | None,
+                 inputs: dict[str, str], dirty: bool) -> dict[str, Any]:
+    """Capture origin once, on the producing machine. A replay is read-only."""
+    metadata = load_coverage_metadata(cov_dir)
+    files = _export_checksums(cov_dir)
+    if "coverage.json" not in files:
+        raise RuntimeError(f"Missing full coverage export at {cov_dir}")
+    if toolchain == "clang" and "c_tu_mode" not in metadata:
+        # Custom CMake targets may produce only the LLVM export. Store the
+        # dialect map now so a replay never depends on an adjacent build tree.
+        modes, basenames = _extract_c_tu_gnu_mode(cov_dir.parent / "compile_commands.json", root=manifest.root)
+        metadata.update(c_tu_mode=modes, c_tu_mode_by_basename=basenames)
+    if manifest.project.has_cpp and manifest.coverage.check_uninstantiated_templates and "template_inventory.json" not in files:
+        raise RuntimeError(f"Missing required template inventory at {cov_dir}")
+    metadata.update({
+        "status": "PASS",  # Capture succeeded. Gate status lives in coverage_result.json.
+        "project": manifest.project.name,
+        "config": entry.name,
+        "cmake_args": [*manifest.build_cmake_args, *manifest.coverage.cmake_args, *entry.cmake_args, *extra_cmake_args],
+        "defines": list(manifest.coverage.defines),
+        "toolchain": toolchain,
+        "compiler": compiler,
+        "llvm_cov": reporter,
+        "mcdc_enabled": mcdc,
+        "counting_rules_version": COVERAGE_COUNTING_RULES_VERSION,
+        "source_dir": str(manifest.root.resolve()),
+        "git_commit": get_git_commit(manifest.root),
+        "git_dirty": dirty or is_git_dirty(manifest.root),
+        "files_sha256": files,
+    })
+    stamp(manifest, "coverage-export", metadata, inputs=inputs, revision=revision)
+    (cov_dir / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    return metadata
+
+
+def _verify_export(manifest: Manifest, cov_dir: Path) -> dict[str, Any]:
+    metadata = load_coverage_metadata(cov_dir)
+    if metadata.get("toolchain", "clang") == "clang" and manifest.project.has_c and "c_tu_mode" not in metadata:
+        print("[COV] WARNING: No saved C dialect map. GNU assert filtering may be incomplete.", file=sys.stderr)
+    origin = metadata.get("evidence")
+    if not isinstance(origin, dict) or metadata.get("counting_rules_version") != COVERAGE_COUNTING_RULES_VERSION:
+        raise RuntimeError("Missing, corrupt or legacy coverage metadata. Regenerate coverage before offline verification.")
+    # When Git is absent (the empty-PATH CI check), compare the original
+    # inventory and checksum, retaining the producer's revision and platform.
+    head = git_head(manifest.root)
+    verdict = evaluate("coverage-export", metadata, manifest=manifest, head=head, strict=head is not None)
+    if not verdict.passed:
+        raise RuntimeError("Offline coverage rejected: " + ", ".join(verdict.reasons))
+    if origin.get("inputs") != input_inventory(manifest) or not origin.get("platform"):
+        raise RuntimeError("Offline coverage input inventory or producer platform is missing or differs")
+    if (metadata.get("toolchain") not in ("clang", "gcc") or
+            not isinstance(metadata.get("mcdc_enabled"), bool) or
+            not isinstance(metadata.get("git_dirty"), bool) or
+            "git_commit" not in metadata or
+            not all(isinstance(metadata.get(k), str) and metadata[k]
+                    for k in ("config", "compiler", "llvm_cov", "source_dir"))):
+        raise RuntimeError("Incomplete offline coverage origin")
+    if metadata.get("files_sha256") != _export_checksums(cov_dir):
+        raise RuntimeError("Offline coverage file checksum mismatch")
+    return metadata
 
 
 def run_coverage(
@@ -4120,6 +4370,16 @@ def run_coverage(
     if not cov_cfg.enabled:
         print(f"[COV] Disabled in {manifest.path}; skipping.")
         return 0
+
+    entries = {entry.name: entry for entry in cov_cfg.configs}
+    if config_names is not None:
+        if not config_names or len(config_names) != len(set(config_names)):
+            raise RuntimeError("Expected a nonempty list of distinct coverage configuration names")
+        unknown = sorted(set(config_names) - entries.keys())
+        if unknown:
+            raise RuntimeError(f"Unknown coverage config(s) {unknown} (valid: {list(entries)})")
+        if from_dir is not None and len(config_names) != 1:
+            raise RuntimeError("--from-dir verifies exactly one coverage configuration")
 
     eff_toolchain = toolchain or cov_cfg.toolchain
     mcdc_requested = cov_cfg.mcdc and not no_mcdc
@@ -4157,41 +4417,28 @@ def run_coverage(
     llvm_cov_ver = "unknown"
     mcdc_effective = mcdc_requested
     single_config_mode = False
-    recorded_git_commit: str | None = None
-    recorded_git_dirty: bool | None = None
+    exports: dict[str, str] = {}
 
     if from_dir is not None:
         single_config_mode = True
         cov_dir = from_dir.resolve()
-        cov_dirs_written.append(cov_dir)
-        metadata = load_coverage_metadata(cov_dir)
-        cache = parse_cmake_cache(cov_dir.parent / "CMakeCache.txt")
-        if isinstance(metadata.get("toolchain"), str):
-            eff_toolchain = metadata["toolchain"]
-        rec_cc = metadata.get("compiler")
-        rec_lc = metadata.get("llvm_cov")
-        if isinstance(metadata.get("git_commit"), str):
-            recorded_git_commit = metadata["git_commit"]
-        if isinstance(metadata.get("git_dirty"), bool):
-            recorded_git_dirty = metadata["git_dirty"]
-        compiler_ver = (
-            rec_cc
-            if isinstance(rec_cc, str) and rec_cc and rec_cc != "unknown"
-            else (probe_tool_version(cache.get("CMAKE_CXX_COMPILER") or cache.get("CMAKE_C_COMPILER")) or "unknown")
-        )
-        llvm_cov_ver = (
-            rec_lc
-            if isinstance(rec_lc, str) and rec_lc and rec_lc != "unknown"
-            else (probe_tool_version(cache.get("SFWA_QA_LLVM_COV") or cache.get("SFWA_PROTOCOL_LLVM_COV")) or "unknown")
-        )
-        if not no_mcdc and isinstance(metadata.get("mcdc_enabled"), bool):
-            mcdc_effective = metadata["mcdc_enabled"]
-        extra_roots: list[Path] = []
-        for cand in (metadata.get("source_dir"), cache.get("CMAKE_HOME_DIRECTORY")):
-            if isinstance(cand, str) and cand:
-                extra_roots.append(Path(cand))
-        cfg_name = config_names[0] if config_names else cov_cfg.configs[0].name
-        entry_match = next((c for c in cov_cfg.configs if c.name == cfg_name), cov_cfg.configs[0])
+        metadata = _verify_export(manifest, cov_dir)
+        protected = {*metadata["files_sha256"], "metadata.json", "coverage_result.json", "summary.json", "report.txt"}
+        for path in (write_baseline, write_baseline_md):
+            if path and path.resolve() in {(cov_dir / name).resolve() for name in protected}:
+                raise RuntimeError("Offline analysis cannot overwrite input coverage evidence")
+        cfg_name = metadata["config"]
+        if cfg_name not in entries or (config_names and config_names[0] != cfg_name):
+            raise RuntimeError(f"Offline coverage was generated for config {cfg_name!r}")
+        eff_toolchain = metadata["toolchain"]
+        if toolchain is not None and toolchain != eff_toolchain:
+            raise RuntimeError(f"Offline coverage was generated by {eff_toolchain!r}")
+        entry_match = entries[cfg_name]
+        compiler_ver = metadata["compiler"]
+        llvm_cov_ver = metadata["llvm_cov"]
+        mcdc_effective = metadata["mcdc_enabled"] and not no_mcdc
+        eff_git_commit = metadata["git_commit"]
+        eff_git_dirty = metadata["git_dirty"]
         if entry_match.baseline_config:
             config_baseline_map[cfg_name] = entry_match.baseline_config
         configs_summary[cfg_name] = load_coverage_dir(
@@ -4202,19 +4449,16 @@ def run_coverage(
             compiler_ver=compiler_ver,
             llvm_cov_ver=llvm_cov_ver,
             mcdc_enabled=mcdc_effective,
-            source_roots=tuple(extra_roots),
+            source_roots=(Path(metadata["source_dir"]),),
         )
     else:
-        selected = list(cov_cfg.configs)
-        if config_names:
-            wanted = set(config_names)
-            selected = [c for c in cov_cfg.configs if c.name in wanted]
-            if not selected:
-                valid = [c.name for c in cov_cfg.configs]
-                raise RuntimeError(f"Unknown coverage config(s) {sorted(wanted)} (valid: {valid})")
-            single_config_mode = len(selected) < len(cov_cfg.configs) or len(selected) == 1
-        elif len(selected) == 1:
-            single_config_mode = True
+        selected = [entries[name] for name in (config_names or entries)]
+        single_config_mode = config_names is not None and len(selected) < len(entries)
+        revision = git_head(manifest.root)
+        eff_git_commit = get_git_commit(manifest.root)
+        eff_git_dirty = is_git_dirty(manifest.root)
+        inputs = input_inventory(manifest)
+        manifest_hash = file_digest(manifest.path)
 
         for entry in selected:
             if build_dir is not None:
@@ -4222,6 +4466,11 @@ def run_coverage(
             else:
                 tc_tag = "gcc-" if eff_toolchain == "gcc" else ""
                 bdir = (manifest.root / f"build-coverage-{tc_tag}{entry.name}").resolve()
+            # Invalidate previous outputs before any failing build/test can
+            # leave a stale PASS behind or a custom target can reuse old data.
+            for filename in ("coverage_result.json", "metadata.json", "coverage.json",
+                             "mcdc.txt", "functions.txt", "template_inventory.json"):
+                (bdir / "coverage" / filename).unlink(missing_ok=True)
             cov_dir, c_ver, lc_ver = _run_single_config_build(
                 manifest,
                 entry,
@@ -4237,13 +4486,17 @@ def run_coverage(
                 parallel_jobs=parallel_jobs,
             )
             cov_dirs_written.append(cov_dir)
-            metadata = load_coverage_metadata(cov_dir)
-            compiler_ver = metadata.get("compiler") or c_ver
-            llvm_cov_ver = metadata.get("llvm_cov") or lc_ver
-            if isinstance(metadata.get("git_commit"), str):
-                recorded_git_commit = metadata["git_commit"]
-            if isinstance(metadata.get("git_dirty"), bool):
-                recorded_git_dirty = metadata["git_dirty"]
+            if (git_head(manifest.root) != revision or input_inventory(manifest) != inputs or
+                    file_digest(manifest.path) != manifest_hash):
+                raise RuntimeError(f"Coverage inputs changed during build of {entry.name!r}")
+            metadata = _seal_export(
+                manifest, cov_dir, entry, toolchain=eff_toolchain, compiler=c_ver, reporter=lc_ver,
+                mcdc=mcdc_requested, extra_cmake_args=extra_cmake_args or [], revision=revision,
+                inputs=inputs, dirty=eff_git_dirty,
+            )
+            exports[entry.name] = metadata["evidence"]["sha256"]
+            compiler_ver, llvm_cov_ver = c_ver, lc_ver
+            eff_git_dirty = metadata["git_dirty"]
             if entry.baseline_config:
                 config_baseline_map[entry.name] = entry.baseline_config
             configs_summary[entry.name] = load_coverage_dir(
@@ -4258,8 +4511,6 @@ def run_coverage(
             )
 
     primary_cfg = next(iter(configs_summary))
-    eff_git_commit = recorded_git_commit if recorded_git_commit is not None else get_git_commit(manifest.root)
-    eff_git_dirty = recorded_git_dirty if recorded_git_dirty is not None else is_git_dirty(manifest.root)
     summary = {
         "schema_version": 1,
         "counting_rules_version": COVERAGE_COUNTING_RULES_VERSION,
@@ -4290,12 +4541,11 @@ def run_coverage(
             f"MC/DC {_fmt_compact(t['mcdc']):>15s}"
         )
 
-    if write_baseline is not None:
-        write_baseline.parent.mkdir(parents=True, exist_ok=True)
-        write_baseline.write_text(
-            json.dumps(build_baseline_payload(summary), indent=2) + "\n", encoding="utf-8"
-        )
-        print(f"Wrote JSON baseline    : {write_baseline}")
+    if (eff_baseline and write_baseline and check_baseline is None
+            and eff_baseline.resolve() == write_baseline.resolve()):
+        # An explicit refresh replaces the old rules, never compares the
+        # just-written snapshot to itself or claims a successful ratchet.
+        eff_baseline = None
 
     if write_baseline_md is not None:
         write_baseline_md.parent.mkdir(parents=True, exist_ok=True)
@@ -4372,6 +4622,28 @@ def run_coverage(
                 print(f"ERROR: {msg}", file=sys.stderr)
                 exit_code = 1
 
+    if write_baseline is not None and exit_code == 0:
+        write_baseline.parent.mkdir(parents=True, exist_ok=True)
+        write_baseline.write_text(
+            json.dumps(build_baseline_payload(summary), indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"Wrote JSON baseline    : {write_baseline}")
+
+    if from_dir is not None:
+        print("[COV] Offline analysis only. Live coverage evidence remains unchanged.")
+        return exit_code
+
+    for cdir, cfg in zip(cov_dirs_written, configs_summary.values(), strict=True):
+        if cfg["warnings"]:
+            with (cdir / "report.txt").open("a", encoding="utf-8") as report:
+                for warning in cfg["warnings"]:
+                    report.write(f"\nWARNING: {warning}\n")
+            summary_path = cdir / "summary.json"
+            if summary_path.is_file():
+                raw_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+                raw_summary["sfwa_warnings"] = cfg["warnings"]
+                summary_path.write_text(json.dumps(raw_summary, indent=2) + "\n", encoding="utf-8")
+
     # Emit live coverage_result.json into every coverage output directory for scorecard & release-pack (S3).
     result_payload = {
         "schema_version": 2,
@@ -4401,15 +4673,18 @@ def run_coverage(
         "uninstantiated_templates": uninstantiated_by_cfg,
         "baseline_ok": baseline_ok,
         "threshold_failures": threshold_failures,
+        "warnings": {name: cfg["warnings"] for name, cfg in configs_summary.items() if cfg["warnings"]},
+        "export_sha256": exports,
         "configs": build_baseline_payload(summary)["configs"],
     }
+    stamp(manifest, "coverage", result_payload, revision=revision, inputs=inputs)
     for cdir in cov_dirs_written:
         try:
             cdir.mkdir(parents=True, exist_ok=True)
             (cdir / "coverage_result.json").write_text(
                 json.dumps(result_payload, indent=2) + "\n", encoding="utf-8"
             )
-        except OSError:
-            pass
+        except OSError as exc:
+            raise RuntimeError(f"Cannot write live coverage evidence in {cdir}: {exc}") from exc
 
     return exit_code

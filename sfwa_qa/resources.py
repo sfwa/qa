@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from .coverage import get_git_commit, is_git_dirty, probe_tool_version
+from .evidence import evaluate, file_digest, stamp
 from .manifest import Manifest, resolve_project_files
+from .symbols import resolve_artifacts
 
 SU_LINE_RE = re.compile(r"^(.+?):(\d+):(\d+):(.+)$")
 CI_NODE_RE = re.compile(r'^node:\s*\{\s*title:\s*"([^"]+)"\s+label:\s*"([^"]*)"')
@@ -116,6 +118,7 @@ def parse_callgraph_files(
     ind_targets = dict(indirect_call_targets or {})
     nodes: dict[str, dict[str, Any]] = {}
     edges: dict[str, list[tuple[str, str]]] = {}
+    parse_errors: list[str] = []
 
     for ci_path in sorted(build_dir.rglob("*.ci")):
         for raw_line in ci_path.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -129,6 +132,7 @@ def parse_callgraph_files(
                 disp_name = label_lines[0].strip() if label_lines else title
                 rel_file: str | None = None
                 line_no = 0
+                column = 0
                 frame_bytes = 0
                 qualifier = "unknown"
                 has_bytes = False
@@ -142,6 +146,7 @@ def parse_callgraph_files(
                         except ValueError:
                             rel_file = None
                         line_no = int(loc_m.group(2))
+                        column = int(loc_m.group(3))
                 for seg in label_lines[1:]:
                     bm = CI_BYTES_RE.search(seg)
                     if bm:
@@ -150,26 +155,40 @@ def parse_callgraph_files(
                         has_bytes = True
                         break
                 if not has_bytes:
-                    # External declaration node without stack frame data; leave unresolved unless defined in another TU.
+                    # External declarations were handled above, before parsing the label.
+                    parse_errors.append(f"{ci_path.name}: missing stack frame for {title}")
                     continue
                 is_owned = rel_file is not None and (allowed_files is None or rel_file in allowed_files)
                 prev = nodes.get(title)
-                if prev is None or (is_owned and not prev["is_owned"]) or frame_bytes > prev["bytes"]:
+                # Definitions from different units may share a title, e.g. inline C++.
+                # Preserve the largest frame and every uncertainty across all copies.
+                dynamic = "dynamic" in qualifier.lower()
+                unbounded = qualifier.lower() not in ("static", "dynamic,bounded")
+                if prev is None or frame_bytes > prev["bytes"]:
                     nodes[title] = {
                         "title": title,
                         "name": disp_name,
                         "file": rel_file,
                         "line": line_no,
+                        "column": column,
                         "bytes": frame_bytes,
                         "qualifier": qualifier,
                         "is_owned": is_owned,
+                        "dynamic": dynamic,
+                        "unbounded": unbounded,
                     }
+                if prev:
+                    nodes[title]["is_owned"] = is_owned or prev["is_owned"]
+                    nodes[title]["dynamic"] = dynamic or prev["dynamic"]
+                    nodes[title]["unbounded"] = unbounded or prev["unbounded"]
                 continue
 
             em = CI_EDGE_RE.match(line)
             if em:
                 src, dst, elabel = em.group(1), em.group(2), em.group(3) or ""
                 edges.setdefault(src, []).append((dst, elabel))
+            elif line.startswith(("node:", "edge:")):
+                parse_errors.append(f"{ci_path.name}: unrecognized call graph entry {line[:120]}")
 
     # Build name -> node title index so manifest `indirect_call_targets` can name C/C++ functions cleanly.
     name_to_titles: dict[str, list[str]] = {}
@@ -267,85 +286,63 @@ def parse_callgraph_files(
                 if bound_val is None:
                     unresolved_external.append(rec)
 
-    # Detect directed cycles (recursion) starting from owned nodes (including resolved indirect edges).
-    state: dict[str, int] = {}  # 0=unvisited, 1=visiting, 2=done
-    stack_path: list[str] = []
+    # Visit each reachable node once, in postorder. The activation stack
+    # detects back edges without using Python recursion. Excluding back edges
+    # gives a diagnostic lower bound for cycles, never a verified upper bound.
+    children = {
+        u: tuple(dict.fromkeys(v for v, _ in resolved_edges.get(u, ()) if v != "__indirect_call"))
+        for u in reachable
+    }
     cycles: list[list[str]] = []
-    seen_cycle_sigs: set[tuple[str, ...]] = set()
-
-    def _dfs_cycles(u: str) -> None:
-        state[u] = 1
-        stack_path.append(u)
-        for v, _ in resolved_edges.get(u, []):
-            if v not in nodes:
+    depths: dict[str, int] = {}
+    successor: dict[str, str] = {}
+    for root_title in owned_titles:
+        if root_title in depths:
+            continue
+        active = {root_title: 0}
+        frames = [(root_title, iter(children[root_title]))]
+        while frames:
+            u, pending = frames[-1]
+            v = next(pending, None)
+            if v is not None:
+                if v in active:
+                    cycle = [nodes[t]["name"] for t, _ in frames[active[v]:]]
+                    cycles.append([*cycle, nodes[v]["name"]])
+                elif v in nodes and v not in depths:
+                    active[v] = len(frames)
+                    frames.append((v, iter(children[v])))
                 continue
-            st = state.get(v, 0)
-            if st == 1:
-                idx = stack_path.index(v)
-                cyc_titles = stack_path[idx:] + [v]
-                cyc_names = [nodes[t]["name"] for t in cyc_titles]
-                sig = tuple(sorted(cyc_titles[:-1]))
-                if sig not in seen_cycle_sigs:
-                    seen_cycle_sigs.add(sig)
-                    cycles.append(cyc_names)
-            elif st == 0:
-                _dfs_cycles(v)
-        stack_path.pop()
-        state[u] = 2
+            frames.pop()
+            del active[u]
+            best = 0
+            for child in children[u]:
+                depth = depths.get(child) if child in nodes else _match_node_key(child, ext_bounds)
+                if depth is not None and depth > best:
+                    best = depth
+                    successor[u] = child
+            depths[u] = nodes[u]["bytes"] + best
 
-    for t in owned_titles:
-        if state.get(t, 0) == 0:
-            _dfs_cycles(t)
-
-    # Compute worst-case call-path stack depth including resolved indirect targets and external bounds (N9).
-    memo_depth: dict[str, tuple[int, list[str]]] = {}
-
-    def _longest_path(u: str, active: set[str]) -> tuple[int, list[str]]:
-        if u in memo_depth and not (active & set(memo_depth[u][1])):
-            return memo_depth[u]
-        own_bytes = int(nodes[u]["bytes"])
-        best_child_bytes = 0
-        best_child_chain: list[str] = []
-        next_active = active | {u}
-        for v, _ in resolved_edges.get(u, []):
-            if v == "__indirect_call":
-                continue
-            if v in nodes:
-                if v in next_active:
-                    continue
-                cb, cc = _longest_path(v, next_active)
-                if cb > best_child_bytes:
-                    best_child_bytes = cb
-                    best_child_chain = cc
-            else:
-                bval = _match_node_key(v, ext_bounds)
-                if bval is not None and bval > best_child_bytes:
-                    best_child_bytes = bval
-                    best_child_chain = [f"__ext__:{v}:{bval}"]
-        res = (own_bytes + best_child_bytes, [u, *best_child_chain])
-        if not active:
-            memo_depth[u] = res
-        return res
-
-    worst_depth = 0
-    worst_chain_titles: list[str] = []
-    for t in owned_titles:
-        d_bytes, chain = _longest_path(t, set())
-        if d_bytes > worst_depth:
-            worst_depth = d_bytes
-            worst_chain_titles = chain
-
+    worst = max(owned_titles, key=depths.get, default=None)
+    worst_depth = depths[worst] if worst else 0
     worst_chain_display: list[str] = []
-    for t in worst_chain_titles:
-        if t.startswith("__ext__:"):
-            _, ename, eb = t.split(":", 2)
-            worst_chain_display.append(f"{ename} ({eb} B, external bound)")
-        elif t in nodes:
-            worst_chain_display.append(f"{nodes[t]['name']} ({nodes[t]['bytes']} B)")
+    while worst:
+        if worst in nodes:
+            worst_chain_display.append(f"{nodes[worst]['name']} ({nodes[worst]['bytes']} B)")
+        else:
+            worst_chain_display.append(f"{worst} ({_match_node_key(worst, ext_bounds)} B, external bound)")
+        worst = successor.get(worst)
 
-    is_lower_bound = bool(unresolved_indirect or unresolved_external)
+    dynamic = [nodes[t] for t in sorted(reachable) if nodes[t]["dynamic"]]
+    unbounded = [nodes[t] for t in sorted(reachable) if nodes[t]["unbounded"]]
+    is_lower_bound = bool(parse_errors or not owned_titles or cycles or unbounded or unresolved_indirect or unresolved_external)
     return {
         "node_count": len(owned_titles),
+        "reachable_node_count": len(reachable),
+        "vendor_frames": [nodes[t] for t in sorted(reachable) if not nodes[t]["is_owned"]],
+        "dynamic_frames": dynamic,
+        "unbounded_frames": unbounded,
+        "parse_errors": parse_errors,
+        "owned_locations": sorted({(nodes[t]["file"], nodes[t]["line"]) for t in owned_titles if nodes[t]["file"]}),
         "max_call_path_stack_bytes": worst_depth,
         "worst_call_path": worst_chain_display,
         "is_lower_bound": is_lower_bound,
@@ -396,7 +393,7 @@ def parse_elf_sections(
 
     for art in artifacts:
         res = subprocess.run([readelf_bin, "-W", "-S", str(art)], capture_output=True, text=True)
-        if res.returncode != 0:
+        if res.returncode != 0 or res.stderr.strip():
             raise RuntimeError(f"{readelf_bin} -W -S {art} failed:\n{res.stderr.strip()}")
         sec = {
             "text": 0,
@@ -448,11 +445,12 @@ def parse_elf_sections(
                 else:
                     sec["other_flash"] += ssize
 
-        art_kind = "archive" if art.suffix == ".a" else ("object" if art.suffix == ".o" else "elf")
+        art_kind = "archive" if art.suffix == ".a" else ("object" if art.suffix in (".o", ".obj") else "elf")
         per_artifact.append(
             {
                 "artifact": art.name,
                 "artifact_kind": art_kind,
+                "intermediate_lto": ".gnu.lto_" in res.stdout,
                 **sec,
             }
         )
@@ -570,7 +568,7 @@ def render_resources_markdown(report: dict[str, Any]) -> str:
             f"- **Maximum single-function stack frame:** {stack['max_function_stack_bytes']} bytes"
             + (f" (`{stack['max_function']}`)" if stack.get("max_function") else ""),
             f"- **Worst-case static call-path stack depth:** {cg.get('max_call_path_stack_bytes', 0)} bytes"
-            + (" **(LOWER BOUND — unresolved indirect/external calls remain)**" if cg.get("is_lower_bound") else "")
+            + (" **(LOWER BOUND — no verified upper bound)**" if cg.get("is_lower_bound") else "")
             + (
                 f" (`{' -> '.join(cg['worst_call_path'])}`)"
                 if cg.get("worst_call_path")
@@ -594,6 +592,10 @@ def render_resources_markdown(report: dict[str, Any]) -> str:
             fname = fname[:87] + "..."
         lines.append(f"| {fn['bytes']} | `{fn['qualifier']}` | `{fn['file']}:{fn['line']}` | `{fname}` |")
     lines.append("")
+    if report.get("measurement_issues"):
+        lines.extend(["## Missing or unsupported evidence", ""])
+        lines.extend(f"- {v}" for v in report["measurement_issues"])
+        lines.append("")
     if report["budget_violations"]:
         lines.append("## Budget Violations")
         lines.append("")
@@ -601,6 +603,57 @@ def render_resources_markdown(report: dict[str, Any]) -> str:
             lines.append(f"- {v}")
         lines.append("")
     return "\n".join(lines)
+
+
+def _check_stack_evidence(
+    build_dir: Path,
+    root: Path,
+    allowed: set[str],
+    entries: list[StackEntry],
+    graph: dict[str, Any],
+    direct_objects: set[Path],
+    artifacts: list[Path],
+) -> list[str]:
+    """Verify both sidecars for each compiled project unit, including partial LTO builds."""
+    issues = list(graph["parse_errors"])
+    if not entries:
+        issues.append("No project stack frames measured (.su). Check source globs and compiler instrumentation.")
+    if not graph["node_count"]:
+        issues.append("No project call graph nodes measured (.ci). Check source globs and compiler instrumentation.")
+    locations = set(graph["owned_locations"])
+    for file, line in sorted({(e.file, e.line) for e in entries} ^ locations):
+        issues.append(f"{file}:{line}: stack and call graph records disagree")
+    def check_object(obj: Path, name: str) -> None:
+        for suffix in (".su", ".ci"):
+            if not obj.with_suffix(suffix).is_file():
+                issues.append(f"Missing {suffix} for {name}. Inspect the linked image for LTO builds.")
+
+    for obj in sorted(direct_objects):
+        check_object(obj, obj.name)
+    # Header-only projects can use only explicit compile_checks, in which
+    # case there are no CMake compilation units and CMake exports no database.
+    database = build_dir / "compile_commands.json"
+    if not database.is_file() and set(artifacts) <= direct_objects:
+        return issues
+    if not database.is_file():
+        issues.append("Missing compile_commands.json, cannot verify stack instrumentation by translation unit")
+        return issues
+    for command in json.loads(database.read_text(encoding="utf-8")):
+        directory = Path(command["directory"])
+        source = (directory / command["file"]).resolve()
+        if not source.is_relative_to(root) or source.relative_to(root).as_posix() not in allowed:
+            continue
+        output = command.get("output")
+        if not output:
+            args = command.get("arguments") or shlex.split(command["command"])
+            if "-o" not in args:
+                issues.append(f"Cannot identify object for {source.name}")
+                continue
+            output = args[args.index("-o") + 1]
+        obj = directory / output
+        if obj.is_file():  # Exclude targets that were not built.
+            check_object(obj, source.name)
+    return issues
 
 
 def run_resources_check(
@@ -613,9 +666,11 @@ def run_resources_check(
 ) -> int:
     emb = manifest.embedded
     res_cfg = manifest.resources
-    if not emb.enabled:
-        print(f"[RESOURCES] [embedded] is disabled in {manifest.path}; skipping.")
+    if not res_cfg.enabled:
+        print(f"[RESOURCES] [resources] is disabled in {manifest.path}, skipping.")
         return 0
+    if not emb.enabled:
+        raise RuntimeError("resources.enabled requires embedded.enabled")
 
     bdir = (build_dir or (manifest.root / f"build-resources-{emb.name}")).resolve()
     odir = (out_dir or (bdir / "resources")).resolve()
@@ -658,6 +713,7 @@ def run_resources_check(
         cfg_cmd.append(f"-DCMAKE_CXX_FLAGS={cxx_flags}")
     cfg_cmd.extend(manifest.build_cmake_args)
     cfg_cmd.extend(emb.cmake_args)
+    cfg_cmd.append("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
 
     print(f"[RESOURCES] Configuring {emb.name} (-fstack-usage -fcallgraph-info=su) in {bdir}")
     subprocess.run(cfg_cmd, check=True)
@@ -667,11 +723,15 @@ def run_resources_check(
         build_cmd.extend(["--target", t])
     subprocess.run(build_cmd, check=True)
 
+    direct_objects: set[Path] = set()
     for cc in emb.compile_checks:
         src_path = manifest.root / cc.source
         if not src_path.is_file():
             raise RuntimeError(f"Embedded compile_check source not found: {src_path}")
         out_obj = bdir / f"{src_path.stem}.o"
+        if out_obj in direct_objects:
+            raise RuntimeError(f"Duplicate compile_check object name {out_obj.name}")
+        direct_objects.add(out_obj)
         compiler = cxx_bin if cc.lang == "cxx" else cc_bin
         assert compiler is not None
         base_flags = shlex.split(cxx_flags if cc.lang == "cxx" else c_flags)
@@ -681,22 +741,14 @@ def run_resources_check(
             check=True,
         )
 
-    matched_artifacts: list[Path] = []
-    seen_art: set[Path] = set()
-    for pat in emb.artifacts:
-        for p in sorted(bdir.glob(pat)):
-            rp = p.resolve()
-            if rp.is_file() and rp not in seen_art:
-                seen_art.add(rp)
-                matched_artifacts.append(rp)
-    if not matched_artifacts:
+    matched_artifacts = resolve_artifacts(bdir, emb.artifacts)
+    if not emb.artifacts:
         for p in sorted(bdir.rglob("*.a")):
             rel_parts = p.relative_to(bdir).parts
             if any(part in ("CMakeFiles", "_deps") for part in rel_parts):
                 continue
             rp = p.resolve()
-            if rp.is_file() and rp not in seen_art:
-                seen_art.add(rp)
+            if rp.is_file() and rp.is_relative_to(bdir) and rp not in matched_artifacts:
                 matched_artifacts.append(rp)
 
     per_artifact, totals = parse_elf_sections(
@@ -713,17 +765,38 @@ def run_resources_check(
         external_stack_bounds=dict(res_cfg.external_stack_bounds),
         indirect_call_targets=dict(res_cfg.indirect_call_targets),
     )
-    dynamic_entries = [e for e in stack_entries if e.is_dynamic]
+    issues = _check_stack_evidence(
+        bdir, manifest.root, allowed_files, stack_entries, callgraph, direct_objects, matched_artifacts
+    )
+    # Include transitively reached non-project code in frame budgets and listings.
+    for node in callgraph.pop("vendor_frames"):
+        stack_entries.append(StackEntry(
+            file=node["file"] or "<external>", line=node["line"], column=node["column"],
+            function=node["name"], bytes=node["bytes"], qualifier=node["qualifier"],
+        ))
+    stack_entries.sort(key=lambda e: (-e.bytes, e.file, e.line, e.function))
+    for art, path in zip(per_artifact, matched_artifacts):
+        art["artifact"] = path.relative_to(bdir).as_posix()
+        art["sha256"] = file_digest(path)
+        if "intermediate_lto" not in art:
+            issues.append("readelf is needed to verify all allocated sections. The size fallback is diagnostic only.")
+        elif art["intermediate_lto"]:
+            issues.append(f"{art['artifact']}: intermediate LTO artifact. Supply the final linked image and stack records.")
+        if not (art["ram"] or art["flash"]):
+            issues.append(f"{art['artifact']}: no allocated sections measured")
+    if issues:
+        callgraph["is_lower_bound"] = True
+    dynamic_entries = callgraph["dynamic_frames"]
     max_entry = stack_entries[0] if stack_entries else None
 
     violations: list[str] = []
-    if res_cfg.forbid_dynamic_stack and dynamic_entries:
+    if res_cfg.forbid_dynamic_stack:
         for e in dynamic_entries:
             violations.append(
-                f"Dynamic stack usage forbidden: {e.file}:{e.line} `{e.function}` ({e.bytes} B, {e.qualifier})"
+                f"Dynamic stack usage forbidden: {e['file']}:{e['line']} `{e['name']}` ({e['bytes']} B)"
             )
 
-    if res_cfg.forbid_recursion and callgraph["recursion_cycles"]:
+    if res_cfg.forbid_recursion:
         for cyc in callgraph["recursion_cycles"]:
             violations.append(f"Recursion cycle detected in call graph: {' -> '.join(cyc)}")
 
@@ -734,8 +807,12 @@ def run_resources_check(
                 f"> budget {res_cfg.max_function_stack_bytes} B"
             )
 
-    if res_cfg.max_call_path_stack_bytes is not None:
-        if res_cfg.forbid_unbounded_calls and callgraph["is_lower_bound"]:
+    if res_cfg.max_function_stack_bytes is not None and callgraph["unbounded_frames"]:
+        violations.append("Cannot verify the function stack budget with unbounded stack frames")
+    if res_cfg.max_call_path_stack_bytes is not None and callgraph["is_lower_bound"] and not issues:
+        violations.append("Cannot verify the call-path stack budget with only a lower bound")
+    if res_cfg.forbid_unbounded_calls:
+        if callgraph["unresolved_indirect_calls"] or callgraph["unresolved_external_calls"]:
             for ic in callgraph["unresolved_indirect_calls"]:
                 missing = ic.get("missing_targets") or []
                 if missing:
@@ -748,15 +825,16 @@ def run_resources_check(
                     violations.append(
                         f"Unbounded indirect call in `{ic['caller']}` ({ic.get('location') or 'call site'}): "
                         f"worst-case call-path stack ({callgraph['max_call_path_stack_bytes']} B) is only a lower bound; "
-                        f"declare targets in [resources.indirect_call_targets] or disable forbid_unbounded_calls"
+                        f"declare targets in [resources.indirect_call_targets]"
                     )
             for ec in callgraph["unresolved_external_calls"]:
                 violations.append(
                     f"Unbounded external call `{ec['caller']}` -> `{ec['callee']}` "
                     f"({ec.get('location') or 'call site'}): worst-case call-path stack "
                     f"({callgraph['max_call_path_stack_bytes']} B) is only a lower bound; "
-                    f"declare a bound in [resources.external_stack_bounds] or disable forbid_unbounded_calls"
+                    f"declare a bound in [resources.external_stack_bounds]"
                 )
+    if res_cfg.max_call_path_stack_bytes is not None:
         if callgraph["max_call_path_stack_bytes"] > res_cfg.max_call_path_stack_bytes:
             bound_note = " (lower bound)" if callgraph["is_lower_bound"] else ""
             violations.append(
@@ -775,10 +853,12 @@ def run_resources_check(
         if limit is not None and actual > limit:
             violations.append(f"{label} {actual} B > budget {limit} B")
 
-    compiler_ver = probe_tool_version(cxx_bin or cc_bin) or "unknown"
+    compiler_ver = probe_tool_version(cxx_bin if manifest.project.has_cpp else cc_bin) or "unknown"
     report: dict[str, Any] = {
         "schema_version": 2,
-        "status": "PASS" if not violations else "FAIL",
+        "status": "FAIL" if violations else "INCOMPLETE" if issues else "PASS",
+        "measurement_issues": issues,
+        "measurement_verified": not issues and not callgraph["is_lower_bound"],
         "project": manifest.project.name,
         "target": emb.name,
         "git_commit": get_git_commit(manifest.root),
@@ -813,6 +893,7 @@ def run_resources_check(
         "budget_violations": violations,
     }
 
+    stamp(manifest, "resources", report)
     (odir / "resources.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (odir / "resources.md").write_text(render_resources_markdown(report), encoding="utf-8")
 
@@ -830,10 +911,11 @@ def run_resources_check(
             print(f"  {e.bytes:5d} B [{e.qualifier:15s}] {e.file}:{e.line} {e.function}")
     print(f"[RESOURCES] Wrote {odir / 'resources.json'} and {odir / 'resources.md'}")
 
-    if violations:
+    verdict = evaluate("resources", report)
+    if not verdict.passed:
         print("\nERROR: Resource / stack budget check failed:", file=sys.stderr)
-        for v in violations:
+        for v in issues + violations or verdict.reasons:
             print(f"  - {v}", file=sys.stderr)
-        return 1
-    print("[RESOURCES] PASS: All stack, call-graph, and memory footprint checks satisfied.")
-    return 0
+    else:
+        print(f"[RESOURCES] PASS: Configured checks satisfied.{lb_note}")
+    return verdict.exit_code
