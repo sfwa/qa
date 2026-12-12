@@ -6,7 +6,6 @@ import fnmatch
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -18,11 +17,12 @@ from typing import Any
 
 from .clang_ast import base_class_key as _base_class_key
 from .clang_ast import collect_oot_from_project
-from .coverage import commits_match, get_git_commit, is_git_dirty, load_coverage_metadata
+from .coverage import floor_percent, get_git_commit, is_git_dirty
+from .evidence import coverage_counts, evaluate, file_digest, git_head, input_inventory, matrix_gaps, read_report, stamp
 from .manifest import Manifest, ManifestError, resolve_project_files
+from .misra import _check_header_include_guard, _collect_included_owned_headers, _strip_comments_preserve_lines
 
 CPP_EXTS = frozenset({".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx"})
-CPP_TU_EXTS = frozenset({".cpp", ".cc", ".cxx"})
 COMPILED_EXTS = frozenset({".c", ".cpp", ".cc", ".cxx"})
 HEADER_EXTS = frozenset({".h", ".hpp", ".hh", ".hxx"})
 
@@ -37,8 +37,9 @@ STANDARD_CONDITIONAL_MACROS = frozenset(
     }
 )
 
-IFDEF_RE = re.compile(r"^\s*#\s*(ifdef|ifndef|if|elif)\s+(.+)$")
+IFDEF_RE = re.compile(r"^\s*#\s*(ifdef|ifndef|if|elif|elifdef|elifndef)\b\s*(.+)$")
 MACRO_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+ZERO_LITERAL_RE = re.compile(r"(?:0+|0[xXbB]0+)[uUlL]*")
 
 
 @dataclass(frozen=True)
@@ -52,6 +53,9 @@ class DeactivatedEntry:
     allow_unused: bool = False
 
     def matches(self, rel_file: str, symbol: str) -> bool:
+        # A general platform/feature pattern cannot dispose a disabled block.
+        if symbol == "0" and self.symbol != "0":
+            return False
         if not fnmatch.fnmatchcase(symbol, self.symbol):
             return False
         return any(fnmatch.fnmatchcase(rel_file, pat) for pat in self.files)
@@ -77,12 +81,19 @@ def load_deactivated_registry(path: Path) -> tuple[DeactivatedEntry, ...]:
     for idx, item in enumerate(raw_entries):
         if not isinstance(item, dict):
             raise ManifestError(f"{path}: entry[{idx}] must be a table")
+        if any(not isinstance(item.get(k), str) for k in ("id", "kind", "symbol", "rationale", "verification")):
+            raise ManifestError(f"{path}: entry[{idx}] requires string id, kind, symbol, rationale and verification")
         eid = str(item.get("id", "")).strip()
         kind = str(item.get("kind", "")).strip()
         symbol = str(item.get("symbol", "")).strip()
         rationale = str(item.get("rationale", "")).strip()
         verification = str(item.get("verification", "")).strip()
-        files = tuple(str(x).strip() for x in item.get("files", []) if str(x).strip())
+        patterns = item.get("files", [])
+        if not isinstance(patterns, list) or not all(isinstance(p, str) and p.strip() for p in patterns):
+            raise ManifestError(f"{path}: entry[{idx}].files must be an array of nonempty paths")
+        files = tuple(p.strip() for p in patterns)
+        if type(item.get("allow_unused", False)) is not bool:
+            raise ManifestError(f"{path}: entry[{idx}].allow_unused must be a boolean")
         if not eid or not kind or not symbol or not files or not rationale or not verification:
             raise ManifestError(
                 f"{path}: entry[{idx}] requires non-empty id, kind, symbol, files, rationale, and verification"
@@ -172,8 +183,11 @@ def _scan_oot_sources_ast(
     build_dir: Path,
     cmake: str,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
-    """Scan C++ project files with in-process libclang AST (fallback Clang JSON AST) (N1, N13, N20, R9, T4)."""
-    cpp_files = [p for p in project_files if p.suffix.lower() in CPP_EXTS]
+    """Inspect owned C++ files, including C++ declarations in plain .h headers."""
+    cpp_files = [
+        p for p in project_files
+        if p.suffix.lower() in CPP_EXTS or (manifest.project.has_cpp and p.suffix.lower() == ".h")
+    ]
     if not cpp_files:
         return [], [], []
 
@@ -189,6 +203,20 @@ def _scan_oot_sources_ast(
     ccdb_path = _generate_clang_ccdb_for_ast(manifest, ast_bdir, cmake)
     std_flag = f"-std={manifest.project.cpp_std or 'c++17'}"
 
+    # Keep all headers visible to C++ TU traversal. For standalone probes,
+    # exclude .h files known only to a C compiler, which may use C-only syntax.
+    if manifest.project.has_c and ccdb_path:
+        entries = json.loads(ccdb_path.read_text(encoding="utf-8"))
+        c_headers = _collect_included_owned_headers(
+            [e for e in entries if Path(e["file"]).suffix.lower() == ".c"],
+            root=root_res,
+            allowed_files=set(owned_abs.values()),
+        )
+        cpp_files = [
+            p for p in cpp_files if p.suffix.lower() != ".h"
+            or (owned_abs[str(p)] not in c_headers and manifest.misra.unincluded_h_language != "c")
+        ]
+
     inh_list, virt_list, haz_list = collect_oot_from_project(
         ccdb_path=ccdb_path,
         cpp_files=cpp_files,
@@ -201,6 +229,26 @@ def _scan_oot_sources_ast(
     return inh_list, virt_list, haz_list
 
 
+def _preprocessor_lines(text: str) -> list[tuple[int, str]]:
+    """Splice continuations before removing comments. Preserve the first line of each directive."""
+    starts: list[int] = []
+    lines: list[str] = []
+    pending = ""
+    for number, line in enumerate(text.splitlines(), 1):
+        if len(starts) == len(lines):
+            starts.append(number)
+        pending += line
+        if pending.endswith("\\"):
+            pending = pending[:-1]
+            continue
+        lines.append(pending)
+        pending = ""
+    if len(starts) > len(lines):
+        lines.append(pending)
+    stripped = _strip_comments_preserve_lines("\n".join(lines))
+    return [(n, line.strip()) for n, line in zip(starts, stripped.split("\n")) if line.strip()]
+
+
 def _scan_conditionals(manifest: Manifest, project_files: list[Path]) -> list[dict[str, Any]]:
     """Find non-guard conditional compilation directives in owned sources/headers."""
     root_res = manifest.root.resolve()
@@ -208,32 +256,24 @@ def _scan_conditionals(manifest: Manifest, project_files: list[Path]) -> list[di
 
     for path in project_files:
         rel = path.relative_to(root_res).as_posix()
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        include_guard_macro: str | None = None
-        if path.suffix.lower() in HEADER_EXTS:
-            for idx, ln in enumerate(raw_lines):
-                m = re.match(r"^\s*#\s*ifndef\s+([A-Za-z_][A-Za-z0-9_]*)\s*$", ln)
-                if m:
-                    macro = m.group(1)
-                    for nxt in raw_lines[idx + 1 : idx + 4]:
-                        if re.match(rf"^\s*#\s*define\s+{re.escape(macro)}\b", nxt):
-                            include_guard_macro = macro
-                            break
-                    break
-
-        for lineno, ln in enumerate(raw_lines, start=1):
+        lines = _preprocessor_lines(path.read_text(encoding="utf-8", errors="replace"))
+        if path.suffix.lower() in HEADER_EXTS and _check_header_include_guard(lines):
+            # Exempt the opening directive only, not arbitrary later uses of its name.
+            lines = lines[1:]
+        for lineno, ln in lines:
             m = IFDEF_RE.match(ln)
             if not m:
                 continue
             directive, expr = m.group(1), m.group(2)
-            expr = re.sub(r"//.*$|/\*.*?\*/", "", expr).strip()
-            idents = [
-                tok
-                for tok in MACRO_IDENT_RE.findall(expr)
-                if tok not in ("defined", "and", "or", "not") and not tok.isdigit()
-            ]
-            for ident in idents:
-                if ident == include_guard_macro or ident in STANDARD_CONDITIONAL_MACROS:
+            literal = expr
+            while literal.startswith("(") and literal.endswith(")"):
+                literal = literal[1:-1].strip()
+            if ZERO_LITERAL_RE.fullmatch(literal):
+                idents = ["0"]
+            else:
+                idents = MACRO_IDENT_RE.findall(expr)
+            for ident in dict.fromkeys(idents):
+                if ident in ("defined", "and", "or", "not") or ident in STANDARD_CONDITIONAL_MACROS:
                     continue
                 found.append(
                     {
@@ -327,7 +367,9 @@ def _inspect_compiled_objects(
     for art in archives:
         art_rel = art.relative_to(build_dir.resolve()).as_posix()
         nm_res = subprocess.run([nm_bin, "-C", str(art)], capture_output=True, text=True)
-        if nm_res.returncode == 0:
+        if nm_res.returncode:
+            raise RuntimeError(f"DO-332 symbol inspection failed for {art_rel}: {nm_res.stderr.strip()}")
+        if nm_res.stdout:
             for line in nm_res.stdout.splitlines():
                 s = line.strip()
                 if "vtable for " in s:
@@ -345,9 +387,13 @@ def _inspect_compiled_objects(
                     )
                 ):
                     exc_symbols.append(f"{art_rel}: {s}")
+        if not readelf_bin and manifest.do332.forbid_init_array:
+            raise RuntimeError("readelf is required for DO-332 .init_array inspection")
         if readelf_bin:
             re_res = subprocess.run([readelf_bin, "-W", "-S", str(art)], capture_output=True, text=True)
-            if re_res.returncode == 0:
+            if re_res.returncode:
+                raise RuntimeError(f"DO-332 section inspection failed for {art_rel}: {re_res.stderr.strip()}")
+            if re_res.stdout:
                 cur_file = art_rel
                 for line in re_res.stdout.splitlines():
                     if line.startswith("File: "):
@@ -359,8 +405,8 @@ def _inspect_compiled_objects(
                             if tok.startswith(".init_array") and idx + 4 < len(parts):
                                 try:
                                     sz = int(parts[idx + 4], 16)
-                                except ValueError:
-                                    sz = 0
+                                except ValueError as exc:
+                                    raise RuntimeError(f"Invalid {tok} size in {art_rel}") from exc
                                 if sz > 0:
                                     init_array_sections.append({"file": cur_file, "section": tok, "size_bytes": sz})
 
@@ -371,6 +417,32 @@ def _inspect_compiled_objects(
         "exception_symbols": sorted(set(exc_symbols)),
         "init_array_sections": init_array_sections,
     }
+
+
+def _live_instantiations(manifest: Manifest, path: Path) -> tuple[str, str, dict[str, dict[str, int]]]:
+    """Bind every coverage cell to this audit. A registry match is still a static observation."""
+    checksum = file_digest(path)
+    data = read_report(path)
+    head = git_head(manifest.root)
+    verdict = evaluate("coverage", data, manifest=manifest, head=head, strict=head is not None)
+    if not verdict.passed:
+        raise RuntimeError(", ".join(verdict.reasons))
+    if head is None and (data.get("evidence") or {}).get("inputs") != input_inventory(manifest):
+        raise RuntimeError("Unverified coverage input inventory")
+    gaps = matrix_gaps(manifest, data)
+    if gaps:
+        raise RuntimeError(", ".join(gaps))
+    if any(any((data.get(key) or {}).values()) for key in ("missing_sources", "uninstantiated_templates")):
+        raise RuntimeError("Coverage reports missing sources or uninstantiated templates")
+    covered, count = coverage_counts(data, "instantiations")
+    by_config = {}
+    for key, cell in sorted(data["configs"].items()):
+        inst = cell["totals"]["instantiations"]
+        by_config[key] = {field: inst[field] for field in ("covered", "missed", "count")}
+    if file_digest(path) != checksum:
+        raise RuntimeError("Coverage report changed during DO-332 inspection")
+    summary = f"{covered}/{count} ({floor_percent(covered, count):.2f}%)" if count else "n/a"
+    return checksum, summary, by_config
 
 
 def _render_do332_markdown(report: dict[str, Any]) -> str:
@@ -387,12 +459,17 @@ def _render_do332_markdown(report: dict[str, Any]) -> str:
         f"- **Virtual methods declared:** {len(report['virtual_methods'])} (vtables in archives: {len(obj['vtables'])})",
         f"- **Class inheritance records:** {len(report['inheritance'])} (max depth: {report['max_observed_inheritance_depth']})",
         f"- **RTTI symbols:** {len(obj['rtti_symbols'])} | **Exception symbols:** {len(obj['exception_symbols'])} | **Non-empty `.init_array` sections:** {len(obj['init_array_sections'])}",
-        f"- **Template instantiations (from live coverage):** `{report['template_instantiations']}`",
+        f"- **Live instantiation coverage** {report['template_instantiations']}",
         f"- **Deactivated / conditional directives audited:** {len(report['conditionals'])} (registry entries: {len(report['deactivated_registry'])})",
         "",
-        "## Virtual Dispatch Inventory (DO-332 §OO.6.7.1)",
-        "",
     ]
+    if report["instantiations_by_config"]:
+        lines.extend(["| Coverage cell | Covered | Total |", "| :--- | ---: | ---: |"])
+        for cell, counts in report["instantiations_by_config"].items():
+            lines.append(f"| {cell} | {counts['covered']} | {counts['count']} |")
+    else:
+        lines.append("No verified live coverage attached.")
+    lines.extend(["", "## Virtual Dispatch Inventory (DO-332 §OO.6.7.1)", ""])
     if report["virtual_methods"]:
         lines.append("| Location | Pure Virtual | Signature |")
         lines.append("| :--- | :---: | :--- |")
@@ -403,6 +480,8 @@ def _render_do332_markdown(report: dict[str, Any]) -> str:
         lines.append("*(none — no virtual dispatch in library)*")
 
     lines.extend(["", "## Deactivated Code & Compile-Time Configuration (DO-178C §6.4.4.3.d)", ""])
+    lines.extend(["Registry matches identify conditional directives. Verifying the build states of each "
+                  "conditional requires separate evidence.", ""])
     if report["deactivated_registry"]:
         lines.append("| ID | Kind | Symbol | Files | Matched | Rationale |")
         lines.append("| :--- | :--- | :--- | :--- | :---: | :--- |")
@@ -440,6 +519,8 @@ def run_do332_check(
     odir.mkdir(parents=True, exist_ok=True)
 
     project_files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
+    if not project_files:
+        raise RuntimeError("No owned project sources matched for DO-332 inspection")
     has_compiled_sources = any(p.suffix.lower() in COMPILED_EXTS for p in project_files)
     inheritance, virtuals, hazards = _scan_oot_sources_ast(manifest, project_files, build_dir=bdir, cmake=cmake)
     conditionals = _scan_conditionals(manifest, project_files)
@@ -470,6 +551,11 @@ def run_do332_check(
         violations.append(f"C++ exception/dynamic_cast symbols found in library archives: {obj_info['exception_symbols']}")
     if cfg.forbid_init_array and obj_info["init_array_sections"]:
         violations.append(f"Non-empty .init_array (dynamic static initializers) found: {obj_info['init_array_sections']}")
+    if cfg.forbid_virtual_dispatch and (virtuals or obj_info["vtables"]):
+        violations.append(
+            f"Virtual dispatch forbidden: found {len(virtuals)} virtual method(s) "
+            f"and {len(obj_info['vtables'])} vtable(s)"
+        )
 
     for h in hazards:
         if h["kind"] == "dynamic_cast" and cfg.forbid_dynamic_cast:
@@ -512,7 +598,7 @@ def run_do332_check(
 
     # Also allow compile_option entries scoped to CMakeLists.txt / Makefile to match build files
     for e in entries:
-        if e.kind == "compile_option" and entry_hits[e.id] == 0:
+        if e.kind == "compile_option" and e.symbol != "0" and entry_hits[e.id] == 0:
             for fpat in e.files:
                 cand = manifest.root / fpat
                 if cand.is_file() and e.symbol in cand.read_text(encoding="utf-8", errors="replace"):
@@ -528,30 +614,14 @@ def run_do332_check(
     # Pull template instantiation coverage ONLY from live --coverage-dir (never committed baseline).
     head_commit = get_git_commit(manifest.root)
     inst_summary = "n/a"
+    coverage_digest = None
+    inst_by_config: dict[str, dict[str, int]] = {}
     if coverage_dir is not None:
         cov_res_path = coverage_dir / "coverage_result.json"
-        cov_json_path = coverage_dir / "coverage.json"
-        if cov_res_path.is_file():
-            cdata = json.loads(cov_res_path.read_text(encoding="utf-8"))
-            if head_commit is not None and not commits_match(head_commit, cdata.get("git_commit")):
-                violations.append(
-                    f"Coverage result '{cov_res_path}' commit '{cdata.get('git_commit')}' != HEAD '{head_commit}'"
-                )
-            p_cfg = cdata.get("configs", {}).get(cdata.get("primary_config", "default"), {})
-            inst = p_cfg.get("totals", {}).get("instantiations")
-            if isinstance(inst, dict) and inst.get("count", 0) > 0:
-                inst_summary = f"{inst['covered']}/{inst['count']} ({inst['percent']}%)"
-        elif cov_json_path.is_file():
-            meta = load_coverage_metadata(coverage_dir)
-            if head_commit is not None and meta.get("git_commit") and not commits_match(head_commit, meta.get("git_commit")):
-                violations.append(
-                    f"Coverage dir '{coverage_dir}' commit '{meta.get('git_commit')}' != HEAD '{head_commit}'"
-                )
-            exp = json.loads(cov_json_path.read_text(encoding="utf-8"))
-            inst = exp.get("data", [{}])[0].get("totals", {}).get("instantiations")
-            if isinstance(inst, dict) and inst.get("count", 0) > 0:
-                pct = round(100.0 * int(inst["covered"]) / int(inst["count"]), 2)
-                inst_summary = f"{inst['covered']}/{inst['count']} ({pct}%)"
+        try:
+            coverage_digest, inst_summary, inst_by_config = _live_instantiations(manifest, cov_res_path)
+        except (RuntimeError, ValueError, OSError, TypeError, AttributeError) as exc:
+            violations.append(f"Invalid live coverage {cov_res_path}: {exc}")
 
     report: dict[str, Any] = {
         "schema_version": 2,
@@ -566,6 +636,8 @@ def run_do332_check(
         "virtual_methods": virtuals,
         "hazards": hazards,
         "template_instantiations": inst_summary,
+        "coverage_result_sha256": coverage_digest,
+        "instantiations_by_config": inst_by_config,
         "conditionals": conditionals,
         "deactivated_registry": [
             {
@@ -582,6 +654,7 @@ def run_do332_check(
         "violations": violations,
     }
 
+    stamp(manifest, "do332", report)
     (odir / "do332.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     (odir / "do332.md").write_text(_render_do332_markdown(report), encoding="utf-8")
 
@@ -599,6 +672,6 @@ def run_do332_check(
         print("\nERROR: DO-332 / deactivated-code check failed:", file=sys.stderr)
         for v in violations:
             print(f"  - {v}", file=sys.stderr)
-        return 1
-    print("[DO-332] PASS: OOT safety and deactivated-code registry checks satisfied.")
-    return 0
+    else:
+        print("[DO-332] PASS: OOT safety and deactivated-code registry checks satisfied.")
+    return evaluate("do332", report).exit_code

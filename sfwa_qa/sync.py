@@ -13,20 +13,24 @@ from .manifest import Deviation, Manifest, load_deviations
 def _glob_to_dir_prefixes(patterns: tuple[str, ...]) -> list[str]:
     prefixes: list[str] = []
     for pat in patterns:
-        norm = pat.replace("\\", "/").lstrip("./")
-        top = norm.split("/", 1)[0]
-        if top and "*" not in top and "?" not in top and top not in prefixes:
+        norm = pat.replace("\\", "/").removeprefix("./")
+        top, sep, _ = norm.partition("/")
+        # A root file or globbed first component has no literal directory
+        # prefix. A narrower regex would silently discard owned diagnostics.
+        if not sep or not top or any(ch in top for ch in "*?["):
+            return []
+        if top not in prefixes:
             prefixes.append(top)
     return prefixes
 
 
 def build_header_filter_regex(manifest: Manifest) -> str:
     dirs = _glob_to_dir_prefixes(manifest.project.sources)
+    if not dirs:
+        return ".*"
     for extra in manifest.misra.header_filter_extra:
         if extra not in dirs:
             dirs.append(extra)
-    if not dirs:
-        return ".*/(include|src)/.*"
     escaped = "|".join(re.escape(d) for d in dirs)
     return f".*/({escaped})/.*"
 
@@ -80,7 +84,7 @@ def render_clang_tidy_config(
         lines.append(f"  {chk}{suffix}")
     if warnings_as_errors:
         lines.append("WarningsAsErrors: '*'")
-    lines.append(f"HeaderFilterRegex: '{header_filter}'")
+    lines.append("HeaderFilterRegex: '" + header_filter.replace("'", "''") + "'")
     return "\n".join(lines) + "\n"
 
 
