@@ -1,6 +1,6 @@
 # Release notes
 
-## v0.4.0 · Unreleased
+## v0.4.0 · 2026-12-12
 
 This release ties QA decisions to the inputs and executions that produced them. The CLI, GitHub workflows, package format and coverage baselines change together.
 
