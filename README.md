@@ -6,6 +6,7 @@ Centralized verification for embedded C and C++ libraries: **100% region/line/br
 
 Instead of duplicating coverage scripts, `.clang-tidy` configs, `cppcheck` rules, QEMU harnesses, and CI YAML across every repository, each repo declares **what it is** in a small `.sfwa-qa.toml` manifest and calls `sfwa/qa` locally or in GitHub Actions.
 
+- [Upgrade to v0.4.0](CHANGELOG.md) · [Evidence and release checks](docs/evidence.md) · [Coverage](docs/coverage.md) · [Embedded targets](docs/embedded.md)
 - [Quick Start (GitHub Actions)](#quick-start-github-actions)
 - [Live Status Badges (`sfwa-qa.e76.ch`)](#live-status-badges-sfwa-qae76ch)
 - [Local CLI & One-Command Onboarding](#local-cli--one-command-onboarding)
@@ -24,9 +25,11 @@ Go from zero to automated QA gates and live README badges in **3 steps**.
 The fastest way is the built-in scaffolder (no local tools required — runs inside the prebuilt toolchain container):
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 \
-  init --embedded --prequal --badges
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.4.0 \
+  init --embedded --badges
 ```
+
+Add `--prequal` to scaffold requirements, a deactivated-code registry and a commissioning scorecard. Review the generated manifest, fill in project-specific inputs and [capture the initial baselines](#generated-repository-structure).
 
 Or create a minimal `.sfwa-qa.toml` by hand:
 
@@ -53,9 +56,9 @@ description = "Default build"
 
 [misra]
 enabled = true
-mode = "ratchet"          # switch to "strict" once findings reach 0
-baseline = "docs/misra_baseline.json"
-deviations = "docs/misra_deviations.toml"
+mode = "strict"
+c_standard = "none"
+cpp_standard = "clang-tidy-safety"
 
 [embedded]
 enabled = true
@@ -78,7 +81,7 @@ max_ram_bytes = 32768
 
 ### 2. Add `.github/workflows/ci.yml`
 
-#### Option A — Recommended: Full parallel pipeline + live badges
+#### Option A — Parallel checks and live badges
 
 Call the reusable workflow `embedded-qa.yml` to run all gates in parallel inside the pinned multi-arch toolchain container, followed by `publish-badges.yml` on branch/tag pushes:
 
@@ -101,9 +104,10 @@ concurrency:
 
 jobs:
   qa:
-    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.3.0
+    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.4.0
     with:
       coverage_configs: '["default"]'
+      run_release_pack: false  # Enable after setting up pre-qualification inputs
 
   # Optional: publishes live SVG badges & report page to https://sfwa-qa.e76.ch
   # Uses GitHub Actions OIDC — zero secrets, tokens, or extra branches required.
@@ -113,14 +117,14 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: sfwa/qa/.github/workflows/publish-badges.yml@v0.3.0
+    uses: sfwa/qa/.github/workflows/publish-badges.yml@v0.4.0
     with:
       qa_result: ${{ needs.qa.result }}
 ```
 
 > **Why is `badges` a separate job?** Keeping `id-token: write` scoped strictly to the `badges` job on `push` events preserves least privilege: pull requests never request an OIDC token, and existing `embedded-qa.yml` users do not have to change permissions unless they opt into badges.
 
-#### Option B — Run individual gates with the Marketplace Action (`uses: sfwa/qa@v0.3.0`)
+#### Option B — Run individual gates with the Marketplace Action (`uses: sfwa/qa@v0.4.0`)
 
 Prefer to run specific gates inside your own custom job? Use the root composite action directly:
 
@@ -135,21 +139,21 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Run MC/DC coverage
-        uses: sfwa/qa@v0.3.0
+        uses: sfwa/qa@v0.4.0
         with:
           command: coverage
           toolchain: coverage
           args: --config default --build-dir build-coverage --no-html
 
       - name: Run bare-metal symbol & stack checks
-        uses: sfwa/qa@v0.3.0
+        uses: sfwa/qa@v0.4.0
         with:
           command: embedded
           toolchain: embedded
           args: --out-dir build-embedded
 
       - name: Measure RAM & call-graph stack
-        uses: sfwa/qa@v0.3.0
+        uses: sfwa/qa@v0.4.0
         with:
           command: resources
           toolchain: embedded
@@ -157,7 +161,7 @@ jobs:
 
       - name: Publish live status badges
         if: github.event_name == 'push'
-        uses: sfwa/qa@v0.3.0
+        uses: sfwa/qa@v0.4.0
         with:
           command: publish-badges
           toolchain: none
@@ -221,7 +225,7 @@ Every optional badge uses the same URL pattern (`https://sfwa-qa.e76.ch/v1/OWNER
 - **Extra detail:**
   - `trace.svg?detail=counts` → `100% · 42/42 reqs`
   - `static.svg?detail=deviations` → `pass · 2 dev`
-  - `qa.svg?version=1` → `v0.3.0 · pass`
+  - `qa.svg?version=1` → `v0.4.0 · pass`
   - `qa.svg?color=orange` → Signal Orange passing fill
 - **Shields.io JSON:** swap `.svg` for `.json` to use any badge with Shields.io:
   ```text
@@ -251,7 +255,7 @@ Every optional badge uses the same URL pattern (`https://sfwa-qa.e76.ch/v1/OWNER
 Run from the root of any C/C++ repository:
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 \
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.4.0 \
   init --name sfwa/my-lib --lang c++17 --embedded --prequal --badges
 ```
 
@@ -277,7 +281,7 @@ Common `sfwa-qa init` flags:
 | `--prequal` | off | Scaffolds Phase 2–3 pre-qualification configs (`trace`, `target_test`, `coupling`, `do332`, `scorecard`) |
 | `--badges` | off | Adds live status badge publishing (`publish-badges.yml`) to `.github/workflows/ci.yml` and prints README badge Markdown |
 | `--dal <A\|B\|C\|D>` | `A` | Target DO-178C Design Assurance Level for the Annex A scorecard |
-| `--ci-ref <ref>` | `v0.3.0` | `sfwa/qa` tag/branch pinned in the generated `.github/workflows/ci.yml` |
+| `--ci-ref <ref>` | `v0.4.0` | `sfwa/qa` tag/branch pinned in the generated `.github/workflows/ci.yml` |
 | `--force` | off | Overwrite existing files (by default `init` skips any file that already exists) |
 
 ### Generated Repository Structure
@@ -325,9 +329,9 @@ sfwa-qa host-tests                # Run GCC/Clang × Debug/Release CTest matrix
 To run the exact same checks inside the pinned toolchain container (no host `clang-20`, `cppcheck`, `arm-none-eabi-gcc`, or `qemu-system-arm` required):
 
 ```sh
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 coverage --no-html
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 misra
-docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 target-test
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.4.0 coverage --no-html
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.4.0 misra
+docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.4.0 target-test
 ```
 
 #### Burning down static-analysis findings or adding a deviation
@@ -346,25 +350,9 @@ docker run --rm -v "$PWD:/workspace" ghcr.io/sfwa/qa-toolchain:0.3.0 target-test
   sfwa-qa sync
   ```
 
-#### Running embedded & pre-qualification checks locally
+#### Running embedded and pre-qualification checks locally
 
-```sh
-sfwa-qa embedded --out-dir build-embedded/embedded                # Cortex-M cross-compile + forbidden symbols + embedded.json
-sfwa-qa resources --out-dir build-resources/resources             # -fcallgraph-info=su worst-case stack + ELF SHF_ALLOC RAM/Flash
-sfwa-qa target-test --out-dir build-target-svr/target_svr         # Bare-metal QEMU Cortex-M tests + DIV_0_TRP + exact stack HWM
-sfwa-qa test-report --out-dir build-svr/svr                       # Structured Software Verification Results (svr.json + provenance)
-sfwa-qa trace --svr-dir build-svr/svr --out-dir build-trace/trace # Bidirectional RTM linked to passing SVR test cases
-sfwa-qa coupling --coverage-dir build-coverage-default/coverage   # LLVM IR Data & Control Coupling verified at call sites
-sfwa-qa do332 --coverage-dir build-coverage-default/coverage      # Clang AST C++ OOT inventory + recursive archive & deactivated_code audit
-sfwa-qa scorecard --dal A --coverage-dir build-coverage-default/coverage \
-  --misra-dir build-misra/misra --trace-dir build-trace/trace \
-  --svr-dir build-svr/svr --target-svr-dir build-target-svr/target_svr \
-  --resources-dir build-resources/resources --coupling-dir build-coupling/coupling \
-  --do332-dir build-do332/do332 --fail-on-missing                 # All 71 DO-178C Annex A objectives from live evidence
-sfwa-qa release-pack --tarball build-qdp.tar.gz \
-  --coverage-dir build-coverage-default/coverage \
-  --misra-dir build-misra/misra ...                               # Provenance-verified Pre-Qualification Data Package
-```
+The [worked verification example](docs/evidence.md#generate-and-verify-a-package) builds the sample with Clang and GCC, checks its Cortex-M7 build and QEMU tests, links requirements to the executed test matrix, then scores and verifies the package. The [embedded guide](docs/embedded.md) covers stack bounds, ELF budgets and custom board runners.
 
 #### Requirements traceability comment syntax
 
@@ -392,7 +380,7 @@ Multi-config C99/C++17 repositories (e.g., `sfwa/protocol`, `sfwa/TRICAL`) pass 
 ```yaml
 jobs:
   qa:
-    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.3.0
+    uses: sfwa/qa/.github/workflows/embedded-qa.yml@v0.4.0
     with:
       coverage_configs: '["default", "no-exceptions"]'
 ```
@@ -400,8 +388,8 @@ jobs:
 | Input | Default | Purpose |
 | :--- | :--- | :--- |
 | `manifest` | `.sfwa-qa.toml` | Path to repository QA manifest |
-| `toolchain_image` | `ghcr.io/sfwa/qa-toolchain@sha256:eda1149...` | Pinned multi-arch `0.3.0` container digest used across all CI jobs (also recorded in QDP `SCI.json`) |
-| `coverage_configs` | `'["default"]'` | JSON array of `[[coverage.configs]]` names to gate |
+| `toolchain_image` | [Workflow default](.github/workflows/embedded-qa.yml) | Multi-architecture image reference recorded in `SCI.json`. A version tag requires a verified SHA-256 digest |
+| `coverage_configs` | `'["default"]'` | JSON array naming every `[[coverage.configs]]` entry exactly once |
 | `coverage_jobs` | `""` *(manifest / CPU default)* | Optional positive integer cap on parallel coverage compile jobs (`--jobs`, useful on memory-bounded runners) |
 | `coverage_runners` | `x86_64` + `arm64` Ubuntu 24.04 | JSON array of `{label, runner}` for coverage matrix |
 | `host_runners` | `x86_64` + `arm64` Ubuntu 24.04 | JSON array of `{label, runner}` for host compiler matrix |
@@ -409,9 +397,10 @@ jobs:
 | `run_sync_check` | `true` | Run `validate`, `check-sync`, and `trace` |
 | `run_coverage` | `true` | Run `coverage` (+ offline `--from-dir` verification), upload live coverage, and run `coupling` |
 | `run_misra` | `true` | Run `misra` and upload live `misra.json` / `misra.md` |
-| `run_host_tests` | `true` | Run `host-tests` and `test-report` (SVR) |
+| `run_host_tests` | `true` | Run `host-tests --out-dir` and retain each compiler’s actual SVR and JUnit output |
 | `run_embedded` | `true` | Run `embedded`, `resources`, `target-test`, and `do332` |
 | `run_release_pack` | `true` | Verify RTM↔SVR linkage, generate 71-objective DO-178C `scorecard`, and upload hashed QDP |
+| `opr_file` | `""` | Repository-relative open problem report export. Without one the OPR objective remains missing |
 | `scorecard_fail_on_missing` | `true` | Fail CI if any pre-qualifiable DO-178C Annex A objective is `MISSING` |
 
 ### Reusable workflow: `publish-badges.yml`
@@ -423,14 +412,14 @@ Call `sfwa/qa/.github/workflows/publish-badges.yml@<tag>` after `qa:` to publish
 | `manifest` | `.sfwa-qa.toml` | Path to repository QA manifest |
 | `qa_result` | `"success"` | Pass `${{ needs.qa.result }}` so failed QA runs update badges to `failing` |
 | `service_url` | `https://sfwa-qa.e76.ch` | Hosted badge service base URL |
-| `qa_ref` | `"v0.3.0"` | `sfwa/qa` git ref used to run `publish-badges` |
+| `qa_ref` | `"v0.4.0"` | `sfwa/qa` git ref used to run `publish-badges` |
 | `dry_run` | `false` | Assemble and validate payload without OIDC upload |
 
 ### Composite Marketplace Action: `uses: sfwa/qa@<tag>`
 
 | Input | Default | Purpose |
 | :--- | :--- | :--- |
-| `command` *(required)* | — | `init`, `validate`, `sync`, `check-sync`, `coverage`, `misra`, `host-tests`, `embedded`, `resources`, `test-report`, `trace`, `target-test`, `coupling`, `do332`, `scorecard`, `release-pack`, `publish-badges`, `symbols`, or `setup` |
+| `command` *(required)* | — | `init`, `validate`, `sync`, `check-sync`, `coverage`, `misra`, `host-tests`, `embedded`, `resources`, `test-report`, `trace`, `target-test`, `coupling`, `do332`, `scorecard`, `release-pack`, `merge-matrix`, `verify-package`, `publish-badges`, `symbols`, or `setup` |
 | `manifest` | `.sfwa-qa.toml` | Path to repository `.sfwa-qa.toml` manifest |
 | `args` | `""` | Additional CLI flags forwarded to `sfwa-qa <command>` |
 | `toolchain` | `none` | Auto-install Ubuntu toolchain bundle: `none`, `coverage`, `misra`, `host-tests`, `embedded`, `target-test`, `coupling`, `do332`, `all` |
@@ -439,6 +428,8 @@ Call `sfwa/qa/.github/workflows/publish-badges.yml@<tag>` after `qa:` to publish
 ---
 
 ## Technical Reference: Coverage, Static Analysis & Pre-Qualification
+
+The [coverage guide](docs/coverage.md) covers counting rules 3, GNU C assertion diagnostics, effective defines, GCC omissions, offline replay and baseline migration.
 
 ### Coverage Runner Modes (`[coverage].runner`)
 
@@ -452,10 +443,12 @@ Call `sfwa/qa/.github/workflows/publish-badges.yml@<tag>` after `qa:` to publish
   - `clang` *(default)*: Clang 20 source-based coverage (`-fprofile-instr-generate -fcoverage-mapping -fcoverage-mcdc`) measuring **per-instantiation** regions/lines (using LLVM 20's exact line-mapping rules, retaining macro-only owned headers, attributing macro MC/DC decisions to their true macro file, and counting expansions only from functions defined in `[project].sources` so test-code uses of project macros do not inflate or fail project headers), **per-instantiation** decision/branch coverage, and **per-instantiation** MC/DC (keeping multiple decisions that share a source span in one function—such as C++ fold expressions—distinct). Constant-folded branch sides and MC/DC conditions (such as `while (1)`, `do { ... } while (0)`, `sizeof(...)`, `assert(cond && "msg")`, and constant template conditions) are excluded in export order to match `llvm-cov`. For translation units compiled in GNU C mode (read per TU from `compile_commands.json` and saved in `metadata.json`), `sfwa-qa` structurally pairs and filters glibc's unevaluated `sizeof ((expr) ? 1 : 0)` duplicate regions, branches, and MC/DC decisions at `assert(...)` sites while leaving the real `assert` check active and leaving strict ISO C (`-std=c99`..`-std=c23`, `CMAKE_C_EXTENSIONS OFF`) and C++ units untouched (projects that want flight-aligned `NDEBUG` coverage or strict ISO C single-evaluation `assert` can set `defines = ["NDEBUG"]` in `[coverage]` or `CMAKE_C_EXTENSIONS OFF` / `-std=c99` in CMake). Non-template `static inline` header functions (including namespaced C++ `static` functions with templated parameter types) merge across translation units (dropping uncalled TU placeholders when a real record exists, and keying merged branches by kind alongside span), while distinct C++ parameter signatures (e.g. `float` vs `double` builds), template instantiations, and TU-local lambdas stay separate.
   - `gcc`: GCC 14 `-fcondition-coverage` MC/DC (`--coverage -fcondition-coverage` + `gcov-14 --json-format --conditions`), measuring **per-instantiation** block-complete lines (`unexecuted_block` lines count as uncovered), per-instantiation branches, and per-instantiation MC/DC conditions (keeping multiple decisions on the same source line distinct and preserving distinct C++ parameter signatures such as `float` vs `double` builds while joining shared C/C++ header copies). Switching `--toolchain` uses separate default build directories (`build-coverage-gcc-*`) and clears stale CMake caches when compilers differ.
   - **Parallel job cap:** Set `[coverage].parallel_jobs = N` in `.sfwa-qa.toml`, pass `sfwa-qa coverage --jobs N`, or set workflow input `coverage_jobs: "1"` on memory-constrained runners (e.g. heavy C++ template MC/DC builds).
-- **Exact raw counts, floor formatting & baseline compatibility:** Threshold checks (`min_region`, `min_line`, `min_branch`, `min_mcdc`) and per-file + aggregate baseline comparisons evaluate raw `covered`/`missed` counts (100% requires `missed == 0`, zero-count metrics report `n/a`, and displayed percentages floor down so `missed > 0` never prints as `100.00%`). Baselines record `toolchain` and `counting_rules_version` (`2` / `per-instantiation-v2`); ratchet comparisons refuse mismatches across toolchains or counting-rule versions and instruct regenerating with `sfwa-qa coverage --write-baseline`.
+- **Exact raw counts, floor formatting & baseline compatibility:** Threshold checks (`min_region`, `min_line`, `min_branch`, `min_mcdc`) and per-file + aggregate baseline comparisons evaluate raw `covered`/`missed` counts (100% requires `missed == 0`, zero-count metrics report `n/a`, and displayed percentages floor down so `missed > 0` never prints as `100.00%`). Baselines record `toolchain` and `counting_rules_version` (`3` / `per-instantiation-v3`); ratchet comparisons refuse mismatches across toolchains or counting-rule versions and instruct regenerating with `sfwa-qa coverage --write-baseline`.
 - **Header, template & `constexpr` completeness (`libclang`):** `require_all_sources_mapped = true` verifies both compiled `.c`/`.cpp` files and headers with executable code appear in coverage. `check_uninstantiated_templates = true` (default for C++) requires `python3-clang-20` / `libclang` (failing closed if unavailable), skips external dependency ASTs such as Eigen, matches template bodies by `(line, column)` under both Clang and GCC, and rejects uninstantiated templates. `constexpr` functions that run only at compile time (`static_assert`) count as uncovered under both toolchains and must be called at runtime by the test suite.
 
 ### Static Analysis & Coding Standards (`[misra]`)
+
+External checkers must exit with an accepted status and produce a fresh, valid report. Set `external_c_success_codes` or `external_cpp_success_codes` only for documented completed-analysis exit codes. Both lists default to `[0]`. SARIF rule and artifact indices are resolved against the run that contains them. Review the analyzer and file inventories before accepting credit.
 
 - **Header language classification:** In mixed C/C++ repositories, owned headers are classified from `-M` include dependencies across C and C++ TUs so C++ `.h` headers included only by C++ TUs are analyzed as C++ rather than probed as C. In C-only libraries (`cpp_standard = "none"`) tested from C++, owned `.h` headers included only by C++ tests are probed as C. Truly unincluded headers are probed by extension (`.hpp`/`.hh`/`.hxx` as C++; `.h` controlled by `[misra].unincluded_h_language = "auto" | "c" | "cpp"`).
 - **C (`c_standard = "c2012"` or `"external-c2012"`):**
@@ -468,11 +461,13 @@ Call `sfwa/qa/.github/workflows/publish-badges.yml@<tag>` after `qa:` to publish
 
 ### Pre-Qualification Artifacts (DO-178C §12.1 / FAA AC 20-148 / RTEMS 6.1 Model)
 
+See [evidence and release checks](docs/evidence.md) for the input requirements, strict verification flags, release procedure and interpretation of partial results.
+
 `sfwa/qa` generates version-controlled, provenance-verified pre-qualification data to reduce baseline-upgrade effort when integrating SFWA libraries into DO-178C certified systems, **without claiming standalone certification or DO-330 tool qualification**:
 
 - **Phase 1 — Packaging, SVR, Resources & Safety Manual:** `resources` (`-fcallgraph-info=su` worst-case call-path stack depth traversing the full call graph reachable from owned functions — including non-owned vendor/HAL code — with fail-closed enforcement of unresolved indirect/external calls via `forbid_unbounded_calls = true`, `[resources.indirect_call_targets]`, and `[resources.external_stack_bounds]`, plus ELF `SHF_ALLOC` section RAM/Flash budgets including `.noinit`), `test-report` (CTest/JUnit SVR with per-binary pass counts, SHA-256 provenance sidecar, and zero-skip enforcement), `release-pack` (safe atomic QDP assembly rejecting dirty trees/evidence and failed sub-reports: `SCI`, `VDD`, `OPR`, live `evidence/`, `SHA256SUMS.txt`, `.tar.gz`), and AC 20-148 Safety Manual validation.
 - **Phase 2 — Traceability & Target Execution:** `trace` (bidirectional RTM covering compiled sources and executable headers, LLR→HLR parent chain checks, and `--svr-dir` exact `(suite, case)` / per-binary passing test linkage) and `target-test` (bare-metal QEMU Cortex-M with `DIV_0_TRP` enabled by default, flight-aligned `trap_unaligned = false` default, and exact stack HWM from `&_estack`).
-- **Phase 3 — Coupling, DO-332 & 71-Objective Scorecard:** `coupling` (LLVM IR cross-module Data & Control Coupling verified at call-site `llvm-cov` regions including macro-expansion resolution and TU-qualified `static` globals), `do332` (`libclang` AST OOT inventory including explicit template specializations, transitive `max_inheritance_depth`, recursive `*.a` inspection, live `--coverage-dir` deactivated-code audit), and `scorecard` (complete **71-objective** DO-178C Annex A Tables A-1..A-10 matrix for DAL A–D evaluated strictly from live commit-matched, clean-git JSON evidence).
+- **Phase 3 — Coupling, DO-332 & 71-Objective Scorecard:** `coupling` (LLVM IR cross-module Data & Control Coupling verified at call-site `llvm-cov` regions including macro-expansion resolution and TU-qualified `static` globals), `do332` (`libclang` AST OOT inventory including explicit template specializations, transitive `max_inheritance_depth`, recursive `*.a` inspection, static conditional registry checks plus instantiation counts from every supplied coverage cell), and `scorecard` (complete **71-objective** DO-178C Annex A Tables A-1..A-10 matrix for DAL A–D evaluated strictly from live commit-matched, clean-git JSON evidence).
 
 ---
 
@@ -480,7 +475,7 @@ Call `sfwa/qa/.github/workflows/publish-badges.yml@<tag>` after `qa:` to publish
 
 ```text
 sfwa/qa/
-├── action.yml                          # Root composite GitHub Action (`uses: sfwa/qa@v0.3.0`)
+├── action.yml                          # Root composite GitHub Action (`uses: sfwa/qa@v0.4.0`)
 ├── Dockerfile                          # Pinned multi-arch toolchain (Ubuntu 24.04 digest + snapshot.ubuntu.com, Clang 20 + libclang, GCC 14.2, Arm GNU 14.3.Rel1, cppcheck, QEMU)
 ├── configs/
 │   ├── clang-tidy-safety.yml           # Central C++17 safety-oriented clang-tidy profile
@@ -502,11 +497,9 @@ sfwa/qa/
 
 ---
 
-## Cutting a Release (Zero-Lag Container Pinning & Marketplace)
+## Cutting a Release
 
-Because [`.dockerignore`](.dockerignore) excludes `.github/`, `README.md`, and `tests/`, workflow/doc edits do not alter the container digest, allowing release `vX.Y.Z` to cryptographically pin its own `X.Y.Z` image:
-
-1. **Bump version** (`sfwa_qa/__init__.py`, `pyproject.toml`) in a PR and merge to `main`.
-2. **Pre-build multi-arch container:** Run `gh workflow run release-toolchain.yml -R sfwa/qa --ref main` and note the published `sha256:<digest>` from the `merge` job.
-3. **Pin & verify:** Open a PR pinning `ghcr.io/sfwa/qa-toolchain@sha256:<digest>` in `.github/workflows/embedded-qa.yml` and `.github/workflows/ci.yml` (and updating `qa_ref` in `.github/workflows/publish-badges.yml` to `vX.Y.Z`) — CI tests that exact digest on `x86_64` and `arm64` — then merge to `main`.
-4. **Tag `vX.Y.Z` & publish to GitHub Marketplace:** Push `git tag -a vX.Y.Z && git push origin vX.Y.Z`. `release-toolchain.yml` verifies `sfwa-qa --version` inside `sha256:<digest>` matches `X.Y.Z`, aliases `:X.Y.Z`, `:X.Y`, `:X`, and `:latest` onto that exact digest in ~20 seconds, and asserts byte-identical digest equality. When drafting the GitHub Release for `vX.Y.Z`, check **"Publish this Action to the GitHub Marketplace"** and choose **Primary category:** `Code quality` and **Secondary category:** `Testing`.
+1. Set the same version in `sfwa_qa/__init__.py`, `pyproject.toml`, the workflow guards and badge toolkit reference. Test the development branch with fresh builds on both architectures.
+2. Dispatch `release-toolchain.yml` on that branch. The development build publishes a multi-architecture `sha-<short-commit>` tag. Record its **manifest list digest**, then set the `toolchain_image` default in `embedded-qa.yml` to `ghcr.io/sfwa/qa-toolchain@sha256:<digest>`. CI reads that same reference. The [Docker ignore list](.dockerignore) excludes the workflow, tests and guides from the build context.
+3. Require the pinned reusable workflow and downloaded-package checks to pass. Repeat the prebuild if any Docker input changes. Merge the reviewed change and tag the exact release commit as `vX.Y.Z`.
+4. The tag workflow checks the native architecture, toolkit version and build context on AMD64 and Arm64 before it aliases the verified digest. It fails on any mismatch. After the aliases verify, publish the GitHub Release and select the Marketplace option if distributing the Action.
