@@ -17,6 +17,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from . import CONFIGS_DIR
+from .compile_commands import compiler_dependencies
 from .evidence import evaluate, get_git_commit, is_git_dirty, stamp
 from .manifest import (
     Deviation,
@@ -275,32 +276,11 @@ def _collect_included_owned_headers(
             tokens = shlex.split(str(entry.get("command", "")))
         if not tokens:
             continue
-        cwd = str(entry.get("directory") or root)
-        cmd: list[str] = [tokens[0]]
-        i = 1
-        while i < len(tokens):
-            tok = tokens[i]
-            if tok in ("-o", "-MF", "-MT", "-MQ", "-MJ"):
-                i += 2
-                continue
-            if tok in ("-c", "-MD", "-MMD", "-MP", "-M", "-MM", "-MG"):
-                i += 1
-                continue
-            cmd.append(tok)
-            i += 1
-        cmd.extend(["-M", "-MG"])
         try:
-            res = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
-        except OSError:
+            dependencies = compiler_dependencies(tokens, Path(entry.get("directory") or root))
+        except (OSError, ValueError, subprocess.CalledProcessError):
             continue
-        if res.returncode != 0 or not res.stdout:
-            continue
-        joined = res.stdout.replace("\\\n", " ")
-        body = joined.split(":", 1)[1] if ":" in joined else joined
-        for dep in shlex.split(body):
-            p = Path(dep)
-            if not p.is_absolute():
-                p = (Path(cwd) / p).resolve()
+        for p in dependencies:
             rel = _normalize_rel(str(p), root)
             if rel is not None and rel in allowed_files:
                 included.add(rel)

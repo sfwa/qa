@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from .clang_ast import collect_templates_from_ccdb
+from .compile_commands import compiler_dependencies, dependency_paths
 from .evidence import (commits_match, digest, evaluate, file_digest, get_git_commit, git_head,
                        input_inventory, is_git_dirty, stamp)
 from .manifest import CoverageMatrixEntry, Manifest, resolve_project_files
@@ -3411,17 +3412,16 @@ def _header_has_executable_code(path: Path) -> bool:
     return bool(_HEADER_FUNC_BODY_RE.search(stripped))
 
 
+def _coverage_sources(manifest: Manifest) -> set[Path]:
+    """Implementation files and executable headers selected by the project."""
+    files = resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude)
+    return {p for p in files if p.suffix.lower() in COMPILED_SOURCE_EXTS
+            or (p.suffix.lower() in HEADER_SOURCE_EXTS and _header_has_executable_code(p))}
+
+
 def _check_all_sources_mapped(manifest: Manifest, cfg_summary: dict[str, Any]) -> list[str]:
-    """Ensure every compiled source and every header with executable code appears in llvm-cov files (R1)."""
-    root_res = manifest.root.resolve()
-    expected: list[str] = []
-    for p in resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude):
-        ext = p.suffix.lower()
-        rel = p.relative_to(root_res).as_posix()
-        if ext in COMPILED_SOURCE_EXTS:
-            expected.append(rel)
-        elif ext in HEADER_SOURCE_EXTS and _header_has_executable_code(p):
-            expected.append(rel)
+    """Ensure each project implementation appears in the coverage report."""
+    expected = sorted(p.relative_to(manifest.root).as_posix() for p in _coverage_sources(manifest))
     present = {f["file"] for f in cfg_summary["files"]}
     return [rel for rel in expected if rel not in present]
 
@@ -3916,6 +3916,22 @@ def _coverage_build(cmd: list[str], *, mcdc: bool) -> None:
         raise RuntimeError("Compiler skipped MC/DC instrumentation. Review the build diagnostics.")
 
 
+def _includes_project_code(
+    directory: Path, source: Path, output: str | None, args: list[str], owned: set[Path],
+) -> bool:
+    """An out-of-scope TU can still compile owned inline or included code."""
+    depfile = directory / (output + ".d") if output else None
+    try:
+        if depfile and depfile.is_file():
+            deps = dependency_paths(depfile.read_text(encoding="utf-8"), directory)
+        else:
+            # Ninja normally consumes the depfile. Reuse the exact defines and include paths.
+            deps = compiler_dependencies(args, directory)
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"Cannot determine coverage dependencies for {source}: {exc}") from exc
+    return not owned.isdisjoint(deps)
+
+
 def _check_instrumentation(build_dir: Path, manifest: Manifest, toolchain: str, mcdc: bool) -> None:
     """Detect flags dropped by a later CMake override, including target options."""
     ccdb = build_dir / "compile_commands.json"
@@ -3928,20 +3944,17 @@ def _check_instrumentation(build_dir: Path, manifest: Manifest, toolchain: str, 
         flags.extend(["-fkeep-inline-functions", "-fkeep-static-functions"])
     else:
         flags.append("-fcoverage-mapping")
-    owned = set(resolve_project_files(manifest.root, manifest.project.sources, manifest.project.exclude))
+    owned = _coverage_sources(manifest)
+    required = flags + ["-D" + d for d in manifest.coverage.defines]
     for entry in json.loads(ccdb.read_text(encoding="utf-8")):
         directory = Path(entry["directory"])
         source = (directory / entry["file"]).resolve()
         if source.suffix.lower() not in COMPILED_SOURCE_EXTS:
             continue
-        # Third-party dependencies or unbuilt targets need not be instrumented.
-        if source not in owned and not _is_relative_to(source, manifest.root):
-            continue
         args = entry.get("arguments") or shlex.split(entry["command"])
         output = entry.get("output") or (args[args.index("-o") + 1] if "-o" in args else None)
         if output and not (directory / output).is_file():
             continue
-        required = flags + ["-D" + d for d in manifest.coverage.defines]
         for flag in required:
             if flag.startswith("-D"):
                 key = flag.split("=", 1)[0][2:]
@@ -3949,6 +3962,9 @@ def _check_instrumentation(build_dir: Path, manifest: Manifest, toolchain: str, 
             else:
                 matches = [a for a in args if a in (flag, "-fno-" + flag[2:])]
             if not matches or matches[-1] != flag:
+                # Resolve includes only when an override would otherwise fail this build.
+                if source not in owned and not _includes_project_code(directory, source, output, args, owned):
+                    break
                 raise RuntimeError(f"{source}: coverage compile option {flag!r} missing or overridden")
 
 
